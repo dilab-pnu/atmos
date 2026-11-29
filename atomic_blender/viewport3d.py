@@ -1710,6 +1710,7 @@ def compose_multi_panel_strip(
     images: list[Any],
     titles: list[str] | None = None,
     dark_backdrop: bool = True,
+    transparent_bg: bool = False,
 ) -> Any:
     """Stitch 1 or more rendered images horizontally into one labeled figure strip."""
     if not _HAS_PIL:
@@ -1730,9 +1731,9 @@ def compose_multi_panel_strip(
     total_w = margin * 2 + sum(im.width for im in normed) + gap * max(0, len(normed) - 1)
     total_h = margin * 2 + header_h + h
 
-    bg = (21, 23, 28, 255) if dark_backdrop else (248, 250, 252, 255)
+    bg = (0, 0, 0, 0) if transparent_bg else ((21, 23, 28, 255) if dark_backdrop else (255, 255, 255, 255))
     fg = (248, 250, 252, 255) if dark_backdrop else (15, 23, 42, 255)
-    div_col = (51, 65, 85, 255) if dark_backdrop else (203, 213, 225, 255)
+    div_col = (148, 163, 184, 180) if transparent_bg else ((51, 65, 85, 255) if dark_backdrop else (203, 213, 225, 255))
 
     canvas = Image.new("RGBA", (total_w, total_h), bg)
     draw = ImageDraw.Draw(canvas, "RGBA")
@@ -1762,9 +1763,15 @@ def compose_dual_view_panel(
     dark_backdrop: bool = True,
     top_title: str = "(a) Top View",
     side_title: str = "(b) Side View",
+    transparent_bg: bool = False,
 ) -> Any:
     """Stitch Top and Side rendered images horizontally into one labeled publication panel."""
-    return compose_multi_panel_strip([top_img, side_img], [top_title, side_title], dark_backdrop=dark_backdrop)
+    return compose_multi_panel_strip(
+        [top_img, side_img],
+        [top_title, side_title],
+        dark_backdrop=dark_backdrop,
+        transparent_bg=transparent_bg,
+    )
 
 
 _COLORMAP_STOPS: dict[str, list[tuple[int, int, int]]] = {

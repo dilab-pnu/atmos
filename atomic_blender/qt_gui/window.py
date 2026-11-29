@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -83,11 +84,12 @@ from atomic_blender.core import (
     validate_gui_config,
 )
 from atomic_blender.elements import classify_dropped_file
-from atomic_blender.qt_gui.gl_viewport import AtomicGLViewport, pil_to_qpixmap
+from atomic_blender.qt_gui.gl_viewport import AtomicGLViewport, draw_checkerboard, pil_to_qpixmap
 from atomic_blender.viewport3d import (
     ViewportScene,
     atom_label,
     compose_dual_view_panel,
+    direction_to_quat,
     find_coordination_polyhedra,
     find_dashed_contacts,
     preset_to_quat,
@@ -96,6 +98,120 @@ from atomic_blender.viewport3d import (
     render_reference_axes_overlay,
     render_scale_bar_overlay,
 )
+
+N_WELCOME_FRAMES = 48
+
+
+def composite_export_background(pil_rgba: Any, save_bg_mode: str = "transparent") -> Any:
+    """Apply user-selected export background (``transparent``, ``dark``, or ``white``) to an RGBA image."""
+    from PIL import Image
+
+    img = pil_rgba.convert("RGBA")
+    mode = str(save_bg_mode or "transparent").strip().lower()
+    if mode == "dark":
+        bg = Image.new("RGBA", img.size, (17, 20, 25, 255))
+        bg.alpha_composite(img)
+        return bg
+    if mode == "white":
+        bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
+        bg.alpha_composite(img)
+        return bg
+    return img
+
+
+def _welcome_logo_spec() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return the 4-atom Si-O-C-N structure and 4 cycling styles for the live Welcome showcase."""
+    structure = {
+        "schema_version": 1,
+        "source": "welcome_live",
+        "symbols": ["Si", "O", "C", "N"],
+        "positions": [
+            [0.0, 0.0, 0.0],
+            [-0.59, -0.42, 2.02],
+            [1.35, -1.35, -0.92],
+            [-1.36, 1.75, -1.16],
+        ],
+        "cell": [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+        "pbc": [False, False, False],
+        "has_cell": False,
+        "origin": [0.0, 0.0, 0.0],
+    }
+    base_style: dict[str, Any] = {
+        "elements": {
+            "colors": {"Si": "#14B8A6", "O": "#FB923C", "C": "#38BDF8", "N": "#F1F5F9"},
+            "radii": {"Si": 0.86, "O": 0.70, "C": 0.70, "N": 0.74},
+            "radius_scale": 1.0,
+        },
+        "material": {
+            "roughness": 0.28,
+            "specular": 0.55,
+            "metallic": 0.05,
+            "coat_weight": 0.05,
+            "subsurface_weight": 0.02,
+            "ao_factor": 0.14,
+            "metal": {"roughness": 0.26, "specular": 0.65, "metallic": 0.15, "coat_weight": 0.05},
+            "nonmetal": {"roughness": 0.30, "specular": 0.50, "metallic": 0.0, "coat_weight": 0.05},
+        },
+        "atom_mesh": {"segments": 28, "ring_count": 14, "smooth": True},
+        "bonds": {
+            "enabled": True,
+            "mode": "table",
+            "color_mode": "bicolor",
+            "radius": 0.19,
+            "segments": 16,
+            "smooth": True,
+            "cutoffs": {"Si-O": 2.7, "Si-C": 2.7, "Si-N": 2.7},
+        },
+        "cell": {"enabled": False},
+        "lighting": {
+            "sun": {"energy": 2.4, "rotation_deg": [38.0, -22.0, 32.0]},
+            "fill": {"energy": 160.0, "size": 16.0, "distance": 11.0, "elevation_deg": 24.0, "azimuth_deg": -52.0},
+            "rim": {"energy": 85.0, "size": 12.0, "distance": 12.0, "elevation_deg": -12.0, "azimuth_deg": 195.0},
+            "background_strength": 0.55,
+            "background_color": [0.9, 0.92, 0.95],
+        },
+        "camera": {"margin": 1.06},
+        "render": {"resolution": [260, 260], "samples": 8, "transparent": True},
+    }
+
+    style_studio = copy.deepcopy(base_style)
+    style_studio["name"] = "welcome_studio"
+
+    style_chalk = copy.deepcopy(base_style)
+    style_chalk["name"] = "welcome_chalk"
+    style_chalk["material"] = {
+        "roughness": 0.92,
+        "specular": 0.05,
+        "metallic": 0.0,
+        "coat_weight": 0.0,
+        "subsurface_weight": 0.04,
+        "ao_factor": 0.16,
+        "metal": {"roughness": 0.92, "specular": 0.05, "metallic": 0.0, "coat_weight": 0.0},
+        "nonmetal": {"roughness": 0.92, "specular": 0.05, "metallic": 0.0, "coat_weight": 0.0},
+    }
+
+    style_licorice = copy.deepcopy(base_style)
+    style_licorice["name"] = "welcome_licorice"
+    style_licorice["elements"]["radius_scale"] = 0.44
+    style_licorice["bonds"]["radius"] = 0.27
+    style_licorice["material"]["roughness"] = 0.34
+
+    style_vdw = copy.deepcopy(base_style)
+    style_vdw["name"] = "welcome_vdw"
+    style_vdw["elements"]["radius_scale"] = 1.78
+    style_vdw["bonds"]["enabled"] = False
+    style_vdw["bonds"]["mode"] = "none"
+    style_vdw["material"] = {
+        "roughness": 0.24,
+        "specular": 0.72,
+        "metallic": 0.28,
+        "coat_weight": 0.12,
+        "subsurface_weight": 0.0,
+        "ao_factor": 0.16,
+        "metal": {"roughness": 0.22, "specular": 0.75, "metallic": 0.35, "coat_weight": 0.15},
+        "nonmetal": {"roughness": 0.28, "specular": 0.65, "metallic": 0.20, "coat_weight": 0.10},
+    }
+    return structure, [style_studio, style_chalk, style_licorice, style_vdw]
 
 
 class _WorkerBridge(QObject):
@@ -109,21 +225,298 @@ class _WorkerBridge(QObject):
     render_done = Signal(str, int, str)
     panel_done = Signal(int, str, str)
     batch_done = Signal(int, int, int, str)
+    welcome_cycles_ready = Signal(object)
+
+
+class _WelcomeCyclesWorker:
+    """Renders 48 transparent RGBA 4-atom showcase frames in Blender Cycles without blocking UI."""
+
+    def __init__(self, on_ready: Any) -> None:
+        self._on_ready = on_ready
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._proc: subprocess.Popen[str] | None = None
+        self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._started = False
+
+    def start(self, blender_exe: str) -> None:
+        with self._lock:
+            if self._started or self._stopped:
+                return
+            self._started = True
+        threading.Thread(target=self._run, args=(blender_exe,), daemon=True).start()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            proc = self._proc
+            self._proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        if self._tmp_dir is not None:
+            try:
+                self._tmp_dir.cleanup()
+            except Exception:
+                pass
+            self._tmp_dir = None
+
+    def _run(self, blender_exe: str) -> None:
+        try:
+            from PIL import Image
+
+            tmp_obj = tempfile.TemporaryDirectory(prefix="atomic_welcome_live_")
+            with self._lock:
+                if self._stopped:
+                    tmp_obj.cleanup()
+                    return
+                self._tmp_dir = tmp_obj
+            tmp_path = Path(tmp_obj.name)
+            frames_dir = tmp_path / "frames"
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            structure, styles_list = _welcome_logo_spec()
+            cfg_json = tmp_path / "welcome_cfg.json"
+            driver_py = tmp_path / "welcome_driver.py"
+            cfg_json.write_text(
+                json.dumps(
+                    {
+                        "structure": structure,
+                        "styles": styles_list,
+                        "out_dir": str(frames_dir),
+                        "n_frames": N_WELCOME_FRAMES,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            driver_py.write_text(
+                "import json, math, sys\n"
+                "from pathlib import Path\n"
+                "import bpy\n"
+                "from mathutils import Vector\n\n"
+                "script_dir = str(Path(sys.argv[sys.argv.index('--') + 1]))\n"
+                "if script_dir not in sys.path:\n"
+                "    sys.path.insert(0, script_dir)\n"
+                "import scene_builder\n\n"
+                "cfg = json.loads(Path(sys.argv[sys.argv.index('--') + 2]).read_text(encoding='utf-8'))\n"
+                "structure = cfg['structure']\n"
+                "styles = cfg['styles']\n"
+                "out_dir = Path(cfg['out_dir'])\n"
+                "n_frames = int(cfg['n_frames'])\n"
+                "seg_len = n_frames // 4\n"
+                "target = Vector((-0.15, -0.005, -0.015))\n"
+                "el = math.radians(20.0)\n\n"
+                "def render_angle(scene, cam_obj, frame_idx, out_path):\n"
+                "    az = math.radians(35.0 + frame_idx * (360.0 / n_frames))\n"
+                "    view_dir = Vector((math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)))\n"
+                "    rot_quat = (-view_dir).to_track_quat('-Z', 'Y')\n"
+                "    cam_obj.location = target + view_dir * 200.0\n"
+                "    cam_obj.rotation_mode = 'QUATERNION'\n"
+                "    cam_obj.rotation_quaternion = rot_quat\n"
+                "    cam_obj.data.ortho_scale = 7.8\n"
+                "    scene.render.filepath = str(out_path.resolve())\n"
+                "    bpy.ops.render.render(write_still=True)\n\n"
+                "for s_idx, style in enumerate(styles):\n"
+                "    scene_builder.build_scene(\n"
+                "        structure=structure,\n"
+                "        style=style,\n"
+                "        view='iso',\n"
+                "        resolution=(260, 260),\n"
+                "        reset_factory=True,\n"
+                "    )\n"
+                "    scene = bpy.context.scene\n"
+                "    scene_builder._apply_fast_preview_cycles_settings(scene)\n"
+                "    scene.render.film_transparent = True\n"
+                "    cam_obj = scene.camera\n"
+                "    start_k = s_idx * seg_len\n"
+                "    for k in range(start_k, start_k + seg_len):\n"
+                "        render_angle(scene, cam_obj, k, out_dir / f'main_{k:02d}.png')\n"
+                "    for offset, tag in ((2, 'blend2'), (1, 'blend1')):\n"
+                "        pk = (start_k - offset) % n_frames\n"
+                "        render_angle(scene, cam_obj, pk, out_dir / f'{tag}_{pk:02d}.png')\n",
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            pkg_parent = str(package_dir().parent)
+            existing_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{pkg_parent}{os.pathsep}{existing_pp}" if existing_pp else pkg_parent
+            kwargs: dict[str, Any] = {}
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if flags:
+                kwargs["creationflags"] = flags
+
+            proc = subprocess.Popen(
+                [
+                    blender_exe,
+                    "--background",
+                    "--factory-startup",
+                    "--python",
+                    str(driver_py),
+                    "--",
+                    str(package_dir()),
+                    str(cfg_json),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                **kwargs,
+            )
+            with self._lock:
+                if self._stopped:
+                    proc.kill()
+                    return
+                self._proc = proc
+            rc = proc.wait()
+            with self._lock:
+                self._proc = None
+                if self._stopped or rc != 0:
+                    return
+
+            final_paths: list[str] = []
+            for k in range(N_WELCOME_FRAMES):
+                main_p = frames_dir / f"main_{k:02d}.png"
+                if not main_p.is_file():
+                    return
+                fg = Image.open(main_p).convert("RGBA")
+                for tag, weight in (("blend2", 0.35), ("blend1", 0.70)):
+                    bp = frames_dir / f"{tag}_{k:02d}.png"
+                    if bp.is_file():
+                        fg = Image.blend(fg, Image.open(bp).convert("RGBA"), weight)
+                        break
+                out_p = frames_dir / f"final_{k:02d}.png"
+                fg.save(out_p, format="PNG")
+                final_paths.append(str(out_p))
+
+            with self._lock:
+                if not self._stopped and len(final_paths) == N_WELCOME_FRAMES:
+                    self._on_ready(final_paths)
+        except Exception:
+            return
+
+
+class _CyclesEmblemCanvas(QWidget):
+    """Draws live-rendered 32-bit RGBA Blender Cycles Welcome frames transparently over active backdrop."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.frames: list[QPixmap] = []
+        self.frame_idx: int = 0
+        self.backdrop_mode: str = "dark"
+
+    def set_frames(self, frame_paths: list[str]) -> None:
+        loaded: list[QPixmap] = []
+        for p in frame_paths:
+            pm = QPixmap(p)
+            if not pm.isNull():
+                loaded.append(pm)
+        self.frames = loaded
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if not self.frames:
+            return
+        pm = self.frames[self.frame_idx % len(self.frames)]
+        side = min(float(self.width()), float(self.height()))
+        x = (self.width() - side) * 0.5
+        y = (self.height() - side) * 0.5
+        painter.drawPixmap(QRectF(x, y, side, side), pm, QRectF(0, 0, pm.width(), pm.height()))
+
+
+class _WelcomeEmblemWidget(QStackedWidget):
+    """Hybrid Welcome 3D emblem: immediate 60fps OpenGL 3D, upgraded seamlessly to live Cycles RGBA."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(240, 220)
+        self.backdrop_mode: str = "dark"
+        self.frame_idx: int = 0
+        self._structure, self._styles = _welcome_logo_spec()
+        self._finishes = ("studio", "chalk", "studio", "metallic")
+        self._gl_scenes: list[ViewportScene] = []
+        self._build_gl_scenes()
+
+        self.gl_emblem = AtomicGLViewport(self, emblem_mode=True)
+        self.gl_emblem.setFixedSize(240, 220)
+        self.cycles_canvas = _CyclesEmblemCanvas(self)
+        self.addWidget(self.gl_emblem)
+        self.addWidget(self.cycles_canvas)
+        self.setCurrentWidget(self.gl_emblem)
+        self.set_frame_index(0)
+
+    def _build_gl_scenes(self) -> None:
+        self._gl_scenes.clear()
+        for style in self._styles:
+            vp = ViewportScene.from_neutral_dict(
+                self._structure,
+                style=style,
+                show_cell=False,
+                show_atoms=True,
+                show_axes=False,
+                show_scale_bar=False,
+                show_measure_overlay=False,
+                dark_backdrop=True,
+            )
+            vp.target = np.array([-0.15, -0.005, -0.015], dtype=np.float64)
+            vp.ortho_scale = 7.8
+            self._gl_scenes.append(vp)
+
+    def set_frame_index(self, idx: int) -> None:
+        self.frame_idx = int(idx) % N_WELCOME_FRAMES
+        seg_len = max(1, N_WELCOME_FRAMES // 4)
+        s_idx = min(3, self.frame_idx // seg_len)
+        az = math.radians(35.0 + self.frame_idx * (360.0 / N_WELCOME_FRAMES))
+        el = math.radians(20.0)
+        view_dir = np.array([math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)], dtype=np.float64)
+        quat = direction_to_quat(view_dir)
+        scene = self._gl_scenes[s_idx]
+        scene.quat = quat
+        scene.dark_backdrop = self.backdrop_mode != "white"
+
+        if self.currentWidget() is self.gl_emblem:
+            self.gl_emblem.set_scene(
+                scene,
+                res_w=240,
+                res_h=220,
+                dark_backdrop=self.backdrop_mode != "white",
+                material_finish=self._finishes[s_idx],
+                backdrop_mode=self.backdrop_mode,
+            )
+        else:
+            self.cycles_canvas.frame_idx = self.frame_idx
+            self.cycles_canvas.update()
+
+    def set_backdrop_mode(self, mode: str) -> None:
+        norm = str(mode or "dark").strip().lower()
+        self.backdrop_mode = norm if norm in ("dark", "white", "transparent") else "dark"
+        self.gl_emblem.set_backdrop_mode(self.backdrop_mode)
+        self.cycles_canvas.backdrop_mode = self.backdrop_mode
+        self.set_frame_index(self.frame_idx)
+
+    def upgrade_to_cycles_frames(self, frame_paths: list[str]) -> None:
+        self.cycles_canvas.set_frames(frame_paths)
+        if self.cycles_canvas.frames:
+            self.setCurrentWidget(self.cycles_canvas)
+            self.cycles_canvas.frame_idx = self.frame_idx
+            self.cycles_canvas.update()
 
 
 class _WelcomeScreen(QWidget):
-    """Branded landing screen with animated emblem, drop prompt, and 3 quick sample pills."""
+    """Branded landing screen with hybrid live 3D emblem, backdrop modes, and 3 quick sample pills."""
 
     sample_requested = Signal(str)
     open_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.backdrop_mode: str = "dark"
         self.dark_backdrop: bool = True
-        self._phase: float = 0.0
-        self._frames: list[QPixmap] = []
-        self._frame_idx: int = 0
-        self._load_frames()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
@@ -139,8 +532,7 @@ class _WelcomeScreen(QWidget):
         self.lbl_title.setStyleSheet("font-size: 38pt; font-weight: 300; color: #E6EDF3; margin-bottom: 6px;")
         layout.addWidget(self.lbl_title)
 
-        self.emblem_box = _EmblemCanvas(self)
-        self.emblem_box.setFixedSize(220, 190)
+        self.emblem_box = _WelcomeEmblemWidget(self)
         layout.addWidget(self.emblem_box, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self.lbl_prompt = QLabel("Drag & drop a structure file anywhere  ·  or click Open")
@@ -171,95 +563,46 @@ class _WelcomeScreen(QWidget):
         layout.addStretch(3)
 
         self._timer = QTimer(self)
-        self._timer.setInterval(80)
+        self._timer.setInterval(65)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
-
-    def _load_frames(self) -> None:
-        try:
-            from PIL import Image
-
-            gif_path = package_dir() / "assets" / "welcome_loop.gif"
-            if gif_path.is_file():
-                with Image.open(gif_path) as im:
-                    n = max(1, int(getattr(im, "n_frames", 1)))
-                    for i in range(n):
-                        im.seek(i)
-                        pm = pil_to_qpixmap(im.convert("RGBA")).scaled(
-                            190,
-                            190,
-                            Qt.AspectRatioMode.KeepAspectRatio,
-                            Qt.TransformationMode.SmoothTransformation,
-                        )
-                        self._frames.append(pm)
-        except Exception:
-            self._frames = []
 
     def _tick(self) -> None:
         if not self.isVisible():
             return
-        self._phase += 0.08
-        if self._frames:
-            self._frame_idx = (self._frame_idx + 1) % len(self._frames)
-        self.emblem_box.update()
+        self.emblem_box.set_frame_index((self.emblem_box.frame_idx + 1) % N_WELCOME_FRAMES)
 
-    def set_dark_backdrop(self, dark: bool) -> None:
-        self.dark_backdrop = bool(dark)
-        if dark:
+    def upgrade_to_cycles_frames(self, frame_paths: list[str]) -> None:
+        self.emblem_box.upgrade_to_cycles_frames(frame_paths)
+
+    def set_backdrop_mode(self, mode: str) -> None:
+        norm = str(mode or "dark").strip().lower()
+        self.backdrop_mode = norm if norm in ("dark", "white", "transparent") else "dark"
+        self.dark_backdrop = self.backdrop_mode == "dark"
+        if self.backdrop_mode == "dark":
             self.lbl_brand.setStyleSheet("font-size: 13pt; font-weight: 300; color: #94A3B8;")
             self.lbl_title.setStyleSheet("font-size: 38pt; font-weight: 300; color: #E6EDF3; margin-bottom: 6px;")
             self.lbl_prompt.setStyleSheet("font-size: 10pt; color: #CBD5E1; margin-top: 4px;")
+            self.lbl_formats.setStyleSheet("font-size: 8.5pt; color: #64748B; margin-bottom: 10px;")
         else:
             self.lbl_brand.setStyleSheet("font-size: 13pt; font-weight: 300; color: #475569;")
             self.lbl_title.setStyleSheet("font-size: 38pt; font-weight: 300; color: #0F172A; margin-bottom: 6px;")
             self.lbl_prompt.setStyleSheet("font-size: 10pt; color: #334155; margin-top: 4px;")
+            self.lbl_formats.setStyleSheet("font-size: 8.5pt; color: #475569; margin-bottom: 10px;")
+        self.emblem_box.set_backdrop_mode(self.backdrop_mode)
         self.update()
-        self.emblem_box.update()
+
+    def set_dark_backdrop(self, dark: bool) -> None:
+        self.set_backdrop_mode("dark" if dark else "white")
 
     def paintEvent(self, _event: Any) -> None:
         painter = QPainter(self)
-        bg = QColor("#0F1115") if self.dark_backdrop else QColor("#ECEFF4")
-        painter.fillRect(self.rect(), bg)
-
-
-class _EmblemCanvas(QWidget):
-    """Paints either the pre-rendered molecule loop or a smooth orbiting molecular emblem."""
-
-    def __init__(self, welcome: _WelcomeScreen) -> None:
-        super().__init__(welcome)
-        self._welcome = welcome
-
-    def paintEvent(self, _event: Any) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        if self._welcome._frames:
-            pm = self._welcome._frames[self._welcome._frame_idx]
-            x = (self.width() - pm.width()) * 0.5
-            y = (self.height() - pm.height()) * 0.5
-            painter.drawPixmap(QPointF(x, y), pm)
-            return
-
-        cx, cy = self.width() * 0.5, self.height() * 0.5
-        ang = self._welcome._phase
-        orbitals = (
-            ("#FB923C", 54.0, 17.0, 0.0),
-            ("#38BDF8", 54.0, 16.0, 2.094),
-            ("#E2E8F0", 54.0, 14.0, 4.188),
-        )
-        painter.setPen(QPen(QColor("#64748B"), 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        pts = []
-        for col, r_orb, rad, off in orbitals:
-            px = cx + r_orb * math.cos(ang + off)
-            py = cy + r_orb * math.sin(ang + off) * 0.62
-            pts.append((px, py, rad, col))
-            painter.drawLine(QPointF(cx, cy), QPointF(px, py))
-
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#14B8A6"))
-        painter.drawEllipse(QPointF(cx, cy), 22.0, 22.0)
-        for px, py, rad, col in pts:
-            painter.setBrush(QColor(col))
-            painter.drawEllipse(QPointF(px, py), rad, rad)
+        if self.backdrop_mode == "white":
+            painter.fillRect(self.rect(), QColor("#FFFFFF"))
+        elif self.backdrop_mode == "transparent":
+            draw_checkerboard(painter, QRectF(self.rect()), tile_px=12)
+        else:
+            painter.fillRect(self.rect(), QColor("#0F1115"))
 
 
 class AtomicStudioQtWindow(QMainWindow):
@@ -269,6 +612,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self,
         initial_input: str | None = None,
         prompt_missing_blender: bool = False,
+        enable_welcome_cycles: bool | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Atomic Blender Studio — Desktop Client")
@@ -332,6 +676,14 @@ class AtomicStudioQtWindow(QMainWindow):
         self._bridge.render_done.connect(self._on_render_done)
         self._bridge.panel_done.connect(self._on_panel_done)
         self._bridge.batch_done.connect(self._on_batch_done)
+        self._bridge.welcome_cycles_ready.connect(self._on_welcome_cycles_ready)
+
+        self._welcome_cycles_worker = _WelcomeCyclesWorker(
+            on_ready=lambda paths: self._bridge.welcome_cycles_ready.emit(paths),
+        )
+        self._enable_welcome_cycles: bool = (
+            bool(prompt_missing_blender) if enable_welcome_cycles is None else bool(enable_welcome_cycles)
+        )
 
         self._preview_worker = BlenderPreviewWorker(
             on_done=lambda seq, out_p: self._bridge.preview_done.emit(int(seq), str(out_p)),
@@ -345,6 +697,10 @@ class AtomicStudioQtWindow(QMainWindow):
 
         if initial_input:
             self.open_path(initial_input)
+        elif self._enable_welcome_cycles:
+            blender_exe = self.entry_blender.text().strip()
+            if blender_exe and Path(blender_exe).is_file():
+                self._welcome_cycles_worker.start(blender_exe)
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -397,6 +753,18 @@ class AtomicStudioQtWindow(QMainWindow):
         sb_layout.addWidget(self.tabs, 1)
 
         # Bottom Action Dock
+        save_bg_row = QHBoxLayout()
+        save_bg_row.setSpacing(6)
+        lbl_save_bg = QLabel("Save BG")
+        lbl_save_bg.setObjectName("MutedLabel")
+        self.combo_save_bg = QComboBox()
+        self.combo_save_bg.addItems(["Transparent", "Dark", "White"])
+        self.combo_save_bg.setCurrentText("Transparent")
+        self.combo_save_bg.setToolTip("Background used when saving PNG files (Transparent RGBA by default)")
+        save_bg_row.addWidget(lbl_save_bg)
+        save_bg_row.addWidget(self.combo_save_bg, 1)
+        sb_layout.addLayout(save_bg_row)
+
         self.btn_render = QPushButton("Render High-Res PNG")
         self.btn_render.setProperty("primary", "true")
         self.btn_render.setToolTip("Render publication-grade PNG in Blender Cycles (Ctrl+R)")
@@ -443,10 +811,13 @@ class AtomicStudioQtWindow(QMainWindow):
         self.btn_copy = QPushButton("Copy")
         self.btn_copy.setToolTip("Copy current viewport or render to clipboard (Ctrl+C)")
         self.btn_copy.clicked.connect(self._on_copy_image)
-        self.chk_dark = QCheckBox("Dark")
-        self.chk_dark.setChecked(True)
-        self.chk_dark.setToolTip("Toggle dark / light studio backdrop")
-        self.chk_dark.toggled.connect(self._on_dark_toggled)
+        lbl_bd = QLabel("Backdrop")
+        lbl_bd.setObjectName("MutedLabel")
+        self.combo_backdrop = QComboBox()
+        self.combo_backdrop.addItems(["Dark", "White", "Transparent"])
+        self.combo_backdrop.setCurrentText("Dark")
+        self.combo_backdrop.setToolTip("Viewport & welcome screen backdrop (Dark / White / Transparent mosaic)")
+        self.combo_backdrop.currentTextChanged.connect(self._on_backdrop_changed)
 
         self.btn_undo = QPushButton("Undo")
         self.btn_undo.setToolTip("Undo visual edit (Ctrl+Z)")
@@ -463,7 +834,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.btn_log.setToolTip("Toggle Blender Cycles output log")
         self.btn_log.toggled.connect(self._toggle_log_panel)
 
-        for w_item in (self.btn_fit, self.btn_save_view, self.btn_copy, self.chk_dark):
+        for w_item in (self.btn_fit, self.btn_save_view, self.btn_copy, lbl_bd, self.combo_backdrop):
             tb_layout.addWidget(w_item)
         tb_layout.addStretch(1)
         for w_item in (self.btn_undo, self.btn_redo, self.btn_shortcuts, self.btn_log):
@@ -951,9 +1322,21 @@ class AtomicStudioQtWindow(QMainWindow):
 
     def _browse_output(self) -> None:
         initial = self.entry_output.text().strip() or "render.png"
-        path, _ = QFileDialog.getSaveFileName(self, "Save Output PNG", initial, "PNG image (*.png)")
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Save Output PNG",
+            initial,
+            "PNG - Transparent (*.png);;PNG - Dark Background (*.png);;PNG - White Background (*.png)",
+        )
         if path:
             self.entry_output.setText(path)
+            flt = str(selected_filter or "").lower()
+            if "dark" in flt:
+                self.combo_save_bg.setCurrentText("Dark")
+            elif "white" in flt:
+                self.combo_save_bg.setCurrentText("White")
+            elif "transparent" in flt:
+                self.combo_save_bg.setCurrentText("Transparent")
 
     def _browse_blender(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select Blender Executable", "", "Executable (*.exe *);;All files (*.*)")
@@ -977,6 +1360,7 @@ class AtomicStudioQtWindow(QMainWindow):
         path = extract_input_path(self.entry_input.text())
         if not path:
             return
+        self._welcome_cycles_worker.stop()
         self._inspect_seq += 1
         req_seq = self._inspect_seq
         rep = (int(self.spin_rep_x.value()), int(self.spin_rep_y.value()), int(self.spin_rep_z.value()))
@@ -1038,7 +1422,20 @@ class AtomicStudioQtWindow(QMainWindow):
         self.lbl_status.setText(f"Loaded {Path(req_path).name} (GL 3D ready)")
 
     # ---- Scene Construction & Camera ----
-    def _resolve_style_dict(self) -> dict[str, Any]:
+    @property
+    def backdrop_mode(self) -> str:
+        val = self.combo_backdrop.currentText().strip().lower()
+        return val if val in ("dark", "white", "transparent") else "dark"
+
+    @property
+    def save_bg_mode(self) -> str:
+        val = self.combo_save_bg.currentText().strip().lower()
+        return val if val in ("transparent", "dark", "white") else "transparent"
+
+    def _is_dark_backdrop(self) -> bool:
+        return self.backdrop_mode != "white"
+
+    def _resolve_style_dict(self, for_dark_bg: bool | None = None) -> dict[str, Any]:
         try:
             sp = resolve_style_path(self.combo_style.currentText().strip() or "default")
             data = json.loads(sp.read_text(encoding="utf-8"))
@@ -1058,6 +1455,17 @@ class AtomicStudioQtWindow(QMainWindow):
                     for k, v in fin_overrides.items():
                         if k != "ao_factor":
                             mat[sub_key][k] = v
+        use_dark_cell = (self.backdrop_mode == "dark") if for_dark_bg is None else bool(for_dark_bg)
+        if use_dark_cell:
+            cell_cfg = data.setdefault("cell", {})
+            cur_col = str(cell_cfg.get("color", "#111111")).strip().lstrip("#")
+            if len(cur_col) == 6:
+                try:
+                    lum = (0.299 * int(cur_col[0:2], 16) + 0.587 * int(cur_col[2:4], 16) + 0.114 * int(cur_col[4:6], 16))
+                    if lum < 75.0:
+                        cell_cfg["color"] = "#CBD5E1"
+                except Exception:
+                    pass
         return data
 
     def _effective_bonds_and_scale(self) -> tuple[float, str, str]:
@@ -1161,7 +1569,7 @@ class AtomicStudioQtWindow(QMainWindow):
             show_labels=bool(self.chk_labels.isChecked()),
             show_axes=bool(self.chk_show_axes.isChecked()),
             axes_labels=True,
-            dark_backdrop=bool(self.chk_dark.isChecked()),
+            dark_backdrop=self._is_dark_backdrop(),
             selected_atoms=set(self._selected_atoms),
             show_selection_highlight=bool(self.chk_selection_outline.isChecked()),
             show_scale_bar=bool(self.chk_scale_bar.isChecked()),
@@ -1182,9 +1590,10 @@ class AtomicStudioQtWindow(QMainWindow):
             vp,
             res_w=self._res_w,
             res_h=self._res_h,
-            dark_backdrop=bool(self.chk_dark.isChecked()),
+            dark_backdrop=self._is_dark_backdrop(),
             structure_summary=self._structure_summary,
             material_finish=self.combo_texture.currentText().strip().lower(),
+            backdrop_mode=self.backdrop_mode,
         )
         self._record_history_snapshot()
         if trigger_preview:
@@ -1221,10 +1630,16 @@ class AtomicStudioQtWindow(QMainWindow):
     def _on_display_control_changed(self, *_args: Any) -> None:
         self._rebuild_viewport(reset_camera=False, trigger_preview=True)
 
-    def _on_dark_toggled(self, dark: bool) -> None:
-        self.welcome_widget.set_dark_backdrop(dark)
+    def _on_backdrop_changed(self, text: str) -> None:
+        mode = str(text or "Dark").strip().lower()
+        self.welcome_widget.set_backdrop_mode(mode)
+        self.viewport.set_backdrop_mode(mode)
         if self._vp_scene is not None:
             self._rebuild_viewport(reset_camera=False, trigger_preview=True)
+
+    def _on_welcome_cycles_ready(self, frame_paths: Any) -> None:
+        if isinstance(frame_paths, list) and frame_paths:
+            self.welcome_widget.upgrade_to_cycles_frames(frame_paths)
 
     def _on_crop_z_changed(self, mode: str) -> None:
         self._crop_z_mode = mode
@@ -1247,9 +1662,10 @@ class AtomicStudioQtWindow(QMainWindow):
                 self._vp_scene,
                 res_w=self._res_w,
                 res_h=self._res_h,
-                dark_backdrop=bool(self.chk_dark.isChecked()),
+                dark_backdrop=self._is_dark_backdrop(),
                 structure_summary=self._structure_summary,
                 material_finish=self.combo_texture.currentText().strip().lower(),
+                backdrop_mode=self.backdrop_mode,
             )
             if trigger_preview:
                 self._request_blender_preview()
@@ -1505,9 +1921,10 @@ class AtomicStudioQtWindow(QMainWindow):
         style_mtime = style_path.stat().st_mtime if style_path.is_file() else 0.0
         eff_style_path = style_path
         fin_key = self.combo_texture.currentText().strip().lower()
-        if self._custom_element_colors or fin_key != "studio":
+        dark_cell = self.backdrop_mode == "dark"
+        if self._custom_element_colors or fin_key != "studio" or dark_cell:
             eff_style_path = Path(self._preview_tmp_dir.name) / "preview_style.json"
-            eff_style_path.write_text(json.dumps(self._resolve_style_dict(), indent=2), encoding="utf-8")
+            eff_style_path.write_text(json.dumps(self._resolve_style_dict(for_dark_bg=dark_cell), indent=2), encoding="utf-8")
 
         prev_w, prev_h = compute_preview_resolution(self._res_w, self._res_h, max_side=640)
         prev_samples = min(8, max(4, int(self.spin_samples.value())))
@@ -1524,6 +1941,7 @@ class AtomicStudioQtWindow(QMainWindow):
             b_col,
             round(r_scale, 4),
             bool(self.chk_show_cell.isChecked()),
+            dark_cell,
             crop_z,
             [round(float(a), 3) for a in self._structure_cache.get("alphas", [])],
             list(self._structure_cache.get("dashed_bonds", [])),
@@ -1618,11 +2036,12 @@ class AtomicStudioQtWindow(QMainWindow):
         eff_rep = cfg.replicate
         eff_style = cfg.style
         fin_key = self.combo_texture.currentText().strip().lower()
-        if self._custom_element_colors or fin_key != "studio":
+        save_dark_cell = self.save_bg_mode == "dark"
+        if self._custom_element_colors or fin_key != "studio" or save_dark_cell:
             tmp_fd, tmp_name = tempfile.mkstemp(prefix="atomic_qt_style_", suffix=".json")
             os.close(tmp_fd)
             sp = Path(tmp_name)
-            sp.write_text(json.dumps(self._resolve_style_dict(), indent=2), encoding="utf-8")
+            sp.write_text(json.dumps(self._resolve_style_dict(for_dark_bg=save_dark_cell), indent=2), encoding="utf-8")
             self._temp_view_files.append(sp)
             eff_style = str(sp)
 
@@ -1776,12 +2195,14 @@ class AtomicStudioQtWindow(QMainWindow):
                     from PIL import Image
 
                     out_img = Image.open(target_path).convert("RGBA")
+                    save_bg = self.save_bg_mode
+                    overlay_dark = (save_bg == "dark") if save_bg in ("dark", "white") else self._is_dark_backdrop()
                     if self.chk_scale_bar.isChecked() and self._vp_scene is not None:
-                        render_scale_bar_overlay(out_img, self._vp_scene.ortho_scale, self._res_w, self._res_h, dark_backdrop=bool(self.chk_dark.isChecked()))
+                        render_scale_bar_overlay(out_img, self._vp_scene.ortho_scale, self._res_w, self._res_h, dark_backdrop=overlay_dark)
                     if self.chk_show_axes.isChecked():
                         q = self._vp_scene.quat if self._vp_scene is not None else (1.0, 0.0, 0.0, 0.0)
                         cv = self._vp_scene.cell_vecs if (self._vp_scene is not None and self._vp_scene.has_cell) else None
-                        render_reference_axes_overlay(out_img, q, show_labels=True, dark_backdrop=bool(self.chk_dark.isChecked()), cell_vecs=cv)
+                        render_reference_axes_overlay(out_img, q, show_labels=True, dark_backdrop=overlay_dark, cell_vecs=cv)
                     if self._vp_scene is not None and (self.chk_labels.isChecked() or (self._selected_atoms and self.chk_selection_outline.isChecked())):
                         render_atom_labels_and_selection_overlay(
                             out_img,
@@ -1791,9 +2212,10 @@ class AtomicStudioQtWindow(QMainWindow):
                             draw_labels=bool(self.chk_labels.isChecked()),
                             draw_selection=bool(self._selected_atoms and self.chk_selection_outline.isChecked()),
                         )
-                    out_img.save(target_path)
+                    final_img = composite_export_background(out_img, save_bg)
+                    final_img.save(target_path)
                     embed_png_dpi(target_path, self._target_dpi)
-                    self.viewport.set_blender_preview(out_img)
+                    self.viewport.set_blender_preview(final_img)
                 except Exception as exc:
                     self._append_log(f"Post-process warning: {exc}")
             self._set_busy(False, f"Rendered {target_path.name} in {elapsed:.1f}s ({self._target_dpi} DPI)")
@@ -1814,7 +2236,9 @@ class AtomicStudioQtWindow(QMainWindow):
 
         base_out = Path(cfg.output_path).expanduser() if cfg.output_path.strip() else in_path.with_suffix(".png")
         panel_png = base_out.with_name(f"{base_out.stem}_panel.png")
-        dark_bg = bool(self.chk_dark.isChecked())
+        save_bg = self.save_bg_mode
+        dark_bg = save_bg != "white"
+        transparent_panel = save_bg == "transparent"
         self._task_start = time.monotonic()
         self._set_busy(True, "Rendering Top + Side panel...")
 
@@ -1851,8 +2275,13 @@ class AtomicStudioQtWindow(QMainWindow):
                     if rc != 0:
                         self._bridge.panel_done.emit(int(rc), str(panel_png), f"Panel render exited with status {rc}")
                         return
-                panel_img = compose_dual_view_panel(Image.open(top_png), Image.open(side_png), dark_backdrop=dark_bg)
-                panel_img.save(panel_png)
+                panel_img = compose_dual_view_panel(
+                    Image.open(top_png),
+                    Image.open(side_png),
+                    dark_backdrop=dark_bg,
+                    transparent_bg=transparent_panel,
+                )
+                composite_export_background(panel_img, save_bg).save(panel_png)
                 embed_png_dpi(panel_png, self._target_dpi)
                 self._bridge.panel_done.emit(0, str(panel_png), "")
 
@@ -1893,7 +2322,11 @@ class AtomicStudioQtWindow(QMainWindow):
         self._task_start = time.monotonic()
         self._set_busy(True, f"Batch rendering 0/{len(in_paths)}...")
 
+        save_bg = self.save_bg_mode
+
         def worker() -> None:
+            from PIL import Image
+
             done_cnt = 0
             last_png = ""
             for inp, outp in zip(in_paths, out_paths):
@@ -1924,6 +2357,8 @@ class AtomicStudioQtWindow(QMainWindow):
                 if rc != 0:
                     self._bridge.batch_done.emit(int(rc), done_cnt, len(in_paths), last_png)
                     return
+                if save_bg != "transparent" and outp.is_file():
+                    composite_export_background(Image.open(outp), save_bg).save(outp)
                 embed_png_dpi(outp, self._target_dpi)
                 done_cnt += 1
                 last_png = str(outp)
@@ -2008,7 +2443,7 @@ class AtomicStudioQtWindow(QMainWindow):
             "show_scale_bar": bool(self.chk_scale_bar.isChecked()),
             "show_hbonds": bool(self.chk_hbonds.isChecked()),
             "show_labels": bool(self.chk_labels.isChecked()),
-            "dark": bool(self.chk_dark.isChecked()),
+            "backdrop": self.combo_backdrop.currentText(),
             "selected_atoms": sorted(self._selected_atoms),
             "selection_order": list(self._selection_order),
             "opacity": int(self.slider_opacity.value()),
@@ -2047,7 +2482,7 @@ class AtomicStudioQtWindow(QMainWindow):
                 self.chk_scale_bar,
                 self.chk_hbonds,
                 self.chk_labels,
-                self.chk_dark,
+                self.combo_backdrop,
                 self.slider_opacity,
                 self.chk_fade_selected,
                 self.chk_fade_unselected,
@@ -2070,7 +2505,11 @@ class AtomicStudioQtWindow(QMainWindow):
             self.chk_scale_bar.setChecked(bool(snap.get("show_scale_bar", True)))
             self.chk_hbonds.setChecked(bool(snap.get("show_hbonds", False)))
             self.chk_labels.setChecked(bool(snap.get("show_labels", False)))
-            self.chk_dark.setChecked(bool(snap.get("dark", True)))
+            bd_val = snap.get("backdrop")
+            if isinstance(bd_val, str) and bd_val in ("Dark", "White", "Transparent"):
+                self.combo_backdrop.setCurrentText(bd_val)
+            else:
+                self.combo_backdrop.setCurrentText("Dark" if snap.get("dark", True) else "White")
             self.slider_opacity.setValue(int(snap.get("opacity", 30)))
             self.lbl_opacity.setText(f"{self.slider_opacity.value()}%")
             self.chk_fade_selected.setChecked(bool(snap.get("fade_selected", False)))
@@ -2165,6 +2604,11 @@ class AtomicStudioQtWindow(QMainWindow):
     def closeEvent(self, event: Any) -> None:
         if hasattr(self, "welcome_widget") and hasattr(self.welcome_widget, "_timer"):
             self.welcome_widget._timer.stop()
+        if hasattr(self, "_welcome_cycles_worker"):
+            try:
+                self._welcome_cycles_worker.stop()
+            except Exception:
+                pass
         if self._active_render_proc is not None and self._active_render_proc.poll() is None:
             try:
                 self._active_render_proc.kill()

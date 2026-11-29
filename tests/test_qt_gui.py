@@ -49,10 +49,20 @@ class TestQtGui(unittest.TestCase):
             win.show()
             self.app.processEvents()
 
-            # 1. Welcome screen & 3 sample pills
+            # 1. Welcome screen & 3 sample pills + live OpenGL 4-atom emblem
             self.assertIs(win.canvas_stack.currentWidget(), win.welcome_widget)
             pill_texts = [b.text() for b in win.welcome_widget.sample_buttons.values()]
             self.assertEqual(pill_texts, ["Cu Bulk", "Water Box", "CO / Pt(111)"])
+            self.assertEqual(win.combo_backdrop.currentText(), "Dark")
+            self.assertEqual(win.combo_save_bg.currentText(), "Transparent")
+            self.assertIs(win.welcome_widget.emblem_box.currentWidget(), win.welcome_widget.emblem_box.gl_emblem)
+            self.assertEqual(win.welcome_widget.emblem_box.gl_emblem.scene.symbols, ["Si", "O", "C", "N"])
+
+            for label, mode in (("White", "white"), ("Transparent", "transparent"), ("Dark", "dark")):
+                win.combo_backdrop.setCurrentText(label)
+                self.app.processEvents()
+                self.assertEqual(win.welcome_widget.backdrop_mode, mode)
+                self.assertEqual(win.viewport.backdrop_mode, mode)
 
             # 2. Load example CIF structure
             win.open_path(str(cu_cif))
@@ -140,6 +150,44 @@ class TestQtGui(unittest.TestCase):
                     self.assertTrue(btn.isVisible())
                     self.assertGreaterEqual(btn.width(), btn.sizeHint().width() - 4, f"Clipped width on {btn.text()} at {width}x{height}")
                     self.assertGreaterEqual(btn.height(), btn.sizeHint().height() - 2, f"Clipped height on {btn.text()} at {width}x{height}")
+                for cmb in (win.combo_backdrop, win.combo_save_bg):
+                    self.assertTrue(cmb.isVisible())
+                    self.assertGreaterEqual(cmb.height(), cmb.sizeHint().height() - 2)
+        finally:
+            win.close()
+            self.app.processEvents()
+
+    def test_hybrid_welcome_cycles_upgrade_and_save_bg_compositing(self) -> None:
+        import tempfile
+        from PIL import Image
+        from atomic_blender.qt_gui.window import AtomicStudioQtWindow, N_WELCOME_FRAMES, composite_export_background
+
+        # 1. Export background compositing preserves alpha on transparent, fills dark/white cleanly
+        rgba = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+        rgba.putpixel((8, 8), (20, 184, 166, 255))
+        out_trans = composite_export_background(rgba, "transparent")
+        out_dark = composite_export_background(rgba, "dark")
+        out_white = composite_export_background(rgba, "white")
+        self.assertEqual(out_trans.getpixel((0, 0)), (0, 0, 0, 0))
+        self.assertEqual(out_dark.getpixel((0, 0)), (17, 20, 25, 255))
+        self.assertEqual(out_white.getpixel((0, 0)), (255, 255, 255, 255))
+        self.assertEqual(out_white.getpixel((8, 8)), (20, 184, 166, 255))
+
+        # 2. Hybrid Welcome upgrades seamlessly from GL 3D page to Cycles RGBA frames
+        win = AtomicStudioQtWindow(prompt_missing_blender=False, enable_welcome_cycles=False)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                paths = []
+                for k in range(N_WELCOME_FRAMES):
+                    fp = Path(td) / f"f_{k:02d}.png"
+                    im = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+                    im.putpixel((16, 16), (20, 184, 166, 255))
+                    im.save(fp, format="PNG")
+                    paths.append(str(fp))
+                win._on_welcome_cycles_ready(paths)
+                self.app.processEvents()
+                self.assertIs(win.welcome_widget.emblem_box.currentWidget(), win.welcome_widget.emblem_box.cycles_canvas)
+                self.assertEqual(len(win.welcome_widget.emblem_box.cycles_canvas.frames), N_WELCOME_FRAMES)
         finally:
             win.close()
             self.app.processEvents()
