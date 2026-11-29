@@ -310,6 +310,53 @@ void main() {
 }
 """
 
+_CHECKER_VERT = """
+#version 330 core
+void main() {
+    vec2 quad[4] = vec2[4](
+        vec2(-1.0, -1.0),
+        vec2( 1.0, -1.0),
+        vec2(-1.0,  1.0),
+        vec2( 1.0,  1.0)
+    );
+    gl_Position = vec4(quad[gl_VertexID], 0.999, 1.0);
+}
+"""
+
+_CHECKER_FRAG = """
+#version 330 core
+uniform float uTilePx;
+out vec4 FragColor;
+
+void main() {
+    ivec2 cell = ivec2(floor(gl_FragCoord.xy / max(4.0, uTilePx)));
+    float odd = float((cell.x + cell.y) & 1);
+    vec3 c0 = vec3(0.784, 0.812, 0.847); // #C8CFD8
+    vec3 c1 = vec3(0.925, 0.937, 0.957); // #ECEFF4
+    FragColor = vec4(mix(c0, c1, odd), 1.0);
+}
+"""
+
+
+def draw_checkerboard(painter: QPainter, rect: QRectF, tile_px: int = 12) -> None:
+    """Paint an alternating transparency checkerboard mosaic inside ``rect``."""
+    step = max(4, int(tile_px))
+    painter.save()
+    painter.setClipRect(rect)
+    painter.fillRect(rect, QColor("#ECEFF4"))
+    dark_sq = QColor("#C8CFD8")
+    x0 = int(math.floor(rect.left()))
+    y0 = int(math.floor(rect.top()))
+    x1 = int(math.ceil(rect.right()))
+    y1 = int(math.ceil(rect.bottom()))
+    row_start = 0
+    for y in range(y0, y1, step):
+        col_odd = row_start & 1
+        for x in range(x0 + (col_odd * step), x1, step * 2):
+            painter.fillRect(QRectF(x, y, step, step), dark_sq)
+        row_start += 1
+    painter.restore()
+
 
 def _compile_program(vert_src: str, frag_src: str) -> int:
     vs = gl.glCreateShader(gl.GL_VERTEX_SHADER)
@@ -367,7 +414,17 @@ class _ViewportOverlay(QWidget):
         active_pm = vp.active_overlay_pixmap()
         if active_pm is not None and not active_pm.isNull() and rect is not None:
             fx0, fy0, fw, fh = rect
-            painter.drawPixmap(QRectF(fx0, fy0, fw, fh), active_pm, QRectF(0, 0, active_pm.width(), active_pm.height()))
+            frame_qrect = QRectF(fx0, fy0, fw, fh)
+            if vp.backdrop_mode == "dark":
+                painter.fillRect(frame_qrect, QColor("#181C24"))
+            elif vp.backdrop_mode == "white":
+                painter.fillRect(frame_qrect, QColor("#FFFFFF"))
+            else:
+                draw_checkerboard(painter, frame_qrect)
+            painter.drawPixmap(frame_qrect, active_pm, QRectF(0, 0, active_pm.width(), active_pm.height()))
+
+        if vp.emblem_mode:
+            return
 
         # 2. Frame border + subtle output mask
         if rect is not None:
@@ -636,11 +693,13 @@ class AtomicGLViewport(QOpenGLWidget):
     atom_clicked = Signal(int, bool)
     interaction_started = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, emblem_mode: bool = False) -> None:
         super().__init__(parent)
+        self.emblem_mode: bool = bool(emblem_mode)
         self.scene: ViewportScene | None = None
         self.res_w: int = 1400
         self.res_h: int = 1400
+        self.backdrop_mode: str = "dark"
         self.dark_backdrop: bool = True
         self.structure_summary: str = ""
         self.material_finish: str = "studio"
@@ -656,6 +715,7 @@ class AtomicGLViewport(QOpenGLWidget):
         self._prog_sphere: int = 0
         self._prog_bond: int = 0
         self._prog_flat: int = 0
+        self._prog_bg: int = 0
         self._vao_sphere: int = 0
         self._vbo_sphere: int = 0
         self._vao_bond: int = 0
@@ -664,6 +724,7 @@ class AtomicGLViewport(QOpenGLWidget):
         self._vbo_lines: int = 0
         self._vao_poly: int = 0
         self._vbo_poly: int = 0
+        self._vao_bg: int = 0
 
         self._n_atoms: int = 0
         self._n_bonds: int = 0
@@ -714,13 +775,33 @@ class AtomicGLViewport(QOpenGLWidget):
         dark_backdrop: bool = True,
         structure_summary: str = "",
         material_finish: str = "studio",
+        backdrop_mode: str | None = None,
     ) -> None:
         self.scene = scene
         self.res_w = max(16, int(res_w))
         self.res_h = max(16, int(res_h))
-        self.dark_backdrop = bool(dark_backdrop)
+        if backdrop_mode is not None:
+            norm = str(backdrop_mode).strip().lower()
+            self.backdrop_mode = norm if norm in ("dark", "white", "transparent") else "dark"
+            self.dark_backdrop = self.backdrop_mode != "white"
+        else:
+            self.dark_backdrop = bool(dark_backdrop)
+            if self.backdrop_mode not in ("dark", "white", "transparent"):
+                self.backdrop_mode = "dark" if self.dark_backdrop else "white"
         self.structure_summary = structure_summary
         self.material_finish = material_finish
+        self.mark_geometry_dirty()
+        self.update()
+        self._overlay.update()
+
+    def set_backdrop_mode(self, mode: str) -> None:
+        norm = str(mode).strip().lower()
+        if norm not in ("dark", "white", "transparent"):
+            norm = "dark"
+        self.backdrop_mode = norm
+        self.dark_backdrop = norm != "white"
+        if self.scene is not None:
+            self.scene.dark_backdrop = self.dark_backdrop
         self.mark_geometry_dirty()
         self.update()
         self._overlay.update()
@@ -833,6 +914,8 @@ class AtomicGLViewport(QOpenGLWidget):
             self._prog_sphere = _compile_program(_SPHERE_VERT, _SPHERE_FRAG)
             self._prog_bond = _compile_program(_BOND_VERT, _BOND_FRAG)
             self._prog_flat = _compile_program(_FLAT_VERT, _FLAT_FRAG)
+            self._prog_bg = _compile_program(_CHECKER_VERT, _CHECKER_FRAG)
+            self._vao_bg = int(gl.glGenVertexArrays(1))
 
             self._vao_sphere = int(gl.glGenVertexArrays(1))
             self._vbo_sphere = int(gl.glGenBuffers(1))
@@ -1048,16 +1131,35 @@ class AtomicGLViewport(QOpenGLWidget):
     def paintGL(self) -> None:
         if not self._gl_ready or self._gl_failed:
             return
+        mode = self.backdrop_mode
+        dark_bg = (mode != "white") and (self.scene.dark_backdrop if self.scene is not None else self.dark_backdrop)
+        if mode == "white":
+            gl.glClearColor(1.0, 1.0, 1.0, 1.0)
+        elif mode == "transparent":
+            gl.glClearColor(0.86, 0.88, 0.91, 1.0)
+        else:
+            gl.glClearColor(0.082, 0.090, 0.110, 1.0)
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
+
+        if self.has_blender_preview():
+            return
+
+        if mode == "transparent" and self._prog_bg:
+            gl.glDisable(gl.GL_DEPTH_TEST)
+            gl.glDepthMask(gl.GL_FALSE)
+            gl.glUseProgram(self._prog_bg)
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog_bg, "uTilePx"), float(12.0 * dpr))
+            gl.glBindVertexArray(self._vao_bg)
+            gl.glDrawArrays(gl.GL_TRIANGLE_STRIP, 0, 4)
+            gl.glBindVertexArray(0)
+            gl.glUseProgram(0)
+            gl.glDepthMask(gl.GL_TRUE)
+
         gl.glEnable(gl.GL_DEPTH_TEST)
         gl.glDepthFunc(gl.GL_LEQUAL)
         gl.glEnable(gl.GL_BLEND)
         gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
-        dark_bg = self.scene.dark_backdrop if self.scene is not None else self.dark_backdrop
-        if dark_bg:
-            gl.glClearColor(0.082, 0.090, 0.110, 1.0)
-        else:
-            gl.glClearColor(0.910, 0.918, 0.929, 1.0)
-        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
 
         if self.scene is None:
             return
@@ -1121,7 +1223,7 @@ class AtomicGLViewport(QOpenGLWidget):
         return None
 
     def mousePressEvent(self, event: Any) -> None:
-        if self.scene is None:
+        if self.emblem_mode or self.scene is None:
             return
         pos = event.position() if hasattr(event, "position") else QPointF(event.pos())
         btn = event.button()
@@ -1218,7 +1320,7 @@ class AtomicGLViewport(QOpenGLWidget):
         self.camera_settled.emit()
 
     def wheelEvent(self, event: Any) -> None:
-        if self.scene is None:
+        if self.emblem_mode or self.scene is None:
             return
         delta = event.angleDelta().y() if hasattr(event, "angleDelta") else 0
         if delta == 0:
@@ -1246,13 +1348,13 @@ class AtomicGLViewport(QOpenGLWidget):
         if self._gl_ready and not self._gl_failed:
             try:
                 self.makeCurrent()
-                vaos = [v for v in (self._vao_sphere, self._vao_bond, self._vao_lines, self._vao_poly) if v]
+                vaos = [v for v in (self._vao_sphere, self._vao_bond, self._vao_lines, self._vao_poly, self._vao_bg) if v]
                 vbos = [v for v in (self._vbo_sphere, self._vbo_bond, self._vbo_lines, self._vbo_poly) if v]
                 if vaos:
                     gl.glDeleteVertexArrays(len(vaos), vaos)
                 if vbos:
                     gl.glDeleteBuffers(len(vbos), vbos)
-                for prog in (self._prog_sphere, self._prog_bond, self._prog_flat):
+                for prog in (self._prog_sphere, self._prog_bond, self._prog_flat, self._prog_bg):
                     if prog:
                         gl.glDeleteProgram(prog)
                 self.doneCurrent()
