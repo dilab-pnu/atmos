@@ -79,6 +79,8 @@ out vec4 vMatParams;
 out float vNdcZCenter;
 out float vNdcZRadius;
 out float vDiamPx;
+out vec3 vWorldCenter;
+out float vWorldRadius;
 
 void main() {
     vec2 corners[4] = vec2[4](
@@ -109,6 +111,8 @@ void main() {
     vNdcZCenter = ndcZ;
     vNdcZRadius = ndcZRad;
     vDiamPx = 2.0 * rPx;
+    vWorldCenter = iCenter;
+    vWorldRadius = iRadius;
 }
 """
 
@@ -120,8 +124,16 @@ in vec4 vMatParams;
 in float vNdcZCenter;
 in float vNdcZRadius;
 in float vDiamPx;
+in vec3 vWorldCenter;
+in float vWorldRadius;
 
 uniform float uDarkBackdrop;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamBack;
+uniform int uNumLights;
+uniform vec4 uLightPosInt[8];
+uniform vec3 uLightCol[8];
 
 out vec4 FragColor;
 
@@ -170,6 +182,29 @@ void main() {
     vec3 lit = diffWeight + specTint * (specKey + specFill);
     lit += mix(vec3(0.16, 0.20, 0.26), baseCol * 0.45, uDarkBackdrop) * fresnel * 0.35;
 
+    if (uNumLights > 0) {
+        vec3 worldN = normalize(uCamRight * N.x + uCamUp * N.y + uCamBack * N.z);
+        vec3 worldP = vWorldCenter + worldN * vWorldRadius;
+        vec3 Vw = normalize(uCamBack);
+        for (int li = 0; li < uNumLights; ++li) {
+            vec3 lPos = uLightPosInt[li].xyz;
+            float lPow = uLightPosInt[li].w;
+            vec3 lCol = uLightCol[li];
+            if (distance(vWorldCenter, lPos) < 0.05) {
+                lit += mix(baseCol, lCol, 0.5) * (0.38 * lPow);
+            } else {
+                vec3 toL = lPos - worldP;
+                float d = length(toL);
+                vec3 L_pt = toL / max(0.001, d);
+                float att = lPow / (1.0 + 0.14 * d * d);
+                float ndl = max(dot(worldN, L_pt), 0.0);
+                vec3 Hw = normalize(L_pt + Vw);
+                float pSpec = pow(max(dot(worldN, Hw), 0.0), specPow) * 0.45;
+                lit += lCol * ((baseCol * ndl * 0.95 + vec3(pSpec)) * att);
+            }
+        }
+    }
+
     if (vMatParams.w > 0.5 && r > 0.91) {
         float ringMix = smoothstep(0.91, 0.99, r) * 0.45;
         vec3 outlineCol = (uDarkBackdrop > 0.5) ? vec3(0.62, 0.66, 0.72) : vec3(0.32, 0.36, 0.42);
@@ -208,6 +243,8 @@ out vec4 vColorAlpha;
 out float vZStart;
 out float vZEnd;
 out float vRadiusNdcZ;
+out vec3 vWorldStart;
+out vec3 vWorldEnd;
 
 void main() {
     vec2 quad[4] = vec2[4](
@@ -241,6 +278,8 @@ void main() {
     vZStart = z0;
     vZEnd = z1;
     vRadiusNdcZ = clamp(iRadius / max(1.0, uZHalfRange), 0.0001, 0.2);
+    vWorldStart = iStart;
+    vWorldEnd = iEnd;
 }
 """
 
@@ -251,8 +290,13 @@ in vec4 vColorAlpha;
 in float vZStart;
 in float vZEnd;
 in float vRadiusNdcZ;
+in vec3 vWorldStart;
+in vec3 vWorldEnd;
 
 uniform float uZHalfRange;
+uniform int uNumLights;
+uniform vec4 uLightPosInt[8];
+uniform vec3 uLightCol[8];
 
 out vec4 FragColor;
 
@@ -262,12 +306,84 @@ void main() {
     float shade = 0.45 + 0.55 * max(0.0, 0.55 * nz - 0.35 * across);
     float spec = pow(max(0.0, 0.72 * nz - 0.38 * across), 24.0) * 0.40;
     float aa = 1.0 - smoothstep(0.84, 1.0, abs(across));
-    vec3 col = clamp(vColorAlpha.rgb * shade + vec3(spec), 0.0, 1.0);
+    vec3 col = vColorAlpha.rgb * shade + vec3(spec);
+
+    if (uNumLights > 0) {
+        vec3 worldP = mix(vWorldStart, vWorldEnd, vAlongAcross.x);
+        for (int li = 0; li < uNumLights; ++li) {
+            vec3 toL = uLightPosInt[li].xyz - worldP;
+            float d = length(toL);
+            float att = uLightPosInt[li].w / (1.0 + 0.16 * d * d);
+            col += uLightCol[li] * (vColorAlpha.rgb * att * 0.85 * (0.45 + 0.55 * nz));
+        }
+    }
+    col = clamp(col, 0.0, 1.0);
 
     float zA = mix(vZStart, vZEnd, vAlongAcross.x);
     float zNdc = clamp(-zA / max(1.0, uZHalfRange) - nz * vRadiusNdcZ, -0.999, 0.999);
     gl_FragDepth = 0.5 * zNdc + 0.5;
     FragColor = vec4(col, vColorAlpha.a * aa);
+}
+"""
+
+_GLOW_VERT = """
+#version 330 core
+layout(location = 0) in vec3 iCenter;
+layout(location = 1) in vec2 iRadAtomHalo;
+layout(location = 2) in vec4 iColorAlpha;
+
+uniform vec3 uTarget;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamBack;
+uniform float uPxPerA;
+uniform vec2 uHalfCanvasPx;
+uniform float uZHalfRange;
+
+out vec2 vQuad;
+out vec4 vColorAlpha;
+out float vInnerFrac;
+
+void main() {
+    vec2 corners[4] = vec2[4](
+        vec2(-1.0, -1.0),
+        vec2( 1.0, -1.0),
+        vec2(-1.0,  1.0),
+        vec2( 1.0,  1.0)
+    );
+    vec2 corner = corners[gl_VertexID];
+    vec3 rel = iCenter - uTarget;
+    float sx = dot(rel, uCamRight) * uPxPerA;
+    float sy = dot(rel, uCamUp) * uPxPerA;
+    float rOuterPx = max(6.0, iRadAtomHalo.y * uPxPerA);
+    vec2 ndcCenter = vec2(sx / uHalfCanvasPx.x, sy / uHalfCanvasPx.y);
+    vec2 ndcRad = vec2(rOuterPx / uHalfCanvasPx.x, rOuterPx / uHalfCanvasPx.y);
+    gl_Position = vec4(ndcCenter + corner * ndcRad, 0.90, 1.0);
+    vQuad = corner;
+    vColorAlpha = iColorAlpha;
+    vInnerFrac = clamp((iRadAtomHalo.x * 0.45) / max(0.01, iRadAtomHalo.y), 0.0, 0.85);
+}
+"""
+
+_GLOW_FRAG = """
+#version 330 core
+in vec2 vQuad;
+in vec4 vColorAlpha;
+in float vInnerFrac;
+
+out vec4 FragColor;
+
+void main() {
+    float r = length(vQuad);
+    if (r > 1.0) {
+        discard;
+    }
+    float t = clamp((r - vInnerFrac) / max(0.01, 1.0 - vInnerFrac), 0.0, 1.0);
+    float a = vColorAlpha.a * exp(-3.2 * t * t) * (1.0 - t * t);
+    if (a < 0.004) {
+        discard;
+    }
+    FragColor = vec4(vColorAlpha.rgb, a);
 }
 """
 
@@ -334,6 +450,95 @@ void main() {
     vec3 c0 = vec3(0.784, 0.812, 0.847); // #C8CFD8
     vec3 c1 = vec3(0.925, 0.937, 0.957); // #ECEFF4
     FragColor = vec4(mix(c0, c1, odd), 1.0);
+}
+"""
+
+_DOF_VERT = """
+#version 330 core
+out vec2 vUV;
+void main() {
+    vec2 quad[4] = vec2[4](
+        vec2(-1.0, -1.0),
+        vec2( 1.0, -1.0),
+        vec2(-1.0,  1.0),
+        vec2( 1.0,  1.0)
+    );
+    vec2 p = quad[gl_VertexID];
+    vUV = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+"""
+
+_DOF_FRAG = """
+#version 330 core
+in vec2 vUV;
+uniform sampler2D uColorTex;
+uniform sampler2D uDepthTex;
+uniform vec2 uTexelSize;
+uniform float uZHalfRange;
+uniform float uFocusOffset;
+uniform float uDofAperture;
+uniform float uPxPerADpr;
+uniform float uMaxCoCPx;
+uniform float uSceneMaxCoCPx;
+
+out vec4 FragColor;
+
+float calcCoC(float depth) {
+    if (depth > 0.9995) {
+        return 0.0;
+    }
+    float zNdc = 2.0 * depth - 1.0;
+    float zCam = -zNdc * uZHalfRange;
+    return clamp(abs(zCam - uFocusOffset) * uDofAperture * uPxPerADpr, 0.0, uMaxCoCPx);
+}
+
+void main() {
+    vec4 centerCol = texture(uColorTex, vUV);
+    float dCenter = texture(uDepthTex, vUV).r;
+    float cocCenter = calcCoC(dCenter);
+    float effRadius = cocCenter;
+
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float rotAng = ign * 6.2831853;
+    float searchR = min(uMaxCoCPx, max(1.5, uSceneMaxCoCPx));
+    for (int k = 0; k < 12; ++k) {
+        float ang = float(k) * 0.52359878 + rotAng * 0.15;
+        vec2 dir = vec2(cos(ang), sin(ang));
+        for (int ring = 1; ring <= 3; ++ring) {
+            float radPx = searchR * (float(ring) / 3.0);
+            vec2 uvTap = clamp(vUV + dir * radPx * uTexelSize, vec2(0.001), vec2(0.999));
+            float dTap = texture(uDepthTex, uvTap).r;
+            if (dTap < dCenter - 0.0015) {
+                float cTap = calcCoC(dTap);
+                if (radPx <= cTap + 1.5) {
+                    effRadius = max(effRadius, cTap);
+                }
+            }
+        }
+    }
+
+    if (effRadius < 0.55) {
+        FragColor = centerCol;
+        return;
+    }
+
+    vec3 acc = vec3(0.0);
+    const int N_TAPS = 36;
+    for (int i = 0; i < N_TAPS; ++i) {
+        float rNorm = sqrt((float(i) + 0.5) / float(N_TAPS));
+        float theta = (float(i) + 0.5) * 2.39996323 + rotAng;
+        float distPx = rNorm * effRadius;
+        vec2 off = vec2(cos(theta), sin(theta)) * distPx * uTexelSize;
+        vec2 uvTap = clamp(vUV + off, vec2(0.001), vec2(0.999));
+        vec3 sCol = texture(uColorTex, uvTap).rgb;
+        float dTap = texture(uDepthTex, uvTap).r;
+        float cocTap = calcCoC(dTap);
+        float tapCoC = (dTap < dCenter - 0.0015) ? cocTap : cocCenter;
+        float w = smoothstep(distPx - 1.0, distPx + 1.0, tapCoC);
+        acc += mix(centerCol.rgb, sCol, w);
+    }
+    FragColor = vec4(acc / float(N_TAPS), 1.0);
 }
 """
 
@@ -716,6 +921,8 @@ class AtomicGLViewport(QOpenGLWidget):
         self._prog_bond: int = 0
         self._prog_flat: int = 0
         self._prog_bg: int = 0
+        self._prog_glow: int = 0
+        self._prog_dof: int = 0
         self._vao_sphere: int = 0
         self._vbo_sphere: int = 0
         self._vao_bond: int = 0
@@ -725,11 +932,21 @@ class AtomicGLViewport(QOpenGLWidget):
         self._vao_poly: int = 0
         self._vbo_poly: int = 0
         self._vao_bg: int = 0
+        self._vao_glow: int = 0
+        self._vbo_glow: int = 0
+        self._fbo_dof: int = 0
+        self._tex_dof_color: int = 0
+        self._tex_dof_depth: int = 0
+        self._dof_fbo_size: tuple[int, int] = (0, 0)
 
         self._n_atoms: int = 0
         self._n_bonds: int = 0
         self._n_line_verts: int = 0
         self._n_poly_verts: int = 0
+        self._n_glows: int = 0
+        self._light_pos_int: np.ndarray = np.zeros((8, 4), dtype=np.float32)
+        self._light_col: np.ndarray = np.zeros((8, 3), dtype=np.float32)
+        self._n_lights: int = 0
         self._z_half_range: float = 50.0
 
         self._dragging: bool = False
@@ -915,7 +1132,19 @@ class AtomicGLViewport(QOpenGLWidget):
             self._prog_bond = _compile_program(_BOND_VERT, _BOND_FRAG)
             self._prog_flat = _compile_program(_FLAT_VERT, _FLAT_FRAG)
             self._prog_bg = _compile_program(_CHECKER_VERT, _CHECKER_FRAG)
+            self._prog_glow = _compile_program(_GLOW_VERT, _GLOW_FRAG)
+            self._prog_dof = _compile_program(_DOF_VERT, _DOF_FRAG)
             self._vao_bg = int(gl.glGenVertexArrays(1))
+
+            self._vao_glow = int(gl.glGenVertexArrays(1))
+            self._vbo_glow = int(gl.glGenBuffers(1))
+            gl.glBindVertexArray(self._vao_glow)
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self._vbo_glow)
+            stride_g = 9 * 4
+            for loc, cnt, off in ((0, 3, 0), (1, 2, 3 * 4), (2, 4, 5 * 4)):
+                gl.glEnableVertexAttribArray(loc)
+                gl.glVertexAttribPointer(loc, cnt, gl.GL_FLOAT, gl.GL_FALSE, stride_g, ctypes.c_void_p(off))
+                gl.glVertexAttribDivisor(loc, 1)
 
             self._vao_sphere = int(gl.glGenVertexArrays(1))
             self._vbo_sphere = int(gl.glGenBuffers(1))
@@ -973,6 +1202,8 @@ class AtomicGLViewport(QOpenGLWidget):
             self._n_bonds = 0
             self._n_line_verts = 0
             self._n_poly_verts = 0
+            self._n_glows = 0
+            self._n_lights = 0
             return
 
         scene = self.scene
@@ -1112,6 +1343,38 @@ class AtomicGLViewport(QOpenGLWidget):
         else:
             self._n_poly_verts = 0
 
+        # 4. Point lights & soft radial halo billboards for emitter atoms
+        self._light_pos_int.fill(0.0)
+        self._light_col.fill(0.0)
+        glow_rows: list[list[float]] = []
+        n_lights = 0
+        if scene.show_atoms and scene.light_sources and len(scene.positions) > 0:
+            for lcfg in scene.light_sources:
+                li = int(lcfg.get("index", -1))
+                if not (0 <= li < len(scene.positions)):
+                    continue
+                pos3 = scene.positions[li]
+                rad = float(scene.radii[li])
+                l_int = max(0.05, float(lcfg.get("intensity", 1.0)))
+                halo_mult = max(0.0, float(lcfg.get("halo", 1.0)))
+                rc, gc, bc = _hex_to_rgb01(str(lcfg.get("color", "#38BDF8")))
+                if n_lights < 8:
+                    self._light_pos_int[n_lights] = (float(pos3[0]), float(pos3[1]), float(pos3[2]), float(l_int))
+                    self._light_col[n_lights] = (rc, gc, bc)
+                    n_lights += 1
+                if halo_mult > 0.01:
+                    r_halo = max(rad + 0.15, rad * (1.0 + 2.6 * halo_mult))
+                    peak_a = min(0.78, 0.44 * l_int * min(1.4, halo_mult))
+                    glow_rows.append([float(pos3[0]), float(pos3[1]), float(pos3[2]), rad, r_halo, rc, gc, bc, peak_a])
+        self._n_lights = n_lights
+        if glow_rows:
+            garr = np.ascontiguousarray(np.asarray(glow_rows, dtype=np.float32))
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self._vbo_glow)
+            gl.glBufferData(gl.GL_ARRAY_BUFFER, garr.nbytes, garr, gl.GL_STATIC_DRAW)
+            self._n_glows = len(glow_rows)
+        else:
+            self._n_glows = 0
+
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
 
     def _set_common_uniforms(self, prog: int, px_per_a: float) -> None:
@@ -1128,6 +1391,58 @@ class AtomicGLViewport(QOpenGLWidget):
         gl.glUniform2f(gl.glGetUniformLocation(prog, "uHalfCanvasPx"), float(cw * 0.5), float(ch * 0.5))
         gl.glUniform1f(gl.glGetUniformLocation(prog, "uZHalfRange"), float(self._z_half_range))
 
+    def _set_light_uniforms(self, prog: int) -> None:
+        loc_n = gl.glGetUniformLocation(prog, "uNumLights")
+        if loc_n >= 0:
+            gl.glUniform1i(loc_n, int(self._n_lights))
+        if self._n_lights > 0:
+            loc_p = gl.glGetUniformLocation(prog, "uLightPosInt")
+            loc_c = gl.glGetUniformLocation(prog, "uLightCol")
+            if loc_p >= 0:
+                gl.glUniform4fv(loc_p, self._n_lights, self._light_pos_int[: self._n_lights])
+            if loc_c >= 0:
+                gl.glUniform3fv(loc_c, self._n_lights, self._light_col[: self._n_lights])
+
+    def _ensure_dof_fbo(self, fb_w: int, fb_h: int, default_fbo: int) -> bool:
+        if self._fbo_dof and self._dof_fbo_size == (fb_w, fb_h):
+            return True
+        try:
+            if not self._fbo_dof:
+                self._fbo_dof = int(gl.glGenFramebuffers(1))
+            if not self._tex_dof_color:
+                self._tex_dof_color = int(gl.glGenTextures(1))
+            if not self._tex_dof_depth:
+                self._tex_dof_depth = int(gl.glGenTextures(1))
+
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self._tex_dof_color)
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, fb_w, fb_h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)
+
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self._tex_dof_depth)
+            gl.glTexImage2D(
+                gl.GL_TEXTURE_2D, 0, gl.GL_DEPTH_COMPONENT24, fb_w, fb_h, 0, gl.GL_DEPTH_COMPONENT, gl.GL_FLOAT, None
+            )
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)
+
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self._fbo_dof)
+            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self._tex_dof_color, 0)
+            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_DEPTH_ATTACHMENT, gl.GL_TEXTURE_2D, self._tex_dof_depth, 0)
+            ok = gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) == gl.GL_FRAMEBUFFER_COMPLETE
+            gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, default_fbo)
+            if ok:
+                self._dof_fbo_size = (fb_w, fb_h)
+            return bool(ok)
+        except Exception:
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, default_fbo)
+            return False
+
     def paintGL(self) -> None:
         if not self._gl_ready or self._gl_failed:
             return
@@ -1143,6 +1458,23 @@ class AtomicGLViewport(QOpenGLWidget):
 
         if self.has_blender_preview():
             return
+        if self.scene is None:
+            return
+
+        if self._geom_dirty:
+            self._upload_scene_buffers()
+
+        use_dof = bool(self.scene.dof_enabled and self.scene.dof_aperture > 1e-4 and self._prog_dof)
+        default_fbo = int(self.defaultFramebufferObject()) if use_dof else 0
+        vp_rect = gl.glGetIntegerv(gl.GL_VIEWPORT) if use_dof else None
+        fb_w = max(16, int(vp_rect[2])) if vp_rect is not None else max(16, int(self.width()))
+        fb_h = max(16, int(vp_rect[3])) if vp_rect is not None else max(16, int(self.height()))
+        fbo_bound = False
+        if use_dof and self._ensure_dof_fbo(fb_w, fb_h, default_fbo):
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self._fbo_dof)
+            gl.glViewport(0, 0, fb_w, fb_h)
+            gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
+            fbo_bound = True
 
         if mode == "transparent" and self._prog_bg:
             gl.glDisable(gl.GL_DEPTH_TEST)
@@ -1161,12 +1493,18 @@ class AtomicGLViewport(QOpenGLWidget):
         gl.glEnable(gl.GL_BLEND)
         gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
 
-        if self.scene is None:
-            return
-        if self._geom_dirty:
-            self._upload_scene_buffers()
-
         px_per_a = self._px_per_angstrom()
+
+        # 0. Soft radial glow underlay for emitter atoms
+        if self._n_glows > 0:
+            gl.glDisable(gl.GL_DEPTH_TEST)
+            gl.glDepthMask(gl.GL_FALSE)
+            gl.glUseProgram(self._prog_glow)
+            self._set_common_uniforms(self._prog_glow, px_per_a)
+            gl.glBindVertexArray(self._vao_glow)
+            gl.glDrawArraysInstanced(gl.GL_TRIANGLE_STRIP, 0, 4, self._n_glows)
+            gl.glDepthMask(gl.GL_TRUE)
+            gl.glEnable(gl.GL_DEPTH_TEST)
 
         # 1. Cell / lines
         if self._n_line_verts > 0:
@@ -1179,6 +1517,7 @@ class AtomicGLViewport(QOpenGLWidget):
         if self._n_bonds > 0:
             gl.glUseProgram(self._prog_bond)
             self._set_common_uniforms(self._prog_bond, px_per_a)
+            self._set_light_uniforms(self._prog_bond)
             gl.glBindVertexArray(self._vao_bond)
             gl.glDrawArraysInstanced(gl.GL_TRIANGLE_STRIP, 0, 4, self._n_bonds)
 
@@ -1186,6 +1525,7 @@ class AtomicGLViewport(QOpenGLWidget):
         if self._n_atoms > 0:
             gl.glUseProgram(self._prog_sphere)
             self._set_common_uniforms(self._prog_sphere, px_per_a)
+            self._set_light_uniforms(self._prog_sphere)
             gl.glUniform1f(gl.glGetUniformLocation(self._prog_sphere, "uDarkBackdrop"), 1.0 if dark_bg else 0.0)
             gl.glBindVertexArray(self._vao_sphere)
             gl.glDrawArraysInstanced(gl.GL_TRIANGLE_STRIP, 0, 4, self._n_atoms)
@@ -1198,6 +1538,46 @@ class AtomicGLViewport(QOpenGLWidget):
             gl.glBindVertexArray(self._vao_poly)
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, self._n_poly_verts)
             gl.glDepthMask(gl.GL_TRUE)
+
+        # 5. Depth-of-Field (Bokeh) fullscreen post-process
+        if fbo_bound and vp_rect is not None:
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, default_fbo)
+            gl.glViewport(int(vp_rect[0]), int(vp_rect[1]), fb_w, fb_h)
+            gl.glDisable(gl.GL_DEPTH_TEST)
+            gl.glDisable(gl.GL_BLEND)
+            gl.glUseProgram(self._prog_dof)
+
+            dpr_eff = fb_w / max(1.0, float(self.width()))
+            px_per_a_dpr = px_per_a * dpr_eff
+            max_coc_px = 28.0 * dpr_eff
+            if len(self.scene.positions) > 0:
+                _, _, back = quat_to_axes(self.scene.quat)
+                z_cams = (self.scene.positions - self.scene.target) @ back
+                max_dz = float(np.max(np.abs(z_cams - self.scene.dof_focus_offset))) + float(np.max(self.scene.radii))
+            else:
+                max_dz = 10.0
+            scene_max_coc_px = min(max_coc_px, max(1.0, max_dz * float(self.scene.dof_aperture) * px_per_a_dpr))
+
+            gl.glActiveTexture(gl.GL_TEXTURE0)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self._tex_dof_color)
+            gl.glUniform1i(gl.glGetUniformLocation(self._prog_dof, "uColorTex"), 0)
+            gl.glActiveTexture(gl.GL_TEXTURE1)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self._tex_dof_depth)
+            gl.glUniform1i(gl.glGetUniformLocation(self._prog_dof, "uDepthTex"), 1)
+            gl.glUniform2f(gl.glGetUniformLocation(self._prog_dof, "uTexelSize"), 1.0 / fb_w, 1.0 / fb_h)
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog_dof, "uZHalfRange"), float(self._z_half_range))
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog_dof, "uFocusOffset"), float(self.scene.dof_focus_offset))
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog_dof, "uDofAperture"), float(self.scene.dof_aperture))
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog_dof, "uPxPerADpr"), float(px_per_a_dpr))
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog_dof, "uMaxCoCPx"), float(max_coc_px))
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog_dof, "uSceneMaxCoCPx"), float(scene_max_coc_px))
+
+            gl.glBindVertexArray(self._vao_bg)
+            gl.glDrawArrays(gl.GL_TRIANGLE_STRIP, 0, 4)
+            gl.glActiveTexture(gl.GL_TEXTURE1)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+            gl.glActiveTexture(gl.GL_TEXTURE0)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
 
         gl.glBindVertexArray(0)
         gl.glUseProgram(0)
@@ -1348,13 +1728,18 @@ class AtomicGLViewport(QOpenGLWidget):
         if self._gl_ready and not self._gl_failed:
             try:
                 self.makeCurrent()
-                vaos = [v for v in (self._vao_sphere, self._vao_bond, self._vao_lines, self._vao_poly, self._vao_bg) if v]
-                vbos = [v for v in (self._vbo_sphere, self._vbo_bond, self._vbo_lines, self._vbo_poly) if v]
+                vaos = [v for v in (self._vao_sphere, self._vao_bond, self._vao_lines, self._vao_poly, self._vao_bg, self._vao_glow) if v]
+                vbos = [v for v in (self._vbo_sphere, self._vbo_bond, self._vbo_lines, self._vbo_poly, self._vbo_glow) if v]
+                texs = [t for t in (self._tex_dof_color, self._tex_dof_depth) if t]
+                if self._fbo_dof:
+                    gl.glDeleteFramebuffers(1, [self._fbo_dof])
+                if texs:
+                    gl.glDeleteTextures(len(texs), texs)
                 if vaos:
                     gl.glDeleteVertexArrays(len(vaos), vaos)
                 if vbos:
                     gl.glDeleteBuffers(len(vbos), vbos)
-                for prog in (self._prog_sphere, self._prog_bond, self._prog_flat, self._prog_bg):
+                for prog in (self._prog_sphere, self._prog_bond, self._prog_flat, self._prog_bg, self._prog_glow, self._prog_dof):
                     if prog:
                         gl.glDeleteProgram(prog)
                 self.doneCurrent()
