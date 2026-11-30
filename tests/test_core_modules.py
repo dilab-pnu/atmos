@@ -105,6 +105,43 @@ class TestCoreModules(unittest.TestCase):
         ):
             self.assertIs(getattr(gui, sym), getattr(core, sym), msg=f"Re-export mismatch for {sym}")
 
+    def test_ai_copilot_prompt_parser_and_provider_discovery(self) -> None:
+        fenced = (
+            "Sure, enabling polyhedra.\n"
+            "```json\n"
+            '{"reply": "Enabled Mn polyhedra.", "actions": [{"type": "set_polyhedra", "enabled": true, "centers": ["Mn"]}]}\n'
+            "```\n"
+        )
+        reply1, acts1 = core.parse_ai_response(fenced)
+        self.assertEqual(reply1, "Enabled Mn polyhedra.")
+        self.assertEqual(len(acts1), 1)
+        self.assertEqual(acts1[0]["action"], "set_polyhedra")
+        self.assertTrue(acts1[0]["enabled"])
+
+        wrapped = (
+            'Here is the update {"reply": "Set {white} backdrop.", '
+            '"actions": [{"action": "set_display", "backdrop": "White"}]} Done!'
+        )
+        reply2, acts2 = core.parse_ai_response(wrapped)
+        self.assertEqual(reply2, "Set {white} backdrop.")
+        self.assertEqual(acts2, [{"action": "set_display", "backdrop": "White"}])
+
+        plain_reply, plain_acts = core.parse_ai_response("This structure has 12 atoms in C2/m symmetry.")
+        self.assertEqual(plain_reply, "This structure has 12 atoms in C2/m symmetry.")
+        self.assertEqual(plain_acts, [])
+
+        prompt = core.build_ai_prompt(
+            "Highlight Li_4h blue",
+            {"atom_count": 4, "unique_site_labels": ["Li_4h"]},
+            history=[("user", "Hello"), ("assistant", "Hi")],
+        )
+        self.assertIn("Highlight Li_4h blue", prompt)
+        self.assertIn("Li_4h", prompt)
+        self.assertIn("USER: Hello", prompt)
+
+        providers = core.discover_ai_providers(probe_ollama_http=False)
+        self.assertEqual([p.id for p in providers], ["codex", "claude", "copilot", "gemini", "ollama"])
+
 
 if __name__ == "__main__":
     unittest.main()

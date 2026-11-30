@@ -515,6 +515,85 @@ class TestQtGui(unittest.TestCase):
                 win.close()
                 self.app.processEvents()
 
+    def test_ai_tab_chat_live_control_and_single_step_undo(self) -> None:
+        import tempfile
+        from unittest import mock
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ext = td / "li2mno3_oct.extxyz"
+            ext.write_text(
+                "8\n"
+                'Lattice="10 0 0 0 10 0 0 0 10" Properties=species:S:1:pos:R:3:site_label:S:1\n'
+                "Li 5.0 5.0 5.0 Li_4h\n"
+                "Mn 0.0 0.0 0.0 Mn1\n"
+                "O  1.9 0.0 0.0 O1\n"
+                "O -1.9 0.0 0.0 O2\n"
+                "O  0.0 1.9 0.0 O3\n"
+                "O  0.0 -1.9 0.0 O4\n"
+                "O  0.0 0.0 1.9 O5\n"
+                "O  0.0 0.0 -1.9 O6\n",
+                encoding="utf-8",
+            )
+
+            win = AtomicStudioQtWindow(
+                initial_input=str(ext),
+                prompt_missing_blender=False,
+                enable_welcome_cycles=False,
+            )
+            win._preview_worker.request = lambda _payload: None  # type: ignore[method-assign]
+            try:
+                ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+                self.assertTrue(ok)
+                orig_li_color = str(win._vp_scene.colors[0]).upper()
+                orig_backdrop = win.backdrop_mode
+                orig_poly = win.chk_polyhedra.isChecked()
+                orig_dof = win.chk_dof.isChecked()
+                orig_lights = set(win._light_atom_indices)
+
+                win.switch_tab("ai")
+                self.assertEqual(win.tabs.currentIndex(), 3)
+
+                mock_actions = [
+                    {"action": "set_display", "backdrop": "White"},
+                    {"action": "set_element_colors", "site_colors": {"Li_4h": "#1263D1"}},
+                    {"action": "set_polyhedra", "enabled": True, "centers": ["Mn"], "ligands": ["O"], "cutoff": 2.2},
+                    {"action": "set_light_source", "elements": ["Mn"], "color": "#245BFF", "power": 1.4, "halo": 1.45},
+                    {"action": "set_dof", "enabled": True, "blur": 0.8},
+                ]
+                with mock.patch(
+                    "atomic_blender.qt_gui.window.run_ai_copilot_turn",
+                    return_value=("Applied Li_4h color, MnO6 polyhedra, glow, and Bokeh.", mock_actions, ""),
+                ):
+                    if win._current_ai_provider() is not None:
+                        win._ai_providers[win.combo_ai_provider.currentIndex()].installed = True
+                    win.entry_ai_prompt.setText("Style crystal with Mn glow and white background")
+                    win._on_ai_send_clicked()
+                    done = _process_until(self.app, lambda: (not win._ai_busy) and win.backdrop_mode == "white")
+                    self.assertTrue(done)
+
+                self.assertEqual(win.backdrop_mode, "white")
+                self.assertTrue(win.chk_polyhedra.isChecked())
+                self.assertGreaterEqual(len(win._vp_scene.polyhedra), 1)
+                self.assertEqual(win._light_atom_indices, {1})
+                self.assertEqual(win._light_custom_color, "#245BFF")
+                self.assertTrue(win.chk_dof.isChecked())
+                self.assertEqual(str(win._vp_scene.colors[0]).upper(), "#1263D1")
+                self.assertIn("Applied Li_4h color", win.ai_chat_box.toPlainText())
+
+                # A single Undo reverts the entire AI turn cleanly
+                win.undo()
+                self.app.processEvents()
+                self.assertEqual(win.backdrop_mode, orig_backdrop)
+                self.assertEqual(win.chk_polyhedra.isChecked(), orig_poly)
+                self.assertEqual(win.chk_dof.isChecked(), orig_dof)
+                self.assertEqual(win._light_atom_indices, orig_lights)
+                self.assertEqual(str(win._vp_scene.colors[0]).upper(), orig_li_color)
+            finally:
+                win.close()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
