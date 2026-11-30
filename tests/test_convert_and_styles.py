@@ -1273,6 +1273,24 @@ class TestAtomicBlender(unittest.TestCase):
                 for lnk in links:
                     self.assertTrue(lnk.is_file())
                     self.assertEqual(lnk.name, "Atomic Blender Studio.lnk")
+                import subprocess
+
+                desc_res = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        f"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; (New-Object -ComObject WScript.Shell).CreateShortcut('{str(links[0])}').Description",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=True,
+                )
+                desc_val = desc_res.stdout.strip()
+                self.assertNotIn("?", desc_val)
+                self.assertEqual(desc_val, "Atomic Blender Studio - Publication Atomic Structure Renderer")
 
     def test_review_fixes_pbc_polyhedra_scalebar_batch_neb_and_spatial_contacts(self) -> None:
         import time

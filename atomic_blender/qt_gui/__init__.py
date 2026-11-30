@@ -61,6 +61,8 @@ def launch_qt_gui(initial_input: str | None = None) -> int:
 
     win = AtomicStudioQtWindow(initial_input=initial_input, prompt_missing_blender=True)
     win.show()
+    win.raise_()
+    win.activateWindow()
     if owns_app:
         return int(app.exec())
     return 0
