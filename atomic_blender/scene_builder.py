@@ -629,6 +629,8 @@ def _apply_camera_dof(
         dof.focus_distance = d_focus
         dof.aperture_fstop = max(0.0005, 1.0 / (2.0 * aperture * d_focus))
         dof.aperture_blades = int(view.get("dof_blades", 0))
+        cam_obj.data["atomic_dof_aperture"] = float(aperture)
+        cam_obj.data["atomic_dof_focus_offset"] = float(cam_dist - d_focus)
         return
 
     dof_cfg = (framing_data or {}).get("dof") or ((style or {}).get("camera", {}) or {}).get("dof")
@@ -648,6 +650,8 @@ def _apply_camera_dof(
         dof.focus_distance = d_focus
         dof.aperture_fstop = max(0.0005, 1.0 / (2.0 * aperture * d_focus))
         dof.aperture_blades = int(dof_cfg.get("blades", 0))
+        cam_obj.data["atomic_dof_aperture"] = float(aperture)
+        cam_obj.data["atomic_dof_focus_offset"] = float(offset)
     else:
         dof.use_dof = False
 
@@ -752,6 +756,9 @@ def export_camera_view(scene: bpy.types.Scene, cam_obj: bpy.types.Object) -> dic
         "fit_to_scene": False,
         "dof_enabled": bool(dof.use_dof) if dof is not None else False,
         "dof_focus_distance": float(dof.focus_distance) if dof is not None else 200.0,
+        "dof_focus_offset": float(cam_obj.data.get("atomic_dof_focus_offset", 0.0)),
+        "dof_aperture": float(cam_obj.data.get("atomic_dof_aperture", 0.072)),
+        "dof_blades": int(dof.aperture_blades) if dof is not None else 0,
     }
 
 
@@ -961,12 +968,14 @@ def build_scene(
     for elem, a_val, col_hex in sorted({(sym, round(a, 3), col_h) for sym, a, col_h in zip(symbols, alphas, atom_colors)}):
         mat_kwargs = _element_material_kwargs(elem, style)
         safe_col = col_hex.lstrip("#")
-        elem_materials[(elem, a_val, col_hex)] = make_material(
+        mat = make_material(
             f"mat_{elem}_{safe_col}_{int(round(a_val * 1000))}",
             col_hex,
             alpha=a_val,
             **mat_kwargs,
         )
+        mat["atomic_element"] = elem
+        elem_materials[(elem, a_val, col_hex)] = mat
     for elem, a_val, r_val, col_hex in sorted(
         {(sym, round(a, 3), round(rs, 3), col_h) for sym, a, rs, col_h in zip(symbols, alphas, r_scales, atom_colors)}
     ):
@@ -1029,6 +1038,7 @@ def build_scene(
                     emission_strength=0.35 * l_int,
                     **mat_kwargs,
                 )
+                em_mat["atomic_element"] = elem
                 em_mesh = _create_uv_sphere_mesh(
                     name=f"proto_emitter_{l_idx}_{elem}",
                     radius=rad,
@@ -1349,16 +1359,21 @@ def _apply_fast_preview_cycles_settings(scene: bpy.types.Scene) -> None:
 
 def _update_scene_materials_in_place(scene: bpy.types.Scene, style: dict[str, Any]) -> bool:
     """Update Principled BSDF & world background in place; return False if full node rebuild is needed."""
-    skip_prefixes = ("mat_bond_", "mat_cell", "mat_poly_", "mat_dashed_", "mat_arrow_")
+    skip_prefixes = ("mat_bond_", "mat_cell", "mat_cellvec_", "mat_poly_", "mat_dashed_", "mat_arrow_")
     atom_mats = [m for m in bpy.data.materials if m.name.startswith("mat_") and not m.name.startswith(skip_prefixes)]
     if not atom_mats:
         return False
 
     for mat in atom_mats:
-        parts = mat.name.split("_")
-        if len(parts) < 4:
-            continue
-        elem = parts[1]
+        elem = str(mat.get("atomic_element") or "")
+        if not elem:
+            parts = mat.name.split("_")
+            if parts[1:2] == ["emitter"] and len(parts) >= 4:
+                elem = parts[3]
+            elif len(parts) >= 4:
+                elem = parts[1]
+            else:
+                continue
         nt = getattr(mat, "node_tree", None)
         if nt is None:
             return False
@@ -1415,6 +1430,7 @@ def run_preview_server() -> None:
     current_geom_key: str | None = None
     cached_framing: dict[str, Any] | None = None
     cached_style: dict[str, Any] | None = None
+    first_build = True
     print("PREVIEW_READY", flush=True)
 
     for raw_line in sys.stdin:
@@ -1459,12 +1475,13 @@ def run_preview_server() -> None:
                     crop_z=_parse_crop_z(cmd.get("crop_z")),
                     resolution=res,
                     bonds_mode_override=cmd.get("bonds"),
-                    reset_factory=True,
+                    reset_factory=first_build,
                     fit_override=bool(cmd.get("fit_view", False)),
                     radius_scale=float(cmd.get("radius_scale", 1.0)),
                     bond_color_override=cmd.get("bond_color"),
                     show_cell_override=False if cmd.get("no_cell", False) else None,
                 )
+                first_build = False
                 _apply_fast_preview_cycles_settings(bpy.context.scene)
                 current_scene_key = scene_key
                 current_geom_key = geom_key
@@ -1494,7 +1511,11 @@ def run_preview_server() -> None:
             bpy.ops.render.render(write_still=True)
             print(f"PREVIEW_DONE {seq} {out_path}", flush=True)
         except Exception as exc:
-            print(f"PREVIEW_ERR {seq} {exc}", flush=True)
+            current_scene_key = None
+            current_geom_key = None
+            cached_framing = None
+            msg = " ".join(str(exc).splitlines())
+            print(f"PREVIEW_ERR {seq} {msg}", flush=True)
 
 
 def main() -> None:

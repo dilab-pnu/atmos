@@ -90,6 +90,7 @@ from atomic_blender.viewport3d import (
     ViewportScene,
     atom_label,
     compose_dual_view_panel,
+    compute_cell_parameters,
     direction_to_quat,
     find_coordination_polyhedra,
     find_dashed_contacts,
@@ -257,24 +258,25 @@ class _WelcomeCyclesWorker:
             try:
                 if proc.poll() is None:
                     proc.kill()
-                proc.wait(timeout=1.0)
             except Exception:
                 pass
-        if self._tmp_dir is not None:
-            try:
-                self._tmp_dir.cleanup()
-            except Exception:
-                pass
-            self._tmp_dir = None
 
     def _run(self, blender_exe: str) -> None:
+        tmp_obj: tempfile.TemporaryDirectory[str] | None = None
         try:
             from PIL import Image
+
+            cache_dir = Path.home() / ".atomic_blender" / "cache" / "welcome_v2"
+            cached_frames = [cache_dir / f"final_{k:02d}.png" for k in range(N_WELCOME_FRAMES)]
+            if all(p.is_file() and p.stat().st_size > 100 for p in cached_frames):
+                with self._lock:
+                    if not self._stopped:
+                        self._on_ready([str(p) for p in cached_frames])
+                return
 
             tmp_obj = tempfile.TemporaryDirectory(prefix="atomic_welcome_live_")
             with self._lock:
                 if self._stopped:
-                    tmp_obj.cleanup()
                     return
                 self._tmp_dir = tmp_obj
             tmp_path = Path(tmp_obj.name)
@@ -378,6 +380,7 @@ class _WelcomeCyclesWorker:
                 if self._stopped or rc != 0:
                     return
 
+            cache_dir.mkdir(parents=True, exist_ok=True)
             final_paths: list[str] = []
             for k in range(N_WELCOME_FRAMES):
                 main_p = frames_dir / f"main_{k:02d}.png"
@@ -389,8 +392,10 @@ class _WelcomeCyclesWorker:
                     if bp.is_file():
                         fg = Image.blend(fg, Image.open(bp).convert("RGBA"), weight)
                         break
-                out_p = frames_dir / f"final_{k:02d}.png"
-                fg.save(out_p, format="PNG")
+                out_p = cache_dir / f"final_{k:02d}.png"
+                tmp_cache = cache_dir / f".tmp_final_{k:02d}.png"
+                fg.save(tmp_cache, format="PNG")
+                os.replace(tmp_cache, out_p)
                 final_paths.append(str(out_p))
 
             with self._lock:
@@ -398,6 +403,14 @@ class _WelcomeCyclesWorker:
                     self._on_ready(final_paths)
         except Exception:
             return
+        finally:
+            if tmp_obj is not None:
+                try:
+                    tmp_obj.cleanup()
+                except Exception:
+                    pass
+            with self._lock:
+                self._tmp_dir = None
 
 
 class _InstantEmblemCanvas(QWidget):
@@ -764,6 +777,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self._structure_summary: str = ""
 
         self._vp_scene: ViewportScene | None = None
+        self._vp_base_radii: np.ndarray | None = None
         self._use_interactive_cam: bool = False
         self._selected_atoms: set[int] = set()
         self._selection_order: list[int] = []
@@ -772,6 +786,15 @@ class AtomicStudioQtWindow(QMainWindow):
         self._light_custom_color: str = ""
         self._dof_focus_atoms: set[int] = set()
         self._show_atoms: bool = True
+        self._style_file_cache: dict[tuple[str, int], dict[str, Any]] = {}
+        self._raw_preview_pil: Any = None
+        self._blender_probe_failed: bool = False
+        self._atom_list_sig: Any = None
+        self._render_snap: dict[str, Any] | None = None
+        self._inspect_debounce = QTimer(self)
+        self._inspect_debounce.setSingleShot(True)
+        self._inspect_debounce.setInterval(140)
+        self._inspect_debounce.timeout.connect(self._schedule_inspect)
 
         self._history = UndoHistory(max_depth=50)
         self._restoring_history: bool = False
@@ -989,6 +1012,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.viewport = AtomicGLViewport()
         self.viewport.camera_changed.connect(self._on_gl_camera_changed)
         self.viewport.camera_settled.connect(self._on_gl_camera_settled)
+        self.viewport.axes_moved.connect(self._record_history_snapshot)
         self.viewport.atom_clicked.connect(self._on_gl_atom_clicked)
         self.viewport.interaction_started.connect(self._on_gl_interaction_started)
 
@@ -1109,11 +1133,14 @@ class AtomicStudioQtWindow(QMainWindow):
         self.chk_labels = QCheckBox("Atom Labels")
         for chk in (
             self.chk_show_axes,
+            self.chk_scale_bar,
+            self.chk_labels,
+        ):
+            chk.toggled.connect(self._on_overlay_toggle_changed)
+        for chk in (
             self.chk_cell_vectors,
             self.chk_polyhedra,
-            self.chk_scale_bar,
             self.chk_hbonds,
-            self.chk_labels,
         ):
             chk.toggled.connect(self._on_display_control_changed)
         ov_grid.addWidget(self.chk_show_axes, 0, 0)
@@ -1144,7 +1171,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.slider_scale.setRange(30, 200)
         self.slider_scale.setValue(100)
         self.slider_scale.valueChanged.connect(self._on_scale_slider_changed)
-        self.slider_scale.sliderReleased.connect(self._on_display_control_changed)
+        self.slider_scale.sliderReleased.connect(self._on_scale_slider_released)
         self.lbl_scale = QLabel("1.00×")
         self.lbl_scale.setMinimumWidth(38)
         al.addWidget(self.slider_scale, 1, 1)
@@ -1294,7 +1321,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.slider_light_halo.setRange(0, 250)
         self.slider_light_halo.setValue(100)
         self.slider_light_halo.valueChanged.connect(self._on_light_halo_changed)
-        self.slider_light_halo.sliderReleased.connect(self._on_light_slider_released)
+        self.slider_light_halo.sliderReleased.connect(self._record_history_snapshot)
         self.lbl_light_halo = QLabel("100%")
         self.lbl_light_halo.setMinimumWidth(38)
         lhalo_row.addWidget(self.slider_light_halo, 1)
@@ -1415,7 +1442,7 @@ class AtomicStudioQtWindow(QMainWindow):
         for idx_s, sp in enumerate((self.spin_rep_x, self.spin_rep_y, self.spin_rep_z), start=1):
             sp.setRange(1, 20)
             sp.setValue(1)
-            sp.valueChanged.connect(self._schedule_inspect)
+            sp.valueChanged.connect(self._inspect_debounce.start)
             cg.addWidget(sp, 0, idx_s)
 
         self.chk_wrap = QCheckBox("Wrap PBC")
@@ -1475,6 +1502,7 @@ class AtomicStudioQtWindow(QMainWindow):
         rg.addWidget(QLabel("Blender"), 4, 0)
         self.entry_blender = QLineEdit()
         self.entry_blender.setPlaceholderText("Auto-detect")
+        self.entry_blender.textChanged.connect(lambda _t: setattr(self, "_blender_probe_failed", False))
         self.btn_browse_blender = QPushButton("...")
         self.btn_browse_blender.setMaximumWidth(28)
         self.btn_browse_blender.clicked.connect(self._browse_blender)
@@ -1500,8 +1528,10 @@ class AtomicStudioQtWindow(QMainWindow):
     def _detect_blender_initial(self) -> None:
         try:
             exe = str(find_blender_executable())
+            self._blender_probe_failed = False
             self.entry_blender.setText(exe)
         except FileNotFoundError:
+            self._blender_probe_failed = True
             if self._prompt_missing_blender:
                 self.lbl_status.setText("Blender not auto-detected — OpenGL 3D works; set Blender path in Scene tab for Cycles.")
 
@@ -1635,11 +1665,24 @@ class AtomicStudioQtWindow(QMainWindow):
                 if not p.is_file():
                     self._bridge.inspect_done.emit(req_seq, path, f"File not found: {p.name}", None, "missing")
                     return
+                from collections import Counter
                 from atomic_blender.convert import read_structure_frames
 
                 frames = read_structure_frames(p, replicate=rep, wrap=wrap)
-                eff_rep = rep if (frames and frames[0].get("has_cell", False)) else (1, 1, 1)
-                summary = inspect_structure_summary(path, replicate=eff_rep)
+                if frames:
+                    f0 = frames[0]
+                    syms0 = f0.get("symbols", [])
+                    counts = Counter(syms0)
+                    formula = "".join(f"{el}{cnt if cnt > 1 else ''}" for el, cnt in counts.items()) or "empty"
+                    has_cell0 = bool(f0.get("has_cell", False))
+                    if has_cell0:
+                        a_l, b_l, c_l, al, be, ga = compute_cell_parameters(f0["cell"])
+                        cell_txt = f" | cell {a_l:.2f}×{b_l:.2f}×{c_l:.2f} Å ({al:.1f}°, {be:.1f}°, {ga:.1f}°)"
+                    else:
+                        cell_txt = " | non-periodic"
+                    summary = f"{p.name} | {len(syms0)} atoms ({formula}){cell_txt}"
+                else:
+                    summary = f"{p.name} | 0 atoms"
                 if len(frames) > 1:
                     summary = f"{summary} | {len(frames)} frames"
                 self._bridge.inspect_done.emit(req_seq, path, summary, frames, "")
@@ -1650,6 +1693,13 @@ class AtomicStudioQtWindow(QMainWindow):
 
     def _ensure_viewport_mounted(self) -> None:
         if self.canvas_stack.indexOf(self.viewport) < 0:
+            try:
+                from atomic_blender.qt_gui import _GL_WARMUP_LOCK
+
+                with _GL_WARMUP_LOCK:
+                    pass
+            except Exception:
+                pass
             self.canvas_stack.addWidget(self.viewport)
 
     def _on_inspect_done(self, req_seq: int, req_path: str, summary: str, frames_obj: Any, err: str) -> None:
@@ -1662,6 +1712,8 @@ class AtomicStudioQtWindow(QMainWindow):
 
         frames = [dict(f) for f in frames_obj]
         self._structure_summary = summary
+        self._raw_preview_pil = None
+        self._atom_list_sig = None
         self._selected_atoms.clear()
         self._selection_order.clear()
         self._light_atom_indices.clear()
@@ -1688,8 +1740,6 @@ class AtomicStudioQtWindow(QMainWindow):
         else:
             self.traj_bar.hide()
 
-        self._ensure_viewport_mounted()
-        self.canvas_stack.setCurrentWidget(self.viewport)
         self._rebuild_viewport(reset_camera=True, trigger_preview=True)
         self.lbl_status.setText(f"Loaded {Path(req_path).name} (GL 3D ready)")
 
@@ -1710,7 +1760,13 @@ class AtomicStudioQtWindow(QMainWindow):
     def _resolve_style_dict(self, for_dark_bg: bool | None = None) -> dict[str, Any]:
         try:
             sp = resolve_style_path(self.combo_style.currentText().strip() or "default")
-            data = json.loads(sp.read_text(encoding="utf-8"))
+            mtime_ns = int(sp.stat().st_mtime_ns) if sp.is_file() else 0
+            ck = (str(sp), mtime_ns)
+            base_data = self._style_file_cache.get(ck)
+            if base_data is None:
+                base_data = json.loads(sp.read_text(encoding="utf-8"))
+                self._style_file_cache[ck] = base_data
+            data = copy.deepcopy(base_data)
         except Exception:
             data = {}
         if self._custom_element_colors:
@@ -1765,6 +1821,23 @@ class AtomicStudioQtWindow(QMainWindow):
             try:
                 vd = json.loads(Path(self._view_file_value).read_text(encoding="utf-8"))
                 q = tuple(float(x) for x in vd["rotation_quaternion"])
+                if not bool(vd.get("fit_to_scene", False)) and "location" in vd and "ortho_scale" in vd:
+                    vp.quat = (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+                    vp.ortho_scale = float(vd["ortho_scale"])
+                    _, _, back = quat_to_axes(vp.quat)
+                    loc = np.asarray(vd["location"], dtype=np.float64)
+                    cam_dist = max(10.0, float(vd.get("clip_end", 1000.0)) * 0.25)
+                    if "dof_focus_distance" in vd and "dof_focus_offset" in vd:
+                        cam_dist = float(vd["dof_focus_distance"]) + float(vd["dof_focus_offset"])
+                    elif len(vp.positions) > 0:
+                        max_ext = max(float(np.max(np.linalg.norm(vp.positions, axis=1))), vp.ortho_scale * 0.6)
+                        cam_dist = max(200.0, max_ext * 4.0)
+                    vp.target = loc - back * cam_dist
+                    if "dof_enabled" in vd:
+                        vp.dof_enabled = bool(vd["dof_enabled"])
+                        vp.dof_focus_offset = float(vd.get("dof_focus_offset", 0.0))
+                        vp.dof_aperture = float(vd.get("dof_aperture", vp.dof_aperture))
+                    return
                 vp.fit_camera(quat=q, aspect=aspect, crop_z=crop_z)  # type: ignore[arg-type]
                 return
             except Exception:
@@ -1773,12 +1846,13 @@ class AtomicStudioQtWindow(QMainWindow):
         q = preset_to_quat(self._view_preset_value, cell)
         vp.fit_camera(quat=q, aspect=aspect, crop_z=crop_z)
 
-    def _refresh_structure_annotations(self, style: dict[str, Any]) -> None:
+    def _refresh_structure_annotations(self, style: dict[str, Any]) -> tuple[np.ndarray, np.ndarray] | None:
         if self._structure_cache is None:
-            return
+            return None
         syms = self._structure_cache.get("symbols", [])
         pos = self._structure_cache.get("positions", [])
         n = len(syms)
+        precomputed_bonds: tuple[np.ndarray, np.ndarray] | None = None
         dashed: list[list[int]] = []
         if self.chk_hbonds.isChecked() and n > 1 and len(pos) == n:
             from atomic_blender.viewport3d import _find_bonds
@@ -1789,7 +1863,14 @@ class AtomicStudioQtWindow(QMainWindow):
                 bond_cfg["mode"] = b_mode
                 bond_cfg["enabled"] = b_mode != "none"
             pos_arr = np.asarray(pos, dtype=np.float64)
-            bi, bj = _find_bonds(syms, pos_arr, bond_cfg)
+            ghost_start = self._structure_cache.get("ghost_start_index")
+            bi, bj = _find_bonds(
+                syms,
+                pos_arr,
+                bond_cfg,
+                ghost_start_index=int(ghost_start) if ghost_start is not None else None,
+            )
+            precomputed_bonds = (bi, bj)
             for ia, ib in find_dashed_contacts(syms, pos_arr, bond_i=bi, bond_j=bj, mode="hbond", d_min=1.55, d_max=2.55):
                 dashed.append([ia, ib])
         if self._structure_cache.get("dashed_bonds", []) != dashed:
@@ -1826,8 +1907,14 @@ class AtomicStudioQtWindow(QMainWindow):
             else:
                 self._structure_cache.pop("light_sources", None)
             self._written_struct_version = -1
+        return precomputed_bonds
 
-    def _rebuild_viewport(self, reset_camera: bool = False, trigger_preview: bool = False) -> None:
+    def _rebuild_viewport(
+        self,
+        reset_camera: bool = False,
+        trigger_preview: bool = False,
+        record_undo: bool = True,
+    ) -> None:
         if self._structure_cache is None:
             return
         prev_cam = None
@@ -1835,7 +1922,7 @@ class AtomicStudioQtWindow(QMainWindow):
             prev_cam = (self._vp_scene.quat, self._vp_scene.target.copy(), self._vp_scene.ortho_scale)
 
         style = self._resolve_style_dict()
-        self._refresh_structure_annotations(style)
+        precomputed_bonds = self._refresh_structure_annotations(style)
         r_scale, b_mode, b_col = self._effective_bonds_and_scale()
 
         vp = ViewportScene.from_neutral_dict(
@@ -1856,19 +1943,21 @@ class AtomicStudioQtWindow(QMainWindow):
             show_measure_overlay=bool(self.chk_selection_outline.isChecked()),
             selection_order=list(self._selection_order),
             show_cell_vectors=bool(self.chk_cell_vectors.isChecked()),
+            precomputed_bonds=precomputed_bonds,
         )
         if prev_cam is not None:
             vp.quat, vp.target, vp.ortho_scale = prev_cam
         else:
             self._apply_view_to_viewport(vp)
         self._vp_scene = vp
+        self._vp_base_radii = vp.radii / max(1e-4, float(r_scale))
         self._sync_dof_state(trigger_blender=False, clear_preview=False, redraw=False)
 
         self._refresh_atom_list()
         self._update_measurement_label()
         self._ensure_viewport_mounted()
-        if self.canvas_stack.currentWidget() is not self.viewport:
-            self.canvas_stack.setCurrentWidget(self.viewport)
+        self._preview_seq += 1
+        self._raw_preview_pil = None
         self.viewport.clear_blender_preview()
         self.viewport.set_scene(
             vp,
@@ -1879,7 +1968,10 @@ class AtomicStudioQtWindow(QMainWindow):
             material_finish=self.combo_texture.currentText().strip().lower(),
             backdrop_mode=self.backdrop_mode,
         )
-        self._record_history_snapshot()
+        if self.canvas_stack.currentWidget() is not self.viewport:
+            self.canvas_stack.setCurrentWidget(self.viewport)
+        if record_undo:
+            self._record_history_snapshot()
         if trigger_preview:
             self._request_blender_preview()
 
@@ -1909,7 +2001,29 @@ class AtomicStudioQtWindow(QMainWindow):
 
     def _on_scale_slider_changed(self, val: int) -> None:
         self.lbl_scale.setText(f"{val / 100.0:.2f}×")
-        self._rebuild_viewport(reset_camera=False, trigger_preview=False)
+        if self._vp_scene is not None and self._vp_base_radii is not None and len(self._vp_base_radii) == len(self._vp_scene.radii):
+            self._vp_scene.radii = self._vp_base_radii * (val / 100.0)
+            self._vp_scene._bond_cache_key = None
+            self._preview_seq += 1
+            self._raw_preview_pil = None
+            self.viewport.clear_blender_preview()
+            self.viewport.mark_geometry_dirty()
+            self.viewport.update()
+        else:
+            self._rebuild_viewport(reset_camera=False, trigger_preview=False, record_undo=False)
+
+    def _on_scale_slider_released(self) -> None:
+        self._record_history_snapshot()
+        self._request_blender_preview()
+
+    def _on_overlay_toggle_changed(self, *_args: Any) -> None:
+        if self._vp_scene is not None:
+            self._vp_scene.show_axes = bool(self.chk_show_axes.isChecked())
+            self._vp_scene.show_scale_bar = bool(self.chk_scale_bar.isChecked())
+            self._vp_scene.show_labels = bool(self.chk_labels.isChecked())
+            self.viewport._overlay.update()
+            self.viewport.update()
+            self._record_history_snapshot()
 
     def _on_display_control_changed(self, *_args: Any) -> None:
         self._rebuild_viewport(reset_camera=False, trigger_preview=True)
@@ -1919,7 +2033,18 @@ class AtomicStudioQtWindow(QMainWindow):
         self.welcome_widget.set_backdrop_mode(mode)
         self.viewport.set_backdrop_mode(mode)
         if self._vp_scene is not None:
-            self._rebuild_viewport(reset_camera=False, trigger_preview=True)
+            self._vp_scene.dark_backdrop = self._is_dark_backdrop()
+            self.viewport.dark_backdrop = self._is_dark_backdrop()
+            need_preview = bool(self.chk_show_cell.isChecked() and self._vp_scene.has_cell)
+            self.viewport.mark_geometry_dirty()
+            self.viewport.update()
+            self.viewport._overlay.update()
+            self._record_history_snapshot()
+            if need_preview:
+                self._preview_seq += 1
+                self._raw_preview_pil = None
+                self.viewport.clear_blender_preview()
+                self._request_blender_preview()
 
     def _on_welcome_cycles_ready(self, frame_paths: Any) -> None:
         if isinstance(frame_paths, list) and frame_paths:
@@ -2032,18 +2157,33 @@ class AtomicStudioQtWindow(QMainWindow):
         self._record_history_snapshot()
 
     # ---- Selection & Spotlight ----
-    def _refresh_atom_list(self) -> None:
+    def _refresh_atom_list(self, force: bool = False) -> None:
         self.atom_list.blockSignals(True)
-        self.atom_list.clear()
-        if self._structure_cache is not None:
+        try:
+            if self._structure_cache is None:
+                self.atom_list.clear()
+                self._atom_list_sig = None
+                return
             syms = self._structure_cache.get("symbols", [])
             pos = self._structure_cache.get("positions", [])
+            head = tuple((round(float(xyz[0]), 3), round(float(xyz[1]), 3), round(float(xyz[2]), 3)) for xyz in pos[:32])
+            tail = tuple((round(float(xyz[0]), 3), round(float(xyz[1]), 3), round(float(xyz[2]), 3)) for xyz in pos[-8:]) if len(pos) > 32 else ()
+            sig = (len(syms), tuple(syms), head, tail)
+            if not force and self._atom_list_sig == sig and self.atom_list.count() == len(syms):
+                for idx in range(len(syms)):
+                    it = self.atom_list.item(idx)
+                    if it is not None:
+                        it.setSelected(idx in self._selected_atoms)
+                return
+            self.atom_list.clear()
             for idx, (sym, xyz) in enumerate(zip(syms, pos)):
                 item = QListWidgetItem(f"{atom_label(idx, sym):<5} ({xyz[0]:6.2f}, {xyz[1]:6.2f}, {xyz[2]:6.2f})")
                 self.atom_list.addItem(item)
                 if idx in self._selected_atoms:
                     item.setSelected(True)
-        self.atom_list.blockSignals(False)
+            self._atom_list_sig = sig
+        finally:
+            self.atom_list.blockSignals(False)
 
     def _on_atom_list_selection_changed(self) -> None:
         sel = {self.atom_list.row(it) for it in self.atom_list.selectedItems()}
@@ -2116,7 +2256,8 @@ class AtomicStudioQtWindow(QMainWindow):
         else:
             alphas = [1.0] * n
 
-        if self._structure_cache.get("alphas") != alphas:
+        alphas_changed = self._structure_cache.get("alphas") != alphas
+        if alphas_changed:
             self._structure_cache["alphas"] = alphas
             self._written_struct_version = -1
 
@@ -2124,8 +2265,13 @@ class AtomicStudioQtWindow(QMainWindow):
             self._vp_scene.selected_atoms = set(self._selected_atoms)
             self._vp_scene.selection_order = list(self._selection_order)
             self._vp_scene.atom_alphas = np.clip(np.asarray(alphas, dtype=np.float64), 0.02, 1.0)
+            if alphas_changed:
+                self._preview_seq += 1
+                self._raw_preview_pil = None
+                self.viewport.clear_blender_preview()
             self.viewport.mark_geometry_dirty()
             self.viewport.update()
+            self.viewport._overlay.update()
 
         if sync_list:
             self._refresh_atom_list()
@@ -2191,7 +2337,7 @@ class AtomicStudioQtWindow(QMainWindow):
             f"Color: {self._light_custom_color}" if self._light_custom_color else "Color: Auto"
         )
 
-    def _sync_light_sources(self, trigger_blender: bool = False) -> None:
+    def _sync_light_sources(self, trigger_blender: bool = False, clear_preview: bool = True) -> None:
         lights = self._build_light_sources_list()
         if self._structure_cache is not None and self._structure_cache.get("light_sources", []) != lights:
             if lights:
@@ -2201,6 +2347,10 @@ class AtomicStudioQtWindow(QMainWindow):
             self._written_struct_version = -1
         if self._vp_scene is not None:
             self._vp_scene.light_sources = list(lights)
+            if clear_preview:
+                self._preview_seq += 1
+                self._raw_preview_pil = None
+                self.viewport.clear_blender_preview()
             self.viewport.mark_geometry_dirty()
             self.viewport.update()
         self._refresh_light_source_ui()
@@ -2211,13 +2361,18 @@ class AtomicStudioQtWindow(QMainWindow):
         if self._structure_cache is None or not self._selected_atoms:
             self.lbl_status.setText("Select 1 or more atoms first to set as light source")
             return
-        self._light_atom_indices = set(self._selected_atoms)
+        chosen = sorted(self._selected_atoms)[:16]
+        truncated = len(self._selected_atoms) > 16
+        self._light_atom_indices = set(chosen)
         self._selected_atoms.clear()
         self._selection_order.clear()
         self._sync_selection_and_alphas(trigger_blender=False)
         self._sync_light_sources(trigger_blender=True)
         self._record_history_snapshot()
-        self.lbl_status.setText(f"Atom light source set on {len(self._light_atom_indices)} atom(s)")
+        msg = f"Atom light source set on {len(self._light_atom_indices)} atom(s)"
+        if truncated:
+            msg += " (capped at 16 max emitters)"
+        self.lbl_status.setText(msg)
 
     def _on_clear_light_sources(self) -> None:
         if not self._light_atom_indices:
@@ -2244,11 +2399,21 @@ class AtomicStudioQtWindow(QMainWindow):
 
     def _on_light_power_changed(self, val: int) -> None:
         self.lbl_light_power.setText(f"{val / 100.0:.1f}×")
-        self._sync_light_sources(trigger_blender=False)
+        self._sync_light_sources(trigger_blender=False, clear_preview=True)
 
     def _on_light_halo_changed(self, val: int) -> None:
         self.lbl_light_halo.setText(f"{val}%")
-        self._sync_light_sources(trigger_blender=False)
+        if self._raw_preview_pil is not None and self._vp_scene is not None and not self.viewport.is_interacting:
+            self._sync_light_sources(trigger_blender=False, clear_preview=False)
+            comp = render_emitter_glow_underlay(
+                self._raw_preview_pil.copy(),
+                self._vp_scene,
+                self._raw_preview_pil.width,
+                self._raw_preview_pil.height,
+            )
+            self.viewport.set_blender_preview(comp)
+        else:
+            self._sync_light_sources(trigger_blender=False, clear_preview=True)
 
     def _on_light_slider_released(self) -> None:
         self._request_blender_preview()
@@ -2378,10 +2543,16 @@ class AtomicStudioQtWindow(QMainWindow):
             return
         self._trajectory_index = idx
         self._structure_cache = dict(self._trajectory_frames[idx])
+        n = len(self._structure_cache.get("symbols", []))
+        self._selected_atoms = {i for i in self._selected_atoms if 0 <= i < n}
+        self._selection_order = [i for i in self._selection_order if i in self._selected_atoms]
+        self._light_atom_indices = {i for i in self._light_atom_indices if 0 <= i < n}
+        self._dof_focus_atoms = {i for i in self._dof_focus_atoms if 0 <= i < n}
         self._structure_version += 1
         self._written_struct_version = -1
         self.lbl_frame.setText(f"Frame {idx + 1}/{len(self._trajectory_frames)}")
-        self._rebuild_viewport(reset_camera=False, trigger_preview=False)
+        self._rebuild_viewport(reset_camera=False, trigger_preview=False, record_undo=False)
+        self._sync_selection_and_alphas(trigger_blender=False, sync_list=False)
 
     # ---- Fast Low-Spec Auto Blender Preview ----
     def _request_blender_preview(self) -> None:
@@ -2391,19 +2562,28 @@ class AtomicStudioQtWindow(QMainWindow):
             return
         blender_raw = self.entry_blender.text().strip()
         if not blender_raw:
+            if self._blender_probe_failed:
+                return
             try:
                 blender_raw = str(find_blender_executable())
+                self._blender_probe_failed = False
                 self.entry_blender.setText(blender_raw)
             except FileNotFoundError:
+                self._blender_probe_failed = True
                 return
         blender_path = Path(blender_raw).expanduser()
         if not blender_path.is_file():
             return
 
-        struct_json = Path(self._preview_tmp_dir.name) / "preview_structure.json"
-        if self._written_struct_version != self._structure_version or not struct_json.is_file():
-            struct_json.write_text(json.dumps(self._structure_cache), encoding="utf-8")
-            self._written_struct_version = self._structure_version
+        self._preview_seq += 1
+        seq = self._preview_seq
+        slot = seq % 4
+        tmp_root = Path(self._preview_tmp_dir.name)
+        struct_json = tmp_root / f"preview_structure_{slot}.json"
+        struct_tmp = tmp_root / f".tmp_struct_{slot}.json"
+        struct_tmp.write_text(json.dumps(self._structure_cache), encoding="utf-8")
+        os.replace(struct_tmp, struct_json)
+        self._written_struct_version = self._structure_version
 
         style_name = self.combo_style.currentText().strip() or "default"
         style_path = resolve_style_path(style_name)
@@ -2412,8 +2592,10 @@ class AtomicStudioQtWindow(QMainWindow):
         fin_key = self.combo_texture.currentText().strip().lower()
         dark_cell = self.backdrop_mode == "dark"
         if self._custom_element_colors or fin_key != "studio" or dark_cell:
-            eff_style_path = Path(self._preview_tmp_dir.name) / "preview_style.json"
-            eff_style_path.write_text(json.dumps(self._resolve_style_dict(for_dark_bg=dark_cell), indent=2), encoding="utf-8")
+            eff_style_path = tmp_root / f"preview_style_{slot}.json"
+            st_tmp = tmp_root / f".tmp_style_{slot}.json"
+            st_tmp.write_text(json.dumps(self._resolve_style_dict(for_dark_bg=dark_cell), indent=2), encoding="utf-8")
+            os.replace(st_tmp, eff_style_path)
 
         prev_w, prev_h = compute_preview_resolution(self._res_w, self._res_h, max_side=640)
         prev_samples = (
@@ -2425,6 +2607,10 @@ class AtomicStudioQtWindow(QMainWindow):
         r_scale, b_mode, b_col = self._effective_bonds_and_scale()
         crop_z = "auto" if self._crop_z_mode == "auto" else (self._crop_z_custom if self._crop_z_mode == "custom" else None)
 
+        geom_lights = [
+            {"index": lc.get("index"), "color": lc.get("color"), "intensity": lc.get("intensity")}
+            for lc in self._structure_cache.get("light_sources", [])
+        ]
         geom_payload = [
             self._structure_version,
             str(style_path),
@@ -2440,14 +2626,12 @@ class AtomicStudioQtWindow(QMainWindow):
             list(self._structure_cache.get("dashed_bonds", [])),
             len(self._structure_cache.get("polyhedra", [])),
             bool(self._structure_cache.get("show_cell_vectors", False)),
-            list(self._structure_cache.get("light_sources", [])),
+            geom_lights,
         ]
         geom_key = json.dumps(geom_payload)
         scene_key = json.dumps(geom_payload + [fin_key])
 
-        self._preview_seq += 1
-        seq = self._preview_seq
-        out_png = Path(self._preview_tmp_dir.name) / f"preview_{seq % 2}.png"
+        out_png = tmp_root / f"preview_{slot}.png"
         if not self._busy:
             self.lbl_status.setText("Rendering fast Blender preview...")
         self._preview_worker.request(
@@ -2477,7 +2661,7 @@ class AtomicStudioQtWindow(QMainWindow):
             self.lbl_status.setText(msg)
 
     def _on_preview_done(self, seq: int, out_png_str: str) -> None:
-        if seq != self._preview_seq or self.viewport.is_interacting:
+        if seq != self._preview_seq or self.viewport.is_interacting or not self.chk_auto_preview.isChecked():
             return
         png_path = Path(out_png_str)
         if not png_path.is_file():
@@ -2485,9 +2669,11 @@ class AtomicStudioQtWindow(QMainWindow):
         try:
             from PIL import Image
 
-            pil_img = Image.open(png_path).convert("RGBA")
+            raw_img = Image.open(png_path).convert("RGBA")
+            self._raw_preview_pil = raw_img
+            pil_img = raw_img
             if self._vp_scene is not None and self._vp_scene.light_sources:
-                pil_img = render_emitter_glow_underlay(pil_img, self._vp_scene, pil_img.width, pil_img.height)
+                pil_img = render_emitter_glow_underlay(raw_img.copy(), self._vp_scene, raw_img.width, raw_img.height)
             self.viewport.set_blender_preview(pil_img)
             if not self._busy:
                 self.lbl_status.setText("Blender preview ready (drag for 60fps GL 3D)")
@@ -2649,6 +2835,26 @@ class AtomicStudioQtWindow(QMainWindow):
         out_png = Path(cfg.output_path).expanduser() if cfg.output_path.strip() else in_path.with_suffix(".png")
         self.entry_output.setText(str(out_png))
         args = build_render_cli_args(cli_cfg, out_png=out_png)
+        snap_vp = None
+        if self._vp_scene is not None:
+            snap_vp = copy.copy(self._vp_scene)
+            snap_vp.quat = tuple(self._vp_scene.quat)
+            snap_vp.target = self._vp_scene.target.copy()
+            snap_vp.light_sources = [dict(lc) for lc in self._vp_scene.light_sources]
+            snap_vp.selected_atoms = set(self._vp_scene.selected_atoms)
+            snap_vp.selection_order = list(self._vp_scene.selection_order)
+        self._render_snap = {
+            "vp": snap_vp,
+            "res_w": int(self._res_w),
+            "res_h": int(self._res_h),
+            "dpi": int(self._target_dpi),
+            "save_bg": self.save_bg_mode,
+            "dark_backdrop": self._is_dark_backdrop(),
+            "scale_bar": bool(self.chk_scale_bar.isChecked()),
+            "show_axes": bool(self.chk_show_axes.isChecked()),
+            "labels": bool(self.chk_labels.isChecked()),
+            "sel_outline": bool(self._selected_atoms and self.chk_selection_outline.isChecked()),
+        }
         self._task_start = time.monotonic()
         self._render_cancelled = False
         self._set_busy(True, "Running High-Res Cycles render...")
@@ -2690,32 +2896,42 @@ class AtomicStudioQtWindow(QMainWindow):
                 try:
                     from PIL import Image
 
+                    rs = self._render_snap or {}
+                    rvp = rs.get("vp", self._vp_scene)
+                    r_w = int(rs.get("res_w", self._res_w))
+                    r_h = int(rs.get("res_h", self._res_h))
+                    r_dpi = int(rs.get("dpi", self._target_dpi))
+                    save_bg = str(rs.get("save_bg", self.save_bg_mode))
+                    overlay_dark = (save_bg == "dark") if save_bg in ("dark", "white") else bool(rs.get("dark_backdrop", self._is_dark_backdrop()))
+
                     out_img = Image.open(target_path).convert("RGBA")
-                    if self._vp_scene is not None and self._vp_scene.light_sources:
-                        out_img = render_emitter_glow_underlay(out_img, self._vp_scene, out_img.width, out_img.height)
-                    save_bg = self.save_bg_mode
-                    overlay_dark = (save_bg == "dark") if save_bg in ("dark", "white") else self._is_dark_backdrop()
-                    if self.chk_scale_bar.isChecked() and self._vp_scene is not None:
-                        render_scale_bar_overlay(out_img, self._vp_scene.ortho_scale, self._res_w, self._res_h, dark_backdrop=overlay_dark)
-                    if self.chk_show_axes.isChecked():
-                        q = self._vp_scene.quat if self._vp_scene is not None else (1.0, 0.0, 0.0, 0.0)
-                        cv = self._vp_scene.cell_vecs if (self._vp_scene is not None and self._vp_scene.has_cell) else None
+                    if rvp is not None and rvp.light_sources:
+                        out_img = render_emitter_glow_underlay(out_img, rvp, out_img.width, out_img.height)
+                    if rs.get("scale_bar", self.chk_scale_bar.isChecked()) and rvp is not None:
+                        render_scale_bar_overlay(out_img, rvp.ortho_scale, r_w, r_h, dark_backdrop=overlay_dark)
+                    if rs.get("show_axes", self.chk_show_axes.isChecked()):
+                        q = rvp.quat if rvp is not None else (1.0, 0.0, 0.0, 0.0)
+                        cv = rvp.cell_vecs if (rvp is not None and rvp.has_cell) else None
                         render_reference_axes_overlay(out_img, q, show_labels=True, dark_backdrop=overlay_dark, cell_vecs=cv)
-                    if self._vp_scene is not None and (self.chk_labels.isChecked() or (self._selected_atoms and self.chk_selection_outline.isChecked())):
+                    draw_lbls = bool(rs.get("labels", self.chk_labels.isChecked()))
+                    draw_sel = bool(rs.get("sel_outline", self._selected_atoms and self.chk_selection_outline.isChecked()))
+                    if rvp is not None and (draw_lbls or draw_sel):
                         render_atom_labels_and_selection_overlay(
                             out_img,
-                            self._vp_scene,
-                            self._res_w,
-                            self._res_h,
-                            draw_labels=bool(self.chk_labels.isChecked()),
-                            draw_selection=bool(self._selected_atoms and self.chk_selection_outline.isChecked()),
+                            rvp,
+                            r_w,
+                            r_h,
+                            draw_labels=draw_lbls,
+                            draw_selection=draw_sel,
                         )
                     final_img = composite_export_background(out_img, save_bg)
                     final_img.save(target_path)
-                    embed_png_dpi(target_path, self._target_dpi)
+                    embed_png_dpi(target_path, r_dpi)
                     self.viewport.set_blender_preview(final_img)
                 except Exception as exc:
                     self._append_log(f"Post-process warning: {exc}")
+                finally:
+                    self._render_snap = None
             self._set_busy(False, f"Rendered {target_path.name} in {elapsed:.1f}s ({self._target_dpi} DPI)")
         elif mode == "open_blender":
             self._set_busy(False, f"Opening {target_path.name} in Blender...")
@@ -2741,6 +2957,7 @@ class AtomicStudioQtWindow(QMainWindow):
         panel_style = self._resolve_style_dict(for_dark_bg=dark_bg) if panel_struct else None
         panel_crop_z = self._parse_crop_z_tuple()
         self._task_start = time.monotonic()
+        self._render_cancelled = False
         self._set_busy(True, "Rendering Top + Side panel...")
 
         def worker() -> None:
@@ -2750,6 +2967,9 @@ class AtomicStudioQtWindow(QMainWindow):
                 tmp_p = Path(tmp_dir)
                 top_png, side_png = tmp_p / "top.png", tmp_p / "side.png"
                 for preset, out_p in (("c", top_png), ("side-oblique", side_png)):
+                    if self._render_cancelled:
+                        self._bridge.panel_done.emit(1, str(panel_png), "Cancelled")
+                        return
                     c = GuiRenderConfig(
                         input_path=cli_cfg.input_path,
                         output_path=str(out_p),
@@ -2769,12 +2989,23 @@ class AtomicStudioQtWindow(QMainWindow):
                         blender_exe=cli_cfg.blender_exe,
                     )
                     proc = self._popen_cli(build_render_cli_args(c, out_png=out_p))
-                    assert proc.stdout is not None
-                    for line in proc.stdout:
-                        self._bridge.render_log.emit(line.rstrip())
-                    rc = proc.wait()
-                    if rc != 0:
-                        self._bridge.panel_done.emit(int(rc), str(panel_png), f"Panel render exited with status {rc}")
+                    self._active_render_proc = proc
+                    try:
+                        assert proc.stdout is not None
+                        for line in proc.stdout:
+                            self._bridge.render_log.emit(line.rstrip())
+                        rc = proc.wait()
+                    finally:
+                        if proc.stdout is not None:
+                            try:
+                                proc.stdout.close()
+                            except Exception:
+                                pass
+                        if self._active_render_proc is proc:
+                            self._active_render_proc = None
+                    if rc != 0 or self._render_cancelled:
+                        msg = "Cancelled" if self._render_cancelled else f"Panel render exited with status {rc}"
+                        self._bridge.panel_done.emit(int(rc if rc != 0 else 1), str(panel_png), msg)
                         return
                 top_img = Image.open(top_png).convert("RGBA")
                 side_img = Image.open(side_png).convert("RGBA")
@@ -2845,9 +3076,17 @@ class AtomicStudioQtWindow(QMainWindow):
         in_paths = [Path(f) for f in files]
         out_paths = resolve_batch_output_paths(in_paths, Path(out_dir))
         self._task_start = time.monotonic()
+        self._render_cancelled = False
         self._set_busy(True, f"Batch rendering 0/{len(in_paths)}...")
 
         save_bg = self.save_bg_mode
+        eff_style = cfg.style
+        fin_key = self.combo_texture.currentText().strip().lower()
+        save_dark_cell = save_bg == "dark"
+        if self._custom_element_colors or fin_key != "studio" or save_dark_cell:
+            st_p = Path(self._preview_tmp_dir.name) / "batch_style.json"
+            st_p.write_text(json.dumps(self._resolve_style_dict(for_dark_bg=save_dark_cell), indent=2), encoding="utf-8")
+            eff_style = str(st_p)
 
         def worker() -> None:
             from PIL import Image
@@ -2855,10 +3094,13 @@ class AtomicStudioQtWindow(QMainWindow):
             done_cnt = 0
             last_png = ""
             for inp, outp in zip(in_paths, out_paths):
+                if self._render_cancelled:
+                    self._bridge.batch_done.emit(1, done_cnt, len(in_paths), last_png)
+                    return
                 c = GuiRenderConfig(
                     input_path=str(inp),
                     output_path=str(outp),
-                    style=cfg.style,
+                    style=eff_style,
                     view_mode=cfg.view_mode,
                     view_preset=cfg.view_preset,
                     view_file=cfg.view_file,
@@ -2875,12 +3117,22 @@ class AtomicStudioQtWindow(QMainWindow):
                     blender_exe=cfg.blender_exe,
                 )
                 proc = self._popen_cli(build_render_cli_args(c, out_png=outp))
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    self._bridge.render_log.emit(line.rstrip())
-                rc = proc.wait()
-                if rc != 0:
-                    self._bridge.batch_done.emit(int(rc), done_cnt, len(in_paths), last_png)
+                self._active_render_proc = proc
+                try:
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        self._bridge.render_log.emit(line.rstrip())
+                    rc = proc.wait()
+                finally:
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
+                    if self._active_render_proc is proc:
+                        self._active_render_proc = None
+                if rc != 0 or self._render_cancelled:
+                    self._bridge.batch_done.emit(int(rc if rc != 0 else 1), done_cnt, len(in_paths), last_png)
                     return
                 if save_bg != "transparent" and outp.is_file():
                     composite_export_background(Image.open(outp), save_bg).save(outp)
@@ -3070,15 +3322,16 @@ class AtomicStudioQtWindow(QMainWindow):
             self._light_custom_color = str(snap.get("light_color", ""))
             self._dof_focus_atoms = {int(i) for i in snap.get("dof_focus_atoms", [])}
             self._refresh_light_source_ui()
-            self._rebuild_viewport(reset_camera=False, trigger_preview=False)
+            self._rebuild_viewport(reset_camera=False, trigger_preview=False, record_undo=False)
             cam = snap.get("camera")
             if isinstance(cam, dict) and self._vp_scene is not None:
                 self._vp_scene.quat = tuple(float(v) for v in cam["quat"])  # type: ignore[assignment]
                 self._vp_scene.ortho_scale = float(cam["ortho_scale"])
                 self._vp_scene.target = np.asarray(cam["target"], dtype=np.float64)
                 self._use_interactive_cam = True
-                self.viewport.update()
-            self._sync_selection_and_alphas(trigger_blender=True)
+                if self._dof_focus_atoms:
+                    self._sync_dof_state(trigger_blender=False, clear_preview=False, redraw=False)
+            self._sync_selection_and_alphas(trigger_blender=True, sync_list=False)
         finally:
             self._restoring_history = False
 
@@ -3177,9 +3430,11 @@ class AtomicStudioQtWindow(QMainWindow):
                 tmp_p.unlink(missing_ok=True)
             except Exception:
                 pass
-        if hasattr(self, "viewport") and self.viewport is not None and self.viewport.parent() is None:
+        if hasattr(self, "viewport") and self.viewport is not None:
             try:
-                self.viewport.close()
+                self.viewport.cleanup_gl()
+                if self.viewport.parent() is None:
+                    self.viewport.close()
             except Exception:
                 pass
         super().closeEvent(event)
