@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import threading
+
+os.environ.setdefault("QT_OPENGL", "desktop")
+
+_GL_WARMUP_LOCK = threading.Lock()
+_GL_WARMED = False
 
 try:
     import PySide6  # noqa: F401
@@ -20,12 +27,29 @@ else:
     AtomicStudioQtWindow = None  # type: ignore[assignment,misc]
 
 
+def _warmup_gl_static_context(fmt: object) -> None:
+    """Initialize Qt/WGL static OpenGL context on a daemon thread so the UI never stalls."""
+    global _GL_WARMED
+    with _GL_WARMUP_LOCK:
+        if _GL_WARMED:
+            return
+        try:
+            from PySide6.QtGui import QOpenGLContext
+
+            ctx = QOpenGLContext()
+            ctx.setFormat(fmt)  # type: ignore[arg-type]
+            ctx.create()
+        except Exception:
+            pass
+        _GL_WARMED = True
+
+
 def launch_qt_gui(initial_input: str | None = None) -> int:
     """Launch the PySide6 + OpenGL Atomic Blender Studio desktop application."""
     if not HAS_PYSIDE6:
         raise RuntimeError("PySide6 is not installed. Install with: pip install 'atomic-blender[qt]'")
 
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QCoreApplication, Qt
     from PySide6.QtGui import QIcon, QSurfaceFormat
     from PySide6.QtWidgets import QApplication
 
@@ -37,12 +61,13 @@ def launch_qt_gui(initial_input: str | None = None) -> int:
     fmt.setVersion(3, 3)
     fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
     fmt.setDepthBufferSize(24)
-    fmt.setSamples(4)
     QSurfaceFormat.setDefaultFormat(fmt)
 
     app = QApplication.instance()
     owns_app = app is None
     if app is None:
+        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_UseDesktopOpenGL, True)
+        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
         QApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
@@ -63,6 +88,8 @@ def launch_qt_gui(initial_input: str | None = None) -> int:
     win.show()
     win.raise_()
     win.activateWindow()
+    if initial_input is None and not _GL_WARMED:
+        threading.Thread(target=_warmup_gl_static_context, args=(fmt,), daemon=True).start()
     if owns_app:
         return int(app.exec())
     return 0

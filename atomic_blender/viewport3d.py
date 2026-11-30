@@ -638,6 +638,7 @@ class ViewportScene:
     dof_focus_offset: float = 0.0
     dof_aperture: float = 0.072
     _sprite_keys: list[str] = field(default_factory=list)
+    _sprite_specs: dict[str, tuple[str, float, float, float, float, float, bool]] = field(default_factory=dict, repr=False)
     _bond_cache_key: Any = field(default=None, repr=False)
     _bond_cache_data: Any = field(default=None, repr=False)
 
@@ -671,6 +672,7 @@ class ViewportScene:
         colormap_info: tuple[str, float, float] | None = None,
         show_cell_vectors: bool = False,
         show_output_mask: bool = False,
+        precomputed_bonds: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> ViewportScene:
         symbols = list(structure["symbols"])
         positions = np.asarray(structure["positions"], dtype=np.float64).reshape(-1, 3)
@@ -700,6 +702,7 @@ class ViewportScene:
             elem_r[sym] = resolve_element_radius(sym, style) * eff_scale
 
         base_sprites: dict[tuple[str, int], Any] = {}
+        sprite_specs: dict[str, tuple[str, float, float, float, float, float, bool]] = {}
         outline_syms: set[str] = set()
         dark_outline_syms: set[str] = set()
         sprite_keys: list[str] = []
@@ -726,18 +729,7 @@ class ViewportScene:
                 sss = float(profile.get("subsurface_weight", mat_cfg.get("subsurface_weight", 0.0)))
                 coat = float(profile.get("coat_weight", mat_cfg.get("coat_weight", 0.0)))
                 ao_factor = float(mat_cfg.get("ao_factor", 0.0))
-                base_sprites[(s_key, 0)] = build_sphere_sprite(
-                    hex_color=c,
-                    roughness=roughness,
-                    specular=specular,
-                    metallic=metallic,
-                    subsurface_weight=sss,
-                    coat_weight=coat,
-                    ao_factor=ao_factor,
-                    has_rim=has_rim,
-                    depth_shade=1.0,
-                    size=88,
-                )
+                sprite_specs[s_key] = (c, roughness, specular, metallic, sss, coat, ao_factor, has_rim)
 
         radii = np.array([elem_r[s] for s in symbols], dtype=np.float64)
         raw_r_scales = structure.get("radius_scales")
@@ -752,12 +744,15 @@ class ViewportScene:
             bond_cfg["mode"] = bonds_mode
             bond_cfg["enabled"] = bonds_mode != "none"
         ghost_start = structure.get("ghost_start_index")
-        bond_i, bond_j = _find_bonds(
-            symbols,
-            positions,
-            bond_cfg,
-            ghost_start_index=int(ghost_start) if ghost_start is not None else None,
-        )
+        if precomputed_bonds is not None:
+            bond_i, bond_j = precomputed_bonds
+        else:
+            bond_i, bond_j = _find_bonds(
+                symbols,
+                positions,
+                bond_cfg,
+                ghost_start_index=int(ghost_start) if ghost_start is not None else None,
+            )
         raw_dashed = structure.get("dashed_bonds", [])
         dashed_pairs = [
             (int(pair[0]), int(pair[1]))
@@ -865,6 +860,7 @@ class ViewportScene:
             dof_focus_offset=dof_focus_offset,
             dof_aperture=dof_aperture,
             _sprite_keys=sprite_keys,
+            _sprite_specs=sprite_specs,
         )
 
     def _get_sprite(
@@ -881,6 +877,23 @@ class ViewportScene:
         base = self._base_sprites.get((symbol, 0))
         if base is None:
             base = self._base_sprites.get((symbol, bucket))
+        if base is None and _HAS_PIL:
+            spec = self._sprite_specs.get(symbol)
+            if spec is not None:
+                c, roughness, specular, metallic, sss, coat, ao_factor, has_rim = spec
+                base = build_sphere_sprite(
+                    hex_color=c,
+                    roughness=roughness,
+                    specular=specular,
+                    metallic=metallic,
+                    subsurface_weight=sss,
+                    coat_weight=coat,
+                    ao_factor=ao_factor,
+                    has_rim=has_rim,
+                    depth_shade=1.0,
+                    size=88,
+                )
+                self._base_sprites[(symbol, 0)] = base
         if base is None:
             return None
         if len(self._resized_sprites) > 200:

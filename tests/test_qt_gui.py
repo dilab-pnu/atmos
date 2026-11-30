@@ -361,6 +361,73 @@ class TestQtGui(unittest.TestCase):
             win.close()
             self.app.processEvents()
 
+    def test_zero_hwnd_recreation_and_lazy_sprites_on_structure_load(self) -> None:
+        from PIL import Image
+        from PySide6.QtCore import QEvent, QObject
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+
+        repo_root = Path(__file__).resolve().parents[1]
+        cu_cif = repo_root / "examples" / "fcc_cu_bulk.cif"
+        win = AtomicStudioQtWindow(prompt_missing_blender=False, enable_welcome_cycles=False)
+        preview_calls: list[dict] = []
+        win._preview_worker.request = lambda payload: preview_calls.append(dict(payload))  # type: ignore[method-assign]
+        win.entry_blender.setText(str(cu_cif))
+
+        class _HwndSpy(QObject):
+            def __init__(self, parent: QObject) -> None:
+                super().__init__(parent)
+                self.bad_events: list[str] = []
+
+            def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
+                if ev.type() in (QEvent.Type.WinIdChange, QEvent.Type.Hide):
+                    self.bad_events.append(ev.type().name)
+                return False
+
+        try:
+            win.show()
+            self.app.processEvents()
+            hwnd_before = int(win.winId())
+            spy = _HwndSpy(win)
+            win.installEventFilter(spy)
+
+            win.open_path(str(cu_cif))
+            ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+            self.assertTrue(ok)
+            self.app.processEvents()
+
+            self.assertEqual(int(win.winId()), hwnd_before)
+            self.assertEqual(spy.bad_events, [])
+            self.assertEqual(len(win._vp_scene._base_sprites), 0)
+
+            # Fast-path scale drag: updates radii live without intermediate Undo pushes
+            r0 = float(win._vp_scene.radii[0])
+            undo_before = len(win._history)
+            win.slider_scale.setValue(150)
+            self.app.processEvents()
+            self.assertGreater(float(win._vp_scene.radii[0]), r0 * 1.4)
+            self.assertEqual(len(win._history), undo_before)
+
+            # Overlay toggles do not submit Blender preview renders
+            prev_cnt = len(preview_calls)
+            win.chk_show_axes.toggle()
+            win.chk_scale_bar.toggle()
+            self.app.processEvents()
+            self.assertEqual(len(preview_calls), prev_cnt)
+
+            # Live slider edits immediately clear settled Blender preview
+            win.viewport.set_blender_preview(Image.new("RGBA", (64, 64), (10, 20, 30, 255)))
+            self.assertTrue(win.viewport.has_blender_preview())
+            win._on_gl_atom_clicked(0, False)
+            win.btn_set_light.click()
+            self.app.processEvents()
+            win.viewport.set_blender_preview(Image.new("RGBA", (64, 64), (10, 20, 30, 255)))
+            win.slider_light_power.setValue(175)
+            self.app.processEvents()
+            self.assertFalse(win.viewport.has_blender_preview())
+        finally:
+            win.close()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
