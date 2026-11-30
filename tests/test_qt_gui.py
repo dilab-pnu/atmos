@@ -428,6 +428,172 @@ class TestQtGui(unittest.TestCase):
             win.close()
             self.app.processEvents()
 
+    def test_specimen_companion_files_persp_lights_and_multidrop(self) -> None:
+        import json
+        import tempfile
+        from PySide6.QtCore import QMimeData, QPointF, QUrl, Qt
+        from PySide6.QtGui import QDropEvent
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ext = td / "co_n4.extxyz"
+            ext.write_text(
+                "5\n"
+                'Lattice="14 0 0 0 14 0 0 0 14" Properties=species:S:1:pos:R:3:site_label:S:1\n'
+                "Co 0.0 0.0 0.0 Co_cat\n"
+                "N  1.8 0.0 0.0 N_1\n"
+                "N -1.8 0.0 0.0 N_2\n"
+                "C  3.1 0.0 0.0 C_1\n"
+                "O  3.1 1.5 0.0 O_1\n",
+                encoding="utf-8",
+            )
+            style_p = td / "co_n4.style.json"
+            style_p.write_text(
+                json.dumps({
+                    "elements": {"colors": {"Co": "#050B8F", "N": "#57A6F2", "C": "#F2ED9E"}},
+                    "bonds": {"enabled": True, "mode": "table", "color_mode": "bicolor", "bicolor_split": "surface", "cutoffs": {"Co-N": 2.1, "N-C": 1.6}},
+                    "polyhedra": {"enabled": True, "centers": ["Co"], "ligands": ["N", "O"], "cutoff": 2.2, "min_vertices": 4},
+                    "light_sources": [{"element": "Co", "color": "#245BFF", "intensity": 1.4, "halo": 1.45}],
+                    "render": {"background": "white", "samples": 96},
+                }),
+                encoding="utf-8",
+            )
+            view_p = td / "co_n4.view.json"
+            view_p.write_text(
+                json.dumps({
+                    "camera_type": "PERSP",
+                    "location": [0.0, 0.0, 22.0],
+                    "rotation_quaternion": [1.0, 0.0, 0.0, 0.0],
+                    "lens": 56.0,
+                    "sensor_fit": "VERTICAL",
+                    "sensor_height": 36.0,
+                    "resolution": [1200, 900],
+                    "dof_enabled": True,
+                    "dof_focus_distance": 21.5,
+                    "dof_fstop": 3.4,
+                }),
+                encoding="utf-8",
+            )
+
+            win = AtomicStudioQtWindow(
+                initial_input=str(ext),
+                prompt_missing_blender=False,
+                enable_welcome_cycles=False,
+            )
+            win._preview_worker.request = lambda _payload: None  # type: ignore[method-assign]
+            try:
+                ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+                self.assertTrue(ok)
+                self.assertEqual(win.combo_style.currentText(), str(style_p))
+                self.assertTrue(win.chk_polyhedra.isChecked())
+                self.assertEqual(win._light_atom_indices, {0})
+                self.assertEqual(win.combo_backdrop.currentText(), "White")
+                self.assertEqual(win.combo_save_bg.currentText(), "White")
+                self.assertEqual(win.spin_samples.value(), 96)
+                self.assertEqual(win._view_file_value, str(view_p))
+                self.assertEqual(win._vp_scene.camera_type, "PERSP")
+                self.assertAlmostEqual(win._vp_scene.camera_lens, 56.0)
+                self.assertTrue(win.chk_dof.isChecked())
+                self.assertFalse(win.chk_scale_bar.isChecked())
+                vd_exp = win._vp_scene.to_view_dict(1200, 900)
+                self.assertEqual(vd_exp["camera_type"], "PERSP")
+                self.assertAlmostEqual(vd_exp["dof_fstop"], 3.4)
+
+                # Multi-drop with custom ordering preserves style, view, and structure
+                ext2 = td / "plain.extxyz"
+                ext2.write_text("2\nLattice=\"10 0 0 0 10 0 0 0 10\"\nCo 0 0 0\nN 1.8 0 0\n", encoding="utf-8")
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(str(view_p)), QUrl.fromLocalFile(str(style_p)), QUrl.fromLocalFile(str(ext2))])
+                ev = QDropEvent(QPointF(10, 10), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+                win.dropEvent(ev)
+                ok2 = _process_until(self.app, lambda: win._structure_cache is not None and len(win._structure_cache["symbols"]) == 2)
+                self.assertTrue(ok2)
+                self.assertEqual(win._view_file_value, str(view_p))
+                self.assertEqual(win._light_atom_indices, {0})
+            finally:
+                win.close()
+                self.app.processEvents()
+
+    def test_ai_tab_chat_live_control_and_single_step_undo(self) -> None:
+        import tempfile
+        from unittest import mock
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ext = td / "li2mno3_oct.extxyz"
+            ext.write_text(
+                "8\n"
+                'Lattice="10 0 0 0 10 0 0 0 10" Properties=species:S:1:pos:R:3:site_label:S:1\n'
+                "Li 5.0 5.0 5.0 Li_4h\n"
+                "Mn 0.0 0.0 0.0 Mn1\n"
+                "O  1.9 0.0 0.0 O1\n"
+                "O -1.9 0.0 0.0 O2\n"
+                "O  0.0 1.9 0.0 O3\n"
+                "O  0.0 -1.9 0.0 O4\n"
+                "O  0.0 0.0 1.9 O5\n"
+                "O  0.0 0.0 -1.9 O6\n",
+                encoding="utf-8",
+            )
+
+            win = AtomicStudioQtWindow(
+                initial_input=str(ext),
+                prompt_missing_blender=False,
+                enable_welcome_cycles=False,
+            )
+            win._preview_worker.request = lambda _payload: None  # type: ignore[method-assign]
+            try:
+                ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+                self.assertTrue(ok)
+                orig_li_color = str(win._vp_scene.colors[0]).upper()
+                orig_backdrop = win.backdrop_mode
+                orig_poly = win.chk_polyhedra.isChecked()
+                orig_dof = win.chk_dof.isChecked()
+                orig_lights = set(win._light_atom_indices)
+
+                win.switch_tab("ai")
+                self.assertEqual(win.tabs.currentIndex(), 3)
+
+                mock_actions = [
+                    {"action": "set_display", "backdrop": "White"},
+                    {"action": "set_element_colors", "site_colors": {"Li_4h": "#1263D1"}},
+                    {"action": "set_polyhedra", "enabled": True, "centers": ["Mn"], "ligands": ["O"], "cutoff": 2.2},
+                    {"action": "set_light_source", "elements": ["Mn"], "color": "#245BFF", "power": 1.4, "halo": 1.45},
+                    {"action": "set_dof", "enabled": True, "blur": 0.8},
+                ]
+                with mock.patch(
+                    "atomic_blender.qt_gui.window.run_ai_copilot_turn",
+                    return_value=("Applied Li_4h color, MnO6 polyhedra, glow, and Bokeh.", mock_actions, ""),
+                ):
+                    if win._current_ai_provider() is not None:
+                        win._ai_providers[win.combo_ai_provider.currentIndex()].installed = True
+                    win.entry_ai_prompt.setText("Style crystal with Mn glow and white background")
+                    win._on_ai_send_clicked()
+                    done = _process_until(self.app, lambda: (not win._ai_busy) and win.backdrop_mode == "white")
+                    self.assertTrue(done)
+
+                self.assertEqual(win.backdrop_mode, "white")
+                self.assertTrue(win.chk_polyhedra.isChecked())
+                self.assertGreaterEqual(len(win._vp_scene.polyhedra), 1)
+                self.assertEqual(win._light_atom_indices, {1})
+                self.assertEqual(win._light_custom_color, "#245BFF")
+                self.assertTrue(win.chk_dof.isChecked())
+                self.assertEqual(str(win._vp_scene.colors[0]).upper(), "#1263D1")
+                self.assertIn("Applied Li_4h color", win.ai_chat_box.toPlainText())
+
+                # A single Undo reverts the entire AI turn cleanly
+                win.undo()
+                self.app.processEvents()
+                self.assertEqual(win.backdrop_mode, orig_backdrop)
+                self.assertEqual(win.chk_polyhedra.isChecked(), orig_poly)
+                self.assertEqual(win.chk_dof.isChecked(), orig_dof)
+                self.assertEqual(win._light_atom_indices, orig_lights)
+                self.assertEqual(str(win._vp_scene.colors[0]).upper(), orig_li_color)
+            finally:
+                win.close()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

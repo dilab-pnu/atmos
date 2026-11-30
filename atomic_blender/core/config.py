@@ -23,6 +23,31 @@ JOURNAL_PRESETS: dict[str, tuple[int, int, int]] = {
 }
 
 
+def composite_rgba_background(pil_rgba: Any, bg_mode: str = "transparent") -> Any:
+    """Composite an RGBA ``PIL.Image`` onto ``transparent``, ``dark``, ``white``, or ``#RRGGBB``."""
+    from PIL import Image
+
+    img = pil_rgba.convert("RGBA")
+    mode = str(bg_mode or "transparent").strip()
+    low = mode.lower()
+    if not low or low == "transparent":
+        return img
+    if low == "dark":
+        rgb = (17, 20, 25)
+    elif low == "white":
+        rgb = (255, 255, 255)
+    elif mode.startswith("#") and len(mode) == 7:
+        try:
+            rgb = (int(mode[1:3], 16), int(mode[3:5], 16), int(mode[5:7], 16))
+        except ValueError:
+            return img
+    else:
+        return img
+    bg = Image.new("RGBA", img.size, (*rgb, 255))
+    bg.alpha_composite(img)
+    return bg
+
+
 def embed_png_dpi(png_path: Path, dpi: int = 300) -> bool:
     """Embed physical ``dpi`` metadata into an exported PNG image when Pillow is available."""
     p = Path(png_path)
@@ -113,6 +138,8 @@ class GuiRenderConfig:
     samples: int = 64
     blender_exe: str = ""
     save_blend: str = ""
+    polyhedra: str = "style"  # "style", "auto", "none"
+    background: str = ""  # "", "transparent", "white", "dark", or "#RRGGBB"
 
 
 def validate_gui_config(cfg: GuiRenderConfig) -> Path:
@@ -185,6 +212,10 @@ def build_render_cli_args(
         args.extend(["--radius-scale", f"{cfg.radius_scale:.3f}"])
     if not cfg.show_cell:
         args.append("--no-cell")
+    if cfg.polyhedra in ("auto", "none"):
+        args.extend(["--polyhedra", cfg.polyhedra])
+    if cfg.background.strip():
+        args.extend(["--background", cfg.background.strip()])
     if cfg.blender_exe.strip():
         args.extend(["--blender", cfg.blender_exe.strip()])
 

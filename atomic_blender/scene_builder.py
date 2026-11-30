@@ -24,6 +24,7 @@ try:
         VIEW_PRESETS,
         resolve_element_color,
         resolve_element_radius,
+        resolve_style_light_sources,
     )
 except ImportError:
     if __package__:
@@ -33,6 +34,7 @@ except ImportError:
             VIEW_PRESETS,
             resolve_element_color,
             resolve_element_radius,
+            resolve_style_light_sources,
         )
     else:
         _here = str(Path(__file__).resolve().parent)
@@ -44,6 +46,7 @@ except ImportError:
             VIEW_PRESETS,
             resolve_element_color,
             resolve_element_radius,
+            resolve_style_light_sources,
         )
 
 COLLECTION_NAME = "AtomicBlender"
@@ -58,6 +61,25 @@ def srgb_hex_to_linear_rgba(hex_color: str) -> tuple[float, float, float, float]
         lin = c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
         vals.append(lin)
     return (vals[0], vals[1], vals[2], 1.0)
+
+
+def _scale_srgb_hex(hex_color: str, factor: float) -> str:
+    h = hex_color.lstrip("#")
+    if len(h) != 6:
+        return "#222222"
+    r = max(0, min(255, int(round(int(h[0:2], 16) * factor))))
+    g = max(0, min(255, int(round(int(h[2:4], 16) * factor))))
+    b = max(0, min(255, int(round(int(h[4:6], 16) * factor))))
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _parse_light_rgb(color_val: Any, default_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> tuple[float, float, float]:
+    """Parse hex string or 3/4-element float sequence into a Blender linear light RGB tuple."""
+    if isinstance(color_val, str) and color_val.strip():
+        return srgb_hex_to_linear_rgba(color_val.strip())[:3]
+    if isinstance(color_val, (list, tuple)) and len(color_val) >= 3:
+        return (float(color_val[0]), float(color_val[1]), float(color_val[2]))
+    return default_rgb
 
 
 def make_material(
@@ -75,8 +97,10 @@ def make_material(
     alpha: float = 1.0,
     emission_color: str | None = None,
     emission_strength: float = 0.0,
+    ior: float | None = None,
+    transmission_weight: float = 0.0,
 ) -> bpy.types.Material:
-    """Create a Principled BSDF material with optional metallic, SSS, clearcoat, and AO shading."""
+    """Create a Principled BSDF material with optional metallic, SSS, clearcoat, IOR, and AO shading."""
     mat = bpy.data.materials.new(name)
     if mat.node_tree is None and hasattr(mat, "use_nodes"):
         mat.use_nodes = True
@@ -118,6 +142,13 @@ def make_material(
         bsdf.inputs["Specular IOR Level"].default_value = float(specular)
     elif "Specular" in bsdf.inputs:
         bsdf.inputs["Specular"].default_value = float(specular)
+    if ior is not None and "IOR" in bsdf.inputs:
+        bsdf.inputs["IOR"].default_value = float(ior)
+    if transmission_weight > 0.0:
+        if "Transmission Weight" in bsdf.inputs:
+            bsdf.inputs["Transmission Weight"].default_value = float(transmission_weight)
+        elif "Transmission" in bsdf.inputs:
+            bsdf.inputs["Transmission"].default_value = float(transmission_weight)
     if subsurface_weight > 0.0:
         if "Subsurface Weight" in bsdf.inputs:
             bsdf.inputs["Subsurface Weight"].default_value = float(subsurface_weight)
@@ -579,25 +610,48 @@ def fit_camera_to_points(
     base_distance: float = 200.0,
     base_clip_end: float = 1000.0,
 ) -> None:
-    """Position camera along ``rot_quat`` looking at ``target`` and fit ``ortho_scale``."""
+    """Position camera along ``rot_quat`` looking at ``target`` and fit ORTHO scale or PERSP distance."""
     view_dir = (rot_quat @ Vector((0.0, 0.0, 1.0))).normalized()
     max_extent = max(((p - target).length for p in pts_frame), default=10.0)
+    cam_rot_inv = rot_quat.inverted()
+    xs_c, ys_c, zs_c = [], [], []
+    for p in pts_frame:
+        pc = cam_rot_inv @ (p - target)
+        xs_c.append(abs(pc.x))
+        ys_c.append(abs(pc.y))
+        zs_c.append(pc.z)
+    half_w = max(xs_c, default=1.0) * margin
+    half_h = max(ys_c, default=1.0) * margin
+    ortho_req = max(2.0 * half_w, 2.0 * half_h * aspect)
+
+    if str(cam_obj.data.type).upper() == "PERSP":
+        lens = max(1.0, float(cam_obj.data.lens))
+        sw = max(1.0, float(cam_obj.data.sensor_width))
+        sh = max(1.0, float(cam_obj.data.sensor_height))
+        sfit = str(cam_obj.data.sensor_fit).upper()
+        if sfit == "VERTICAL" or (sfit == "AUTO" and aspect < 1.0):
+            dist_h = half_h * (2.0 * lens / sh)
+            dist_w = half_w * (2.0 * lens / (sh * max(0.05, aspect)))
+        else:
+            dist_w = half_w * (2.0 * lens / sw)
+            dist_h = half_h * (2.0 * lens * max(0.05, aspect) / sw)
+        z_front = max(zs_c, default=0.0)
+        dist = max(half_w, half_h, dist_w, dist_h) + z_front * 0.5
+        cam_obj.location = target + view_dir * dist
+        cam_obj.rotation_mode = "QUATERNION"
+        cam_obj.rotation_quaternion = rot_quat
+        cam_obj.data.clip_start = 0.5
+        cam_obj.data.clip_end = max(base_clip_end, dist + max_extent * 4.0)
+        cam_obj.data.ortho_scale = ortho_req
+        return
+
     dist = max(base_distance, max_extent * 4.0)
     cam_obj.location = target + view_dir * dist
     cam_obj.rotation_mode = "QUATERNION"
     cam_obj.rotation_quaternion = rot_quat
     cam_obj.data.clip_start = 1.0
     cam_obj.data.clip_end = max(base_clip_end, dist + max_extent * 4.0)
-
-    cam_rot_inv = rot_quat.inverted()
-    xs_c, ys_c = [], []
-    for p in pts_frame:
-        pc = cam_rot_inv @ (p - target)
-        xs_c.append(abs(pc.x))
-        ys_c.append(abs(pc.y))
-    half_w = max(xs_c, default=1.0) * margin
-    half_h = max(ys_c, default=1.0) * margin
-    cam_obj.data.ortho_scale = max(2.0 * half_w, 2.0 * half_h * aspect)
+    cam_obj.data.ortho_scale = ortho_req
 
 
 def _apply_camera_dof(
@@ -606,7 +660,7 @@ def _apply_camera_dof(
     framing_data: dict[str, Any] | None = None,
     style: dict[str, Any] | None = None,
 ) -> None:
-    """Configure Blender Cycles orthographic Depth-of-Field (Bokeh) on ``cam_obj``."""
+    """Configure Blender Cycles Depth-of-Field (Bokeh) on ``cam_obj`` (supports explicit ``dof_fstop``)."""
     dof = getattr(cam_obj.data, "dof", None)
     if dof is None:
         return
@@ -627,7 +681,12 @@ def _apply_camera_dof(
         aperture = max(1e-4, float(view.get("dof_aperture", 0.072)))
         dof.use_dof = True
         dof.focus_distance = d_focus
-        dof.aperture_fstop = max(0.0005, 1.0 / (2.0 * aperture * d_focus))
+        raw_fstop = view.get("dof_fstop", view.get("fstop"))
+        if raw_fstop is not None and float(raw_fstop) > 0.0:
+            dof.aperture_fstop = float(raw_fstop)
+            cam_obj.data["atomic_dof_fstop"] = float(raw_fstop)
+        else:
+            dof.aperture_fstop = max(0.0005, 1.0 / (2.0 * aperture * d_focus))
         dof.aperture_blades = int(view.get("dof_blades", 0))
         cam_obj.data["atomic_dof_aperture"] = float(aperture)
         cam_obj.data["atomic_dof_focus_offset"] = float(cam_dist - d_focus)
@@ -648,7 +707,12 @@ def _apply_camera_dof(
         aperture = max(1e-4, float(dof_cfg.get("aperture", 0.072)))
         dof.use_dof = True
         dof.focus_distance = d_focus
-        dof.aperture_fstop = max(0.0005, 1.0 / (2.0 * aperture * d_focus))
+        raw_fstop = dof_cfg.get("fstop", dof_cfg.get("aperture_fstop"))
+        if raw_fstop is not None and float(raw_fstop) > 0.0:
+            dof.aperture_fstop = float(raw_fstop)
+            cam_obj.data["atomic_dof_fstop"] = float(raw_fstop)
+        else:
+            dof.aperture_fstop = max(0.0005, 1.0 / (2.0 * aperture * d_focus))
         dof.aperture_blades = int(dof_cfg.get("blades", 0))
         cam_obj.data["atomic_dof_aperture"] = float(aperture)
         cam_obj.data["atomic_dof_focus_offset"] = float(offset)
@@ -664,7 +728,7 @@ def apply_camera_view(
     style: dict[str, Any] | None = None,
     fit_override: bool = False,
 ) -> None:
-    """Apply either a named view preset or a loaded ``view.json`` dictionary to ``cam_obj``."""
+    """Apply either a named view preset or a loaded ``view.json`` dictionary (ORTHO or PERSP)."""
     cam_cfg = (style or {}).get("camera", {})
     margin = float(cam_cfg.get("margin", 1.08))
     base_dist = float(cam_cfg.get("distance", 200.0))
@@ -697,10 +761,16 @@ def apply_camera_view(
         scene.render.resolution_y = int(view["resolution"][1])
         aspect = scene.render.resolution_x / max(1, scene.render.resolution_y)
 
-    cam_type = str(view.get("camera_type", "ORTHO"))
+    cam_type = str(view.get("camera_type", cam_cfg.get("type", "ORTHO"))).upper()
     cam_obj.data.type = cam_type
-    if cam_type == "PERSP" and "lens" in view:
-        cam_obj.data.lens = float(view["lens"])
+    if "sensor_fit" in view or "sensor_fit" in cam_cfg:
+        cam_obj.data.sensor_fit = str(view.get("sensor_fit", cam_cfg.get("sensor_fit", "AUTO"))).upper()
+    if "sensor_width" in view or "sensor_width" in cam_cfg:
+        cam_obj.data.sensor_width = float(view.get("sensor_width", cam_cfg.get("sensor_width", 36.0)))
+    if "sensor_height" in view or "sensor_height" in cam_cfg:
+        cam_obj.data.sensor_height = float(view.get("sensor_height", cam_cfg.get("sensor_height", 24.0)))
+    if "lens" in view or "lens" in cam_cfg:
+        cam_obj.data.lens = float(view.get("lens", cam_cfg.get("lens", 50.0)))
 
     if "rotation_quaternion" in view:
         q = view["rotation_quaternion"]
@@ -726,30 +796,36 @@ def apply_camera_view(
         _apply_camera_dof(cam_obj, view, framing_data=framing_data, style=style)
         return
 
-    if "location" not in view or "ortho_scale" not in view:
-        raise ValueError("Exact view.json requires 'location' and 'ortho_scale'.")
+    if "location" not in view:
+        raise ValueError("Exact view.json requires 'location'.")
+    if cam_type != "PERSP" and "ortho_scale" not in view:
+        raise ValueError("Exact ORTHO view.json requires 'location' and 'ortho_scale'.")
     cam_obj.location = Vector(view["location"])
     cam_obj.rotation_mode = "QUATERNION"
     cam_obj.rotation_quaternion = rot_quat
-    cam_obj.data.ortho_scale = float(view["ortho_scale"])
-    cam_obj.data.clip_start = float(view.get("clip_start", cam_cfg.get("clip_start", 1.0)))
+    if "ortho_scale" in view:
+        cam_obj.data.ortho_scale = float(view["ortho_scale"])
+    cam_obj.data.clip_start = float(view.get("clip_start", cam_cfg.get("clip_start", 0.5 if cam_type == "PERSP" else 1.0)))
     cam_obj.data.clip_end = float(view.get("clip_end", cam_cfg.get("clip_end", 1000.0)))
     _apply_camera_dof(cam_obj, view, framing_data=framing_data, style=style)
 
 
 def export_camera_view(scene: bpy.types.Scene, cam_obj: bpy.types.Object) -> dict[str, Any]:
-    """Serialize the current camera transform, ortho_scale, and render resolution to dict."""
+    """Serialize the current camera transform, ortho_scale/lens, sensor, and DOF settings to dict."""
     cam_obj.rotation_mode = "QUATERNION"
     q = cam_obj.rotation_quaternion
     loc = cam_obj.location
     dof = getattr(cam_obj.data, "dof", None)
-    return {
+    out = {
         "schema_version": 1,
         "camera_type": cam_obj.data.type,
         "location": [float(loc.x), float(loc.y), float(loc.z)],
         "rotation_quaternion": [float(q.w), float(q.x), float(q.y), float(q.z)],
         "ortho_scale": float(cam_obj.data.ortho_scale),
         "lens": float(cam_obj.data.lens),
+        "sensor_fit": str(getattr(cam_obj.data, "sensor_fit", "AUTO")),
+        "sensor_width": float(getattr(cam_obj.data, "sensor_width", 36.0)),
+        "sensor_height": float(getattr(cam_obj.data, "sensor_height", 24.0)),
         "clip_start": float(cam_obj.data.clip_start),
         "clip_end": float(cam_obj.data.clip_end),
         "resolution": [int(scene.render.resolution_x), int(scene.render.resolution_y)],
@@ -760,6 +836,9 @@ def export_camera_view(scene: bpy.types.Scene, cam_obj: bpy.types.Object) -> dic
         "dof_aperture": float(cam_obj.data.get("atomic_dof_aperture", 0.072)),
         "dof_blades": int(dof.aperture_blades) if dof is not None else 0,
     }
+    if dof is not None and bool(dof.use_dof):
+        out["dof_fstop"] = float(dof.aperture_fstop)
+    return out
 
 
 def configure_render_and_world(scene: bpy.types.Scene, style: dict[str, Any]) -> None:
@@ -800,11 +879,12 @@ def configure_render_and_world(scene: bpy.types.Scene, style: dict[str, Any]) ->
             c.use_adaptive_sampling = bool(render_cfg.get("use_adaptive_sampling", True))
         if hasattr(c, "adaptive_threshold"):
             c.adaptive_threshold = float(render_cfg.get("adaptive_threshold", 0.015))
-        c.max_bounces = int(render_cfg.get("max_bounces", 6))
-        c.diffuse_bounces = int(render_cfg.get("diffuse_bounces", 2))
-        c.glossy_bounces = int(render_cfg.get("glossy_bounces", 2))
-        c.transmission_bounces = int(render_cfg.get("transmission_bounces", 4))
-        c.transparent_max_bounces = int(render_cfg.get("transparent_max_bounces", 6))
+        poly_enabled = bool((style.get("polyhedra") or {}).get("enabled", False)) if isinstance(style.get("polyhedra"), dict) else False
+        c.max_bounces = int(render_cfg.get("max_bounces", 10 if poly_enabled else 6))
+        c.diffuse_bounces = int(render_cfg.get("diffuse_bounces", 4 if poly_enabled else 2))
+        c.glossy_bounces = int(render_cfg.get("glossy_bounces", 4 if poly_enabled else 2))
+        c.transmission_bounces = int(render_cfg.get("transmission_bounces", 8 if poly_enabled else 4))
+        c.transparent_max_bounces = int(render_cfg.get("transparent_max_bounces", 16 if poly_enabled else 6))
         if hasattr(c, "caustics_reflective"):
             c.caustics_reflective = False
         if hasattr(c, "caustics_refractive"):
@@ -822,6 +902,29 @@ def configure_render_and_world(scene: bpy.types.Scene, style: dict[str, Any]) ->
     scene.render.image_settings.color_mode = render_cfg.get("color_mode", "RGBA")
     scene.render.image_settings.color_depth = str(render_cfg.get("color_depth", "8"))
 
+    vs = getattr(scene, "view_settings", None)
+    if vs is not None:
+        vt = render_cfg.get("view_transform")
+        if vt:
+            try:
+                vs.view_transform = str(vt)
+            except Exception:
+                try:
+                    vs.view_transform = "Filmic"
+                except Exception:
+                    pass
+        look = render_cfg.get("look")
+        if look:
+            try:
+                vs.look = str(look)
+            except Exception:
+                pass
+        if "exposure" in render_cfg and render_cfg["exposure"] is not None:
+            try:
+                vs.exposure = float(render_cfg["exposure"])
+            except Exception:
+                pass
+
     world_cfg = style.get("world", {})
     world = scene.world or bpy.data.worlds.new("AtomicWorld")
     scene.world = world
@@ -838,7 +941,7 @@ def configure_render_and_world(scene: bpy.types.Scene, style: dict[str, Any]) ->
         bg.inputs["Strength"].default_value = float(world_cfg.get("strength", 0.6))
 
 
-def _create_directional_area_light(
+def _create_configured_light(
     col: bpy.types.Collection,
     name: str,
     target: Vector,
@@ -849,20 +952,55 @@ def _create_directional_area_light(
     default_el: float,
     default_dist: float,
 ) -> None:
-    """Create an AREA (or other typed) fill/rim light aimed at ``target``."""
-    ltype = str(cfg.get("type", "AREA"))
+    """Create an AREA / SPOT / POINT / SUN light with optional strip ``size_y``, ``offset``, and color."""
+    ltype = str(cfg.get("type", "AREA")).upper()
     ldata = bpy.data.lights.new(name, type=ltype)
     ldata.energy = float(cfg.get("energy", default_energy))
+    if "color" in cfg:
+        ldata.color = _parse_light_rgb(cfg["color"])
     if ltype == "AREA":
-        ldata.size = float(cfg.get("size", default_size))
+        sx = float(cfg.get("size", cfg.get("size_x", default_size)))
+        sy = cfg.get("size_y")
+        if sy is not None:
+            if hasattr(ldata, "shape"):
+                ldata.shape = "RECTANGLE"
+            ldata.size = sx
+            ldata.size_y = float(sy)
+        else:
+            ldata.size = sx
+    elif ltype == "SPOT":
+        if "spot_size_deg" in cfg:
+            ldata.spot_size = math.radians(float(cfg["spot_size_deg"]))
+        if "spot_blend" in cfg:
+            ldata.spot_blend = float(cfg["spot_blend"])
+        if "shadow_soft_size" in cfg:
+            ldata.shadow_soft_size = float(cfg["shadow_soft_size"])
+    elif ltype in ("POINT", "SUN"):
+        if "shadow_soft_size" in cfg and hasattr(ldata, "shadow_soft_size"):
+            ldata.shadow_soft_size = float(cfg["shadow_soft_size"])
+        if ltype == "SUN" and "angle_deg" in cfg and hasattr(ldata, "angle"):
+            ldata.angle = math.radians(float(cfg["angle_deg"]))
+
+    aim_at = Vector(cfg["target"]) if isinstance(cfg.get("target"), (list, tuple)) and len(cfg["target"]) == 3 else target
     lobj = bpy.data.objects.new(name, ldata)
-    az = math.radians(float(cfg.get("azimuth_deg", default_az)))
-    el = math.radians(float(cfg.get("elevation_deg", default_el)))
-    dist = float(cfg.get("distance", default_dist))
-    ldir = Vector((math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el))).normalized()
-    lobj.location = target + ldir * dist
-    lobj.rotation_mode = "QUATERNION"
-    lobj.rotation_quaternion = (-ldir).to_track_quat("-Z", "Y")
+    if isinstance(cfg.get("location"), (list, tuple)) and len(cfg["location"]) == 3:
+        lobj.location = Vector(cfg["location"])
+    elif isinstance(cfg.get("offset"), (list, tuple)) and len(cfg["offset"]) == 3:
+        lobj.location = aim_at + Vector(cfg["offset"])
+    else:
+        az = math.radians(float(cfg.get("azimuth_deg", default_az)))
+        el = math.radians(float(cfg.get("elevation_deg", default_el)))
+        dist = float(cfg.get("distance", default_dist))
+        ldir = Vector((math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el))).normalized()
+        lobj.location = aim_at + ldir * dist
+
+    if isinstance(cfg.get("rotation_deg"), (list, tuple)) and len(cfg["rotation_deg"]) == 3:
+        lobj.rotation_euler = tuple(math.radians(float(a)) for a in cfg["rotation_deg"])
+    else:
+        to_target = aim_at - lobj.location
+        if to_target.length > 1e-6:
+            lobj.rotation_mode = "QUATERNION"
+            lobj.rotation_quaternion = to_target.normalized().to_track_quat("-Z", "Y")
     col.objects.link(lobj)
 
 
@@ -871,39 +1009,71 @@ def setup_lighting(
     target: Vector,
     style: dict[str, Any],
 ) -> None:
-    """Create Sun key light, Area fill light, and optional Rim light aimed at ``target``."""
+    """Create Sun key light, Area fill, optional Rim light, and optional ``extra_lights`` aimed at ``target``."""
     light_cfg = style.get("lighting", {})
     sun_cfg = light_cfg.get("sun", {})
-    sun_data = bpy.data.lights.new("AtomicSun", type="SUN")
-    sun_data.energy = float(sun_cfg.get("energy", 3.0))
-    sun_obj = bpy.data.objects.new("AtomicSun", sun_data)
-    rot_deg = sun_cfg.get("rotation_deg", [35.0, -20.0, 30.0])
-    sun_obj.rotation_euler = tuple(math.radians(float(a)) for a in rot_deg)
-    col.objects.link(sun_obj)
+    if isinstance(sun_cfg, dict) and sun_cfg.get("enabled", True):
+        sun_data = bpy.data.lights.new("AtomicSun", type="SUN")
+        sun_data.energy = float(sun_cfg.get("energy", 3.0))
+        if "color" in sun_cfg:
+            sun_data.color = _parse_light_rgb(sun_cfg["color"])
+        if "angle_deg" in sun_cfg and hasattr(sun_data, "angle"):
+            sun_data.angle = math.radians(float(sun_cfg["angle_deg"]))
+        sun_obj = bpy.data.objects.new("AtomicSun", sun_data)
+        if isinstance(sun_cfg.get("offset"), (list, tuple)) and len(sun_cfg["offset"]) == 3:
+            off = Vector(sun_cfg["offset"])
+            sun_obj.location = target + off
+            if off.length > 1e-6:
+                sun_obj.rotation_mode = "QUATERNION"
+                sun_obj.rotation_quaternion = (-off.normalized()).to_track_quat("-Z", "Y")
+        else:
+            rot_deg = sun_cfg.get("rotation_deg", [35.0, -20.0, 30.0])
+            sun_obj.rotation_euler = tuple(math.radians(float(a)) for a in rot_deg)
+        col.objects.link(sun_obj)
 
-    _create_directional_area_light(
-        col=col,
-        name="AtomicFill",
-        target=target,
-        cfg=light_cfg.get("fill", {}),
-        default_energy=4000.0,
-        default_size=40.0,
-        default_az=-40.0,
-        default_el=25.0,
-        default_dist=45.0,
-    )
-    if isinstance(light_cfg.get("rim"), dict):
-        _create_directional_area_light(
+    fill_cfg = light_cfg.get("fill", {})
+    if isinstance(fill_cfg, dict) and fill_cfg.get("enabled", True):
+        _create_configured_light(
+            col=col,
+            name="AtomicFill",
+            target=target,
+            cfg=fill_cfg,
+            default_energy=4000.0,
+            default_size=40.0,
+            default_az=-40.0,
+            default_el=25.0,
+            default_dist=45.0,
+        )
+    rim_cfg = light_cfg.get("rim")
+    if isinstance(rim_cfg, dict) and rim_cfg.get("enabled", True):
+        _create_configured_light(
             col=col,
             name="AtomicRim",
             target=target,
-            cfg=light_cfg["rim"],
+            cfg=rim_cfg,
             default_energy=2500.0,
             default_size=30.0,
             default_az=150.0,
             default_el=35.0,
             default_dist=42.0,
         )
+    extra_lights = light_cfg.get("extra_lights", [])
+    if isinstance(extra_lights, list):
+        for idx_l, ecfg in enumerate(extra_lights):
+            if not isinstance(ecfg, dict) or not ecfg.get("enabled", True):
+                continue
+            lname = str(ecfg.get("name") or f"AtomicExtraLight_{idx_l}")
+            _create_configured_light(
+                col=col,
+                name=lname,
+                target=target,
+                cfg=ecfg,
+                default_energy=1500.0,
+                default_size=16.0,
+                default_az=30.0,
+                default_el=30.0,
+                default_dist=25.0,
+            )
 
 
 def build_scene(
@@ -935,6 +1105,12 @@ def build_scene(
 
     symbols: list[str] = list(structure["symbols"])
     positions = [Vector(p) for p in structure["positions"]]
+    raw_sl = structure.get("site_labels")
+    site_labels = (
+        [str(x) for x in raw_sl]
+        if isinstance(raw_sl, list) and len(raw_sl) == len(symbols)
+        else [""] * len(symbols)
+    )
     raw_alphas = structure.get("alphas")
     if isinstance(raw_alphas, list) and len(raw_alphas) == len(symbols):
         alphas = [max(0.02, min(1.0, float(a))) for a in raw_alphas]
@@ -949,21 +1125,35 @@ def build_scene(
     origin = Vector(structure.get("origin", [0.0, 0.0, 0.0]))
     cell_vecs = [Vector(v) for v in structure.get("cell", [[0, 0, 0], [0, 0, 0], [0, 0, 0]])]
 
-    # Atom meshes instanced per (element, alpha, radius_scale, color) for per-atom transparency & sizing/colormaps
-    eff_radius_scale = float(style.get("elements", {}).get("radius_scale", 1.0)) * float(radius_scale)
+    # Atom meshes instanced per (element, alpha, radius, color) supporting site_colors & site_radii
+    elem_cfg = style.get("elements", {})
+    eff_radius_scale = float(elem_cfg.get("radius_scale", 1.0)) * float(radius_scale)
+    site_colors_cfg = elem_cfg.get("site_colors", {})
+    if not isinstance(site_colors_cfg, dict):
+        site_colors_cfg = {}
     mesh_cfg = style.get("atom_mesh", {})
     segments = int(mesh_cfg.get("segments", 24))
     ring_count = int(mesh_cfg.get("ring_count", 12))
     smooth = bool(mesh_cfg.get("smooth", True))
 
     raw_colors = structure.get("colors")
-    if isinstance(raw_colors, list) and len(raw_colors) == len(symbols):
-        atom_colors = [str(c) for c in raw_colors]
-    else:
-        atom_colors = [resolve_element_color(s, style) for s in symbols]
+    use_custom_cols = isinstance(raw_colors, list) and len(raw_colors) == len(symbols)
+    atom_colors: list[str] = []
+    for i, sym in enumerate(symbols):
+        sl = site_labels[i]
+        if sl and sl in site_colors_cfg:
+            atom_colors.append(str(site_colors_cfg[sl]))
+        elif use_custom_cols and raw_colors[i]:
+            atom_colors.append(str(raw_colors[i]))
+        else:
+            atom_colors.append(resolve_element_color(sym, style, sl or None))
+
+    atom_radii: list[float] = [
+        resolve_element_radius(sym, style, sl or None) * eff_radius_scale * r_val
+        for sym, sl, r_val in zip(symbols, site_labels, r_scales)
+    ]
 
     proto_meshes: dict[tuple[str, float, float, str], bpy.types.Mesh] = {}
-    elem_radii_cache: dict[str, float] = {}
     elem_materials: dict[tuple[str, float, str], bpy.types.Material] = {}
     for elem, a_val, col_hex in sorted({(sym, round(a, 3), col_h) for sym, a, col_h in zip(symbols, alphas, atom_colors)}):
         mat_kwargs = _element_material_kwargs(elem, style)
@@ -976,47 +1166,41 @@ def build_scene(
         )
         mat["atomic_element"] = elem
         elem_materials[(elem, a_val, col_hex)] = mat
-    for elem, a_val, r_val, col_hex in sorted(
-        {(sym, round(a, 3), round(rs, 3), col_h) for sym, a, rs, col_h in zip(symbols, alphas, r_scales, atom_colors)}
+    for elem, a_val, rad_val, col_hex in sorted(
+        {(sym, round(a, 3), round(rad, 4), col_h) for sym, a, rad, col_h in zip(symbols, alphas, atom_radii, atom_colors)}
     ):
-        if elem not in elem_radii_cache:
-            elem_radii_cache[elem] = resolve_element_radius(elem, style) * eff_radius_scale
-        rad = elem_radii_cache[elem] * r_val
         mat = elem_materials[(elem, a_val, col_hex)]
         safe_col = col_hex.lstrip("#")
-        proto_meshes[(elem, a_val, r_val, col_hex)] = _create_uv_sphere_mesh(
-            name=f"proto_{elem}_{safe_col}_{int(round(a_val * 1000))}_{int(round(r_val * 1000))}",
-            radius=rad,
+        proto_meshes[(elem, a_val, rad_val, col_hex)] = _create_uv_sphere_mesh(
+            name=f"proto_{elem}_{safe_col}_{int(round(a_val * 1000))}_{int(round(rad_val * 10000))}",
+            radius=rad_val,
             segments=segments,
             ring_count=ring_count,
             smooth=smooth,
             mat=mat,
         )
 
-    for idx, (elem, pos, a_val, r_val, col_hex) in enumerate(zip(symbols, positions, alphas, r_scales, atom_colors)):
+    for idx, (elem, pos, a_val, rad_val, col_hex) in enumerate(zip(symbols, positions, alphas, atom_radii, atom_colors)):
         obj = bpy.data.objects.new(
-            f"atom_{idx}_{elem}", proto_meshes[(elem, round(a_val, 3), round(r_val, 3), col_hex)]
+            f"atom_{idx}_{elem}", proto_meshes[(elem, round(a_val, 3), round(rad_val, 4), col_hex)]
         )
         obj.location = pos
         col.objects.link(obj)
 
-    emitter_map: dict[int, dict[str, Any]] = {}
-    for entry in structure.get("light_sources", []) or []:
-        if not isinstance(entry, dict):
-            continue
-        try:
-            l_idx = int(entry.get("index", -1))
-        except Exception:
-            continue
-        if 0 <= l_idx < len(symbols):
-            emitter_map[l_idx] = entry
+    resolved_lights = resolve_style_light_sources(
+        symbols=symbols,
+        style=style,
+        existing_lights=structure.get("light_sources"),
+        site_labels=site_labels,
+        atom_colors=atom_colors,
+    )
+    emitter_map: dict[int, dict[str, Any]] = {int(entry["index"]): entry for entry in resolved_lights}
 
     if emitter_map:
         for l_idx, lcfg in sorted(emitter_map.items()):
             elem = symbols[l_idx]
             pos = positions[l_idx]
             a_val = round(alphas[l_idx], 3)
-            r_val = round(r_scales[l_idx], 3)
             atom_col = atom_colors[l_idx]
             l_hex = str(lcfg.get("color") or "").strip()
             if not l_hex or l_hex.lower() == "auto":
@@ -1025,9 +1209,7 @@ def build_scene(
 
             # Upgrade emitter sphere material with subtle internal emission and disable shadow casting
             atom_obj = bpy.data.objects.get(f"atom_{l_idx}_{elem}")
-            if elem not in elem_radii_cache:
-                elem_radii_cache[elem] = resolve_element_radius(elem, style) * eff_radius_scale
-            rad = elem_radii_cache[elem] * r_val
+            rad = atom_radii[l_idx]
             if atom_obj is not None:
                 mat_kwargs = _element_material_kwargs(elem, style)
                 em_mat = make_material(
@@ -1059,7 +1241,7 @@ def build_scene(
             lobj.location = pos
             col.objects.link(lobj)
 
-    # Bonds (single-color or MolecularNodes-style bicolor split cylinders)
+    # Bonds (single-color or bicolor split cylinders, supporting bicolor_split='surface', pair_radii & single_color_pairs)
     bond_cfg = dict(style.get("bonds", {}))
     if bonds_mode_override is not None and bonds_mode_override != "style":
         bond_cfg["mode"] = bonds_mode_override
@@ -1074,6 +1256,33 @@ def build_scene(
     b_rad = float(bond_cfg.get("radius", 0.12))
     b_seg = int(bond_cfg.get("segments", 14))
     b_smooth = bool(bond_cfg.get("smooth", True))
+    bicolor_split = str(bond_cfg.get("bicolor_split", "center")).strip().lower()
+    pair_radii: dict[tuple[str, str], float] = {}
+    if isinstance(bond_cfg.get("pair_radii"), dict):
+        for k, v in bond_cfg["pair_radii"].items():
+            parts = [p.strip() for p in str(k).replace("_", "-").split("-") if p.strip()]
+            if len(parts) == 2:
+                pair_radii[(parts[0], parts[1])] = float(v)
+                pair_radii[(parts[1], parts[0])] = float(v)
+    single_color_pairs: set[tuple[str, str]] = set()
+    single_pair_colors: dict[tuple[str, str], str] = {}
+    raw_scp = bond_cfg.get("single_color_pairs", [])
+    if isinstance(raw_scp, dict):
+        for k, v in raw_scp.items():
+            parts = [p.strip() for p in str(k).replace("_", "-").split("-") if p.strip()]
+            if len(parts) == 2:
+                single_color_pairs.add((parts[0], parts[1]))
+                single_color_pairs.add((parts[1], parts[0]))
+                if v:
+                    single_pair_colors[(parts[0], parts[1])] = str(v)
+                    single_pair_colors[(parts[1], parts[0])] = str(v)
+    elif isinstance(raw_scp, (list, tuple, set)):
+        for k in raw_scp:
+            parts = [p.strip() for p in str(k).replace("_", "-").split("-") if p.strip()]
+            if len(parts) == 2:
+                single_color_pairs.add((parts[0], parts[1]))
+                single_color_pairs.add((parts[1], parts[0]))
+
     if bond_pairs:
         color_mode = (
             bond_color_override
@@ -1081,6 +1290,7 @@ def build_scene(
             else str(bond_cfg.get("color_mode", "single"))
         )
         bond_proto_meshes: dict[str, bpy.types.Mesh] = {}
+        custom_single_mats: dict[tuple[str, float], bpy.types.Material] = {}
 
         def _get_bond_proto(mat: bpy.types.Material) -> bpy.types.Mesh:
             pm = bond_proto_meshes.get(mat.name)
@@ -1094,16 +1304,58 @@ def build_scene(
                 bond_proto_meshes[mat.name] = pm
             return pm
 
+        def _get_single_mat(col_hex: str, b_alpha: float) -> bpy.types.Material:
+            key = (col_hex, b_alpha)
+            bm = custom_single_mats.get(key)
+            if bm is None:
+                bm = make_material(
+                    f"mat_bond_{col_hex.lstrip('#')}_{int(round(b_alpha * 1000))}",
+                    col_hex,
+                    roughness=float(bond_cfg.get("roughness", 0.45)),
+                    specular=float(bond_cfg.get("specular", 0.25)),
+                    alpha=b_alpha,
+                )
+                custom_single_mats[key] = bm
+            return bm
+
         if color_mode == "bicolor":
             for i, j in bond_pairs:
                 pi, pj = positions[i], positions[j]
-                pm = (pi + pj) * 0.5
-                mat_i = elem_materials[(symbols[i], round(alphas[i], 3), atom_colors[i])]
-                mat_j = elem_materials[(symbols[j], round(alphas[j], 3), atom_colors[j])]
+                ei, ej = symbols[i], symbols[j]
+                eff_rad = pair_radii.get((ei, ej), b_rad)
+                if (ei, ej) in single_color_pairs:
+                    explicit_hex = single_pair_colors.get((ei, ej))
+                    if explicit_hex:
+                        bmat = _get_single_mat(explicit_hex, round(min(alphas[i], alphas[j]), 3))
+                    elif ei == ej and atom_colors[i] == atom_colors[j]:
+                        bmat = elem_materials[(ei, round(alphas[i], 3), atom_colors[i])]
+                    else:
+                        bmat = _get_single_mat(str(bond_cfg.get("color", "#9CA3AF")), round(min(alphas[i], alphas[j]), 3))
+                    _create_cylinder_mesh(
+                        pi,
+                        pj,
+                        eff_rad,
+                        bmat,
+                        f"bond_{i}_{j}",
+                        col,
+                        segments=b_seg,
+                        smooth=b_smooth,
+                        proto_mesh=_get_bond_proto(bmat),
+                    )
+                    continue
+
+                if bicolor_split == "surface":
+                    d_len = max(1e-6, (pj - pi).length)
+                    t_split = max(0.22, min(0.78, (d_len + atom_radii[i] - atom_radii[j]) / (2.0 * d_len)))
+                    pm = pi * (1.0 - t_split) + pj * t_split
+                else:
+                    pm = (pi + pj) * 0.5
+                mat_i = elem_materials[(ei, round(alphas[i], 3), atom_colors[i])]
+                mat_j = elem_materials[(ej, round(alphas[j], 3), atom_colors[j])]
                 _create_cylinder_mesh(
                     pi,
                     pm,
-                    b_rad,
+                    eff_rad,
                     mat_i,
                     f"bond_{i}_{j}_a",
                     col,
@@ -1114,7 +1366,7 @@ def build_scene(
                 _create_cylinder_mesh(
                     pm,
                     pj,
-                    b_rad,
+                    eff_rad,
                     mat_j,
                     f"bond_{i}_{j}_b",
                     col,
@@ -1123,23 +1375,15 @@ def build_scene(
                     proto_mesh=_get_bond_proto(mat_j),
                 )
         else:
-            single_bond_mats: dict[float, bpy.types.Material] = {}
+            default_bcol = str(bond_cfg.get("color", "#9CA3AF"))
             for i, j in bond_pairs:
                 b_alpha = round(min(alphas[i], alphas[j]), 3)
-                bond_mat = single_bond_mats.get(b_alpha)
-                if bond_mat is None:
-                    bond_mat = make_material(
-                        f"mat_bond_{int(round(b_alpha * 1000))}",
-                        str(bond_cfg.get("color", "#9CA3AF")),
-                        roughness=float(bond_cfg.get("roughness", 0.45)),
-                        specular=float(bond_cfg.get("specular", 0.25)),
-                        alpha=b_alpha,
-                    )
-                    single_bond_mats[b_alpha] = bond_mat
+                eff_rad = pair_radii.get((symbols[i], symbols[j]), b_rad)
+                bond_mat = _get_single_mat(default_bcol, b_alpha)
                 _create_cylinder_mesh(
                     positions[i],
                     positions[j],
-                    b_rad,
+                    eff_rad,
                     bond_mat,
                     f"bond_{i}_{j}",
                     col,
@@ -1246,36 +1490,136 @@ def build_scene(
 
     raw_poly = structure.get("polyhedra", [])
     if isinstance(raw_poly, list) and raw_poly:
-        poly_mats: dict[tuple[str, float], bpy.types.Material] = {}
+        poly_cfg = style.get("polyhedra", {})
+        if not isinstance(poly_cfg, dict):
+            poly_cfg = {}
+        poly_mats: dict[tuple[Any, ...], bpy.types.Material] = {}
+        edge_mats: dict[tuple[str, float, float], bpy.types.Material] = {}
+        edge_protos: dict[str, bpy.types.Mesh] = {}
         for p_idx, poly in enumerate(raw_poly):
             verts = poly.get("vertices", [])
             faces = poly.get("faces", [])
             if len(verts) < 4 or not faces:
                 continue
-            p_hex = str(poly.get("color", "#38BDF8"))
-            p_alpha = round(max(0.05, min(0.95, float(poly.get("alpha", 0.36)))), 3)
-            p_mat = poly_mats.get((p_hex, p_alpha))
+            p_hex = str(poly.get("color", poly_cfg.get("color", "#38BDF8")))
+            p_alpha = round(max(0.05, min(0.95, float(poly.get("alpha", poly_cfg.get("alpha", 0.36))))), 3)
+            p_rough = round(float(poly.get("roughness", poly_cfg.get("roughness", 0.25))), 4)
+            p_coat = round(float(poly.get("coat_weight", poly_cfg.get("coat_weight", 0.0))), 4)
+            p_coat_r = round(float(poly.get("coat_roughness", poly_cfg.get("coat_roughness", 0.1))), 4)
+            p_spec = round(float(poly.get("specular", poly_cfg.get("specular", 0.4))), 4)
+            p_met = round(float(poly.get("metallic", poly_cfg.get("metallic", 0.0))), 4)
+            raw_ior = poly.get("ior", poly_cfg.get("ior"))
+            p_ior = round(float(raw_ior), 4) if raw_ior is not None else None
+            mat_key = (p_hex, p_alpha, p_rough, p_coat, p_coat_r, p_spec, p_met, p_ior)
+            p_mat = poly_mats.get(mat_key)
             if p_mat is None:
                 p_mat = make_material(
-                    f"mat_poly_{p_hex.lstrip('#')}_{int(p_alpha * 1000)}",
+                    f"mat_poly_{len(poly_mats)}_{p_hex.lstrip('#')}_{int(p_alpha * 1000)}",
                     p_hex,
-                    roughness=0.25,
-                    specular=0.4,
+                    roughness=p_rough,
+                    specular=p_spec,
+                    metallic=p_met,
+                    coat_weight=p_coat,
+                    coat_roughness=p_coat_r,
+                    ior=p_ior,
                     alpha=p_alpha,
                 )
-                poly_mats[(p_hex, p_alpha)] = p_mat
+                poly_mats[mat_key] = p_mat
+
+            v_vecs = [Vector((float(v[0]), float(v[1]), float(v[2]))) for v in verts]
+            centroid = sum(v_vecs, Vector((0.0, 0.0, 0.0))) * (1.0 / len(v_vecs))
+            inset_scale = max(0.8, min(1.0, float(poly.get("inset_scale", poly_cfg.get("inset_scale", 0.997)))))
+            if abs(inset_scale - 1.0) > 1e-6:
+                face_verts = [tuple(centroid + (v - centroid) * inset_scale) for v in v_vecs]
+            else:
+                face_verts = [tuple(v) for v in v_vecs]
+
             pmesh = bpy.data.meshes.new(f"poly_{p_idx}_mesh")
-            pmesh.from_pydata([tuple(float(x) for x in v) for v in verts], [], [tuple(int(i) for i in f) for f in faces])
+            pmesh.from_pydata(face_verts, [], [tuple(int(i) for i in f) for f in faces])
+            for pg in pmesh.polygons:
+                pg.use_smooth = False
             pmesh.update()
             pmesh.materials.append(p_mat)
             p_obj = bpy.data.objects.new(f"poly_{p_idx}", pmesh)
+            bevel_w = float(poly.get("bevel_width", poly_cfg.get("bevel_width", 0.0)))
+            if bevel_w > 0.0:
+                bev = p_obj.modifiers.new("PolyBevel", type="BEVEL")
+                bev.width = bevel_w
+                bev.segments = int(poly.get("bevel_segments", poly_cfg.get("bevel_segments", 3)))
+                if hasattr(bev, "limit_method"):
+                    bev.limit_method = "ANGLE"
+                    bev.angle_limit = math.radians(15.0)
+                if hasattr(bev, "harden_normals"):
+                    bev.harden_normals = False
             col.objects.link(p_obj)
 
+            edge_rad = float(poly.get("edge_radius", poly_cfg.get("edge_radius", 0.035)))
+            show_c_bonds = bool(poly.get("show_center_bonds", poly_cfg.get("show_center_bonds", False)))
+            edges = poly.get("edges", [])
+            if (edges and edge_rad > 0.0) or show_c_bonds:
+                e_hex = str(poly.get("edge_color", poly_cfg.get("edge_color", "")) or "").strip()
+                if not e_hex:
+                    e_hex = _scale_srgb_hex(p_hex, 0.45)
+                e_met = round(float(poly.get("edge_metallic", poly_cfg.get("edge_metallic", 0.20))), 4)
+                e_rough = round(float(poly.get("edge_roughness", poly_cfg.get("edge_roughness", 0.22))), 4)
+                emat = edge_mats.get((e_hex, e_met, e_rough))
+                if emat is None:
+                    emat = make_material(
+                        f"mat_polyedge_{len(edge_mats)}_{e_hex.lstrip('#')}",
+                        e_hex,
+                        roughness=e_rough,
+                        metallic=e_met,
+                        specular=0.5,
+                        coat_weight=0.25,
+                    )
+                    edge_mats[(e_hex, e_met, e_rough)] = emat
+                e_proto = edge_protos.get(emat.name)
+                if e_proto is None:
+                    e_proto = _create_unit_cylinder_proto_mesh(f"proto_{emat.name}", segments=14, smooth=True, mat=emat)
+                    edge_protos[emat.name] = e_proto
+                if edges and edge_rad > 0.0:
+                    for e_i, e in enumerate(edges):
+                        if len(e) == 2:
+                            ea, eb = int(e[0]), int(e[1])
+                            if 0 <= ea < len(v_vecs) and 0 <= eb < len(v_vecs):
+                                _create_cylinder_mesh(
+                                    v_vecs[ea],
+                                    v_vecs[eb],
+                                    edge_rad,
+                                    emat,
+                                    f"poly_{p_idx}_edge_{e_i}",
+                                    col,
+                                    segments=14,
+                                    smooth=True,
+                                    proto_mesh=e_proto,
+                                )
+                if show_c_bonds:
+                    raw_cp = poly.get("center_pos")
+                    if isinstance(raw_cp, (list, tuple)) and len(raw_cp) == 3:
+                        c_pos = Vector((float(raw_cp[0]), float(raw_cp[1]), float(raw_cp[2])))
+                    elif isinstance(poly.get("center"), int) and 0 <= int(poly["center"]) < len(positions):
+                        c_pos = positions[int(poly["center"])]
+                    else:
+                        c_pos = centroid
+                    cb_rad = float(poly.get("center_bond_radius", poly_cfg.get("center_bond_radius", edge_rad if edge_rad > 0.0 else 0.035)))
+                    if cb_rad > 0.0:
+                        for v_i, v_co in enumerate(v_vecs):
+                            _create_cylinder_mesh(
+                                c_pos,
+                                v_co,
+                                cb_rad,
+                                emat,
+                                f"poly_{p_idx}_cb_{v_i}",
+                                col,
+                                segments=14,
+                                smooth=True,
+                                proto_mesh=e_proto,
+                            )
+
     # Framing & camera
-    radii_list = [elem_radii_cache[s] for s in symbols]
     target, pts_frame = compute_framing_points(
         positions=positions,
-        radii=radii_list,
+        radii=atom_radii,
         has_cell=has_cell,
         origin=origin,
         cell_vecs=cell_vecs,
@@ -1413,6 +1757,31 @@ def _update_scene_materials_in_place(scene: bpy.types.Scene, style: dict[str, An
             ntype = getattr(n, "type", "")
             if ntype in ("MIX", "MIX_RGB"):
                 n.inputs[0].default_value = kw["ao_factor"]
+
+    def _sync_view_settings(scene_obj: bpy.types.Scene, st: dict[str, Any]) -> None:
+        render_cfg = st.get("render", {})
+        vs = getattr(scene_obj, "view_settings", None)
+        if vs is None:
+            return
+        vt = render_cfg.get("view_transform")
+        if vt:
+            try:
+                vs.view_transform = str(vt)
+            except Exception:
+                pass
+        look = render_cfg.get("look")
+        if look:
+            try:
+                vs.look = str(look)
+            except Exception:
+                pass
+        if "exposure" in render_cfg and render_cfg["exposure"] is not None:
+            try:
+                vs.exposure = float(render_cfg["exposure"])
+            except Exception:
+                pass
+
+    _sync_view_settings(scene, style)
 
     world_cfg = style.get("world", {})
     if scene.world is not None and scene.world.node_tree is not None:

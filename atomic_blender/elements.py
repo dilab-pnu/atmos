@@ -74,10 +74,12 @@ TRANSITION_METALS: frozenset[str] = frozenset({
     "Ac", "Rf", "Db", "Sg", "Bh", "Hs", "Mt",
 })
 
-METAL_ELEMENTS: frozenset[str] = TRANSITION_METALS | frozenset({
-    # Alkali & alkaline earth
+ALKALI_ALKALINE_METALS: frozenset[str] = frozenset({
     "Li", "Na", "K", "Rb", "Cs", "Fr",
     "Be", "Mg", "Ca", "Sr", "Ba", "Ra",
+})
+
+METAL_ELEMENTS: frozenset[str] = TRANSITION_METALS | ALKALI_ALKALINE_METALS | frozenset({
     # Post-transition metals
     "Al", "Ga", "In", "Sn", "Tl", "Pb", "Bi", "Po",
     # Lanthanides & actinides
@@ -86,18 +88,26 @@ METAL_ELEMENTS: frozenset[str] = TRANSITION_METALS | frozenset({
 })
 
 
-def resolve_element_color(symbol: str, style: dict[str, Any]) -> str:
-    """Return hex RGB color string for an element symbol using style overrides + Jmol fallback."""
+def resolve_element_color(symbol: str, style: dict[str, Any], site_label: str | None = None) -> str:
+    """Return hex RGB color string with optional ``site_colors`` priority over ``colors`` and Jmol."""
     elem_cfg = style.get("elements", {})
+    if site_label:
+        site_colors = elem_cfg.get("site_colors", {})
+        if isinstance(site_colors, dict) and site_label in site_colors:
+            return str(site_colors[site_label])
     colors = elem_cfg.get("colors", {})
     if symbol in colors:
         return str(colors[symbol])
     return JMOL_COLORS.get(symbol, "#CCCCCC")
 
 
-def resolve_element_radius(symbol: str, style: dict[str, Any]) -> float:
-    """Return display sphere radius (Angstrom) for an element symbol."""
+def resolve_element_radius(symbol: str, style: dict[str, Any], site_label: str | None = None) -> float:
+    """Return display sphere radius (Angstrom) with optional ``site_radii`` priority."""
     elem_cfg = style.get("elements", {})
+    if site_label:
+        site_radii = elem_cfg.get("site_radii", {})
+        if isinstance(site_radii, dict) and site_label in site_radii:
+            return float(site_radii[site_label])
     radii = elem_cfg.get("radii", {})
     if symbol in radii:
         return float(radii[symbol])
@@ -111,6 +121,63 @@ def resolve_element_radius(symbol: str, style: dict[str, Any]) -> float:
     return float(fb.get("default", 0.80))
 
 
+def resolve_style_light_sources(
+    symbols: list[str],
+    style: dict[str, Any],
+    existing_lights: Any = None,
+    site_labels: list[str] | None = None,
+    atom_colors: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Expand ``style['light_sources']`` & ``structure['light_sources']`` rules into indexed emitter entries."""
+    n = len(symbols)
+    by_idx: dict[int, dict[str, Any]] = {}
+
+    def _consume(raw_entries: Any) -> None:
+        if not isinstance(raw_entries, list):
+            return
+        for entry in raw_entries:
+            if not isinstance(entry, dict):
+                continue
+            targets: list[int] = []
+            if "index" in entry and entry["index"] is not None:
+                raw_i = entry["index"]
+                cand_i = raw_i if isinstance(raw_i, (list, tuple)) else [raw_i]
+                for v in cand_i:
+                    try:
+                        idx = int(v)
+                        if 0 <= idx < n:
+                            targets.append(idx)
+                    except Exception:
+                        pass
+            if not targets and entry.get("site_label") and site_labels and len(site_labels) == n:
+                raw_sl = entry["site_label"]
+                want_sl = {str(x) for x in raw_sl} if isinstance(raw_sl, (list, tuple, set)) else {str(raw_sl)}
+                targets = [i for i, sl in enumerate(site_labels) if sl in want_sl]
+            if not targets and entry.get("element"):
+                raw_el = entry["element"]
+                want_el = {str(x) for x in raw_el} if isinstance(raw_el, (list, tuple, set)) else {str(raw_el)}
+                targets = [i for i, sym in enumerate(symbols) if sym in want_el]
+
+            for idx in targets:
+                sl = site_labels[idx] if (site_labels and idx < len(site_labels) and site_labels[idx]) else None
+                col = str(entry.get("color") or "").strip()
+                if not col or col.lower() == "auto":
+                    if atom_colors and idx < len(atom_colors) and atom_colors[idx]:
+                        col = str(atom_colors[idx])
+                    else:
+                        col = resolve_element_color(symbols[idx], style, sl)
+                by_idx[idx] = {
+                    "index": int(idx),
+                    "color": col,
+                    "intensity": max(0.05, float(entry.get("intensity", 1.0))),
+                    "halo": max(0.0, float(entry.get("halo", 1.0))),
+                }
+
+    _consume(style.get("light_sources"))
+    _consume(existing_lights)
+    return [by_idx[k] for k in sorted(by_idx.keys())]
+
+
 def classify_dropped_file(path: Path) -> str:
     """Classify a dropped file as ``'view'``, ``'style'``, ``'recipe'``, or ``'structure'``."""
     if path.suffix.lower() == ".json":
@@ -121,8 +188,9 @@ def classify_dropped_file(path: Path) -> str:
         if isinstance(data, dict):
             if "recipe_version" in data:
                 return "recipe"
-            if "rotation_quaternion" in data or "ortho_scale" in data:
-                return "view"
-            if "elements" in data and any(k in data for k in ("material", "lighting", "render")):
-                return "style"
+            if "symbols" not in data and "positions" not in data:
+                if any(k in data for k in ("rotation_quaternion", "ortho_scale", "camera_type")):
+                    return "view"
+                if any(k in data for k in ("elements", "material", "lighting", "render", "polyhedra", "bonds", "light_sources")):
+                    return "style"
     return "structure"
