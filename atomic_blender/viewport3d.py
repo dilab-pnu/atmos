@@ -633,6 +633,10 @@ class ViewportScene:
     polyhedra: list[dict[str, Any]] = field(default_factory=list)
     show_cell_vectors: bool = False
     show_output_mask: bool = False
+    light_sources: list[dict[str, Any]] = field(default_factory=list)
+    dof_enabled: bool = False
+    dof_focus_offset: float = 0.0
+    dof_aperture: float = 0.072
     _sprite_keys: list[str] = field(default_factory=list)
     _bond_cache_key: Any = field(default=None, repr=False)
     _bond_cache_data: Any = field(default=None, repr=False)
@@ -789,6 +793,33 @@ class ViewportScene:
         else:
             cell_edges = np.empty((0, 2, 3), dtype=np.float64)
 
+        norm_lights: list[dict[str, Any]] = []
+        seen_l_idx: set[int] = set()
+        for entry in structure.get("light_sources", []) or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                li = int(entry.get("index", -1))
+            except Exception:
+                continue
+            if not (0 <= li < len(symbols)) or li in seen_l_idx:
+                continue
+            seen_l_idx.add(li)
+            lcol = str(entry.get("color") or "").strip()
+            if not lcol or lcol.lower() == "auto":
+                lcol = colors[li]
+            norm_lights.append({
+                "index": li,
+                "color": lcol,
+                "intensity": max(0.05, float(entry.get("intensity", 1.0))),
+                "halo": max(0.0, float(entry.get("halo", 1.0))),
+            })
+
+        dof_cfg = structure.get("dof") if isinstance(structure.get("dof"), dict) else {}
+        dof_enabled = bool(dof_cfg.get("enabled", False))
+        dof_focus_offset = float(dof_cfg.get("focus_offset", 0.0))
+        dof_aperture = max(0.0, float(dof_cfg.get("aperture", 0.072)))
+
         cam_cfg = style.get("camera", {})
         return cls(
             symbols=symbols,
@@ -829,6 +860,10 @@ class ViewportScene:
             polyhedra=list(structure.get("polyhedra", [])),
             show_cell_vectors=show_cell_vectors,
             show_output_mask=show_output_mask,
+            light_sources=norm_lights,
+            dof_enabled=dof_enabled,
+            dof_focus_offset=dof_focus_offset,
+            dof_aperture=dof_aperture,
             _sprite_keys=sprite_keys,
         )
 
@@ -1447,6 +1482,7 @@ class ViewportScene:
         max_ext = max(max_ext, self.ortho_scale * 0.6)
         dist = max(base_distance, max_ext * 4.0)
         loc = self.target + back * dist
+        focus_dist = max(0.5, float(dist - self.dof_focus_offset))
         return {
             "schema_version": 1,
             "camera_type": "ORTHO",
@@ -1458,6 +1494,10 @@ class ViewportScene:
             "clip_end": float(max(base_clip_end, dist + max_ext * 4.0)),
             "resolution": [int(res_x), int(res_y)],
             "fit_to_scene": False,
+            "dof_enabled": bool(self.dof_enabled and self.dof_aperture > 1e-5),
+            "dof_focus_distance": focus_dist,
+            "dof_focus_offset": float(self.dof_focus_offset),
+            "dof_aperture": float(self.dof_aperture),
         }
 
 
@@ -1642,7 +1682,7 @@ def render_measurement_callout_overlay(
     cx0 = fw * 0.5
     cy0 = fh * 0.5
     px_per_a = (fw / max(1e-3, vp.ortho_scale)) if res_w >= res_h else (fh / max(1e-3, vp.ortho_scale))
-    right, up, _ = quat_to_axes(vp.quat)
+    right, up, back = quat_to_axes(vp.quat)
 
     pts2d: list[tuple[float, float]] = []
     for idx in order:
@@ -1772,6 +1812,75 @@ def compose_dual_view_panel(
         dark_backdrop=dark_backdrop,
         transparent_bg=transparent_bg,
     )
+
+
+def render_emitter_glow_underlay(
+    target_img: Any,
+    vp: ViewportScene,
+    res_w: int,
+    res_h: int,
+) -> Any:
+    """Composite smooth colored radial halos behind emitter atoms onto an RGBA ``PIL.Image``."""
+    if not _HAS_PIL or target_img is None or vp is None or not vp.light_sources or len(vp.positions) == 0:
+        return target_img
+
+    fg_img = target_img.convert("RGBA")
+    fw, fh = fg_img.size
+    cx0 = fw * 0.5
+    cy0 = fh * 0.5
+    px_per_a = (fw / max(1e-3, vp.ortho_scale)) if res_w >= res_h else (fh / max(1e-3, vp.ortho_scale))
+    right, up, back = quat_to_axes(vp.quat)
+
+    underlay = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
+    for lcfg in vp.light_sources:
+        idx = int(lcfg.get("index", -1))
+        if not (0 <= idx < len(vp.positions)):
+            continue
+        halo_mult = max(0.0, float(lcfg.get("halo", 1.0)))
+        if halo_mult <= 0.01:
+            continue
+        intensity = max(0.05, float(lcfg.get("intensity", 1.0)))
+        r_c, g_c, b_c = _hex_to_rgb(str(lcfg.get("color", "#38BDF8")))
+
+        rel = vp.positions[idx] - vp.target
+        sx = cx0 + float(np.dot(rel, right)) * px_per_a
+        sy = cy0 - float(np.dot(rel, up)) * px_per_a
+        r_px = max(3.0, float(vp.radii[idx]) * px_per_a)
+        r_inner = r_px * 0.45
+        r_out = max(int(math.ceil(r_px + 4.0)), min(max(fw, fh), int(math.ceil(r_px * (1.0 + 2.6 * halo_mult)))))
+        if vp.dof_enabled and vp.dof_aperture > 1e-4:
+            dz = abs(float(np.dot(rel, back)) - float(vp.dof_focus_offset))
+            coc_px = dz * float(vp.dof_aperture) * px_per_a
+            r_out = min(max(fw, fh), int(math.ceil(math.hypot(float(r_out), coc_px))))
+
+        peak_a = min(0.78, 0.44 * intensity * min(1.4, halo_mult))
+        ix = int(round(sx))
+        iy = int(round(sy))
+        x0 = max(0, ix - r_out)
+        x1 = min(fw, ix + r_out + 1)
+        y0 = max(0, iy - r_out)
+        y1 = min(fh, iy + r_out + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+
+        xs = np.arange(x0, x1, dtype=np.float32) - np.float32(sx)
+        ys = np.arange(y0, y1, dtype=np.float32) - np.float32(sy)
+        gx, gy = np.meshgrid(xs, ys)
+        dist = np.sqrt(gx * gx + gy * gy)
+        t = np.clip((dist - np.float32(r_inner)) / np.float32(max(1.0, r_out - r_inner)), 0.0, 1.0)
+        alpha = peak_a * np.exp(-3.2 * (t * t)) * (1.0 - t * t)
+
+        patch = np.zeros((y1 - y0, x1 - x0, 4), dtype=np.uint8)
+        patch[:, :, 0] = r_c
+        patch[:, :, 1] = g_c
+        patch[:, :, 2] = b_c
+        patch[:, :, 3] = np.clip(alpha * 255.0, 0.0, 255.0).astype(np.uint8)
+        underlay.alpha_composite(Image.fromarray(patch, mode="RGBA"), dest=(x0, y0))
+
+    underlay.alpha_composite(fg_img)
+    if getattr(target_img, "mode", None) == "RGBA" and target_img.size == underlay.size:
+        target_img.paste(underlay)
+    return underlay
 
 
 _COLORMAP_STOPS: dict[str, list[tuple[int, int, int]]] = {

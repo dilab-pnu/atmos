@@ -73,6 +73,8 @@ def make_material(
     ao_factor: float = 0.0,
     ao_distance: float = 2.5,
     alpha: float = 1.0,
+    emission_color: str | None = None,
+    emission_strength: float = 0.0,
 ) -> bpy.types.Material:
     """Create a Principled BSDF material with optional metallic, SSS, clearcoat, and AO shading."""
     mat = bpy.data.materials.new(name)
@@ -134,6 +136,14 @@ def make_material(
             bsdf.inputs["Clearcoat Roughness"].default_value = float(coat_roughness)
     if "Alpha" in bsdf.inputs:
         bsdf.inputs["Alpha"].default_value = max(0.0, min(1.0, float(alpha)))
+    if float(emission_strength) > 0.0 and emission_color:
+        em_rgba = srgb_hex_to_linear_rgba(emission_color)
+        if "Emission Color" in bsdf.inputs:
+            bsdf.inputs["Emission Color"].default_value = em_rgba
+        elif "Emission" in bsdf.inputs:
+            bsdf.inputs["Emission"].default_value = em_rgba
+        if "Emission Strength" in bsdf.inputs:
+            bsdf.inputs["Emission Strength"].default_value = float(emission_strength)
     if float(alpha) < 0.995 and hasattr(mat, "blend_method"):
         try:
             mat.blend_method = "BLEND"
@@ -184,7 +194,7 @@ def _purge_unused_scene_datablocks(
     cameras: set[Any],
 ) -> None:
     """Remove unused meshes, materials, lights, and cameras after clearing a rebuilt scene."""
-    prefixes = ("proto_", "bond_", "cell_", "poly_", "cellvec_", "mat_", "AtomicSun", "AtomicFill", "AtomicRim", "OrthoCam")
+    prefixes = ("proto_", "bond_", "cell_", "poly_", "cellvec_", "mat_", "AtomicSun", "AtomicFill", "AtomicRim", "AtomicAtomLight", "OrthoCam")
     for block_pool, candidates in (
         (bpy.data.meshes, meshes),
         (bpy.data.lights, lights),
@@ -590,6 +600,58 @@ def fit_camera_to_points(
     cam_obj.data.ortho_scale = max(2.0 * half_w, 2.0 * half_h * aspect)
 
 
+def _apply_camera_dof(
+    cam_obj: bpy.types.Object,
+    view: str | dict[str, Any],
+    framing_data: dict[str, Any] | None = None,
+    style: dict[str, Any] | None = None,
+) -> None:
+    """Configure Blender Cycles orthographic Depth-of-Field (Bokeh) on ``cam_obj``."""
+    dof = getattr(cam_obj.data, "dof", None)
+    if dof is None:
+        return
+
+    if isinstance(view, dict) and "dof_enabled" in view:
+        if not bool(view.get("dof_enabled")):
+            dof.use_dof = False
+            return
+        cam_obj.rotation_mode = "QUATERNION"
+        back = (cam_obj.rotation_quaternion @ Vector((0.0, 0.0, 1.0))).normalized()
+        tgt = framing_data["target"] if (framing_data and "target" in framing_data) else Vector((0.0, 0.0, 0.0))
+        cam_dist = float((cam_obj.location - tgt).dot(back))
+        if "dof_focus_distance" in view and not bool(view.get("fit_to_scene", False)):
+            d_focus = max(0.5, float(view["dof_focus_distance"]))
+        else:
+            offset = float(view.get("dof_focus_offset", 0.0))
+            d_focus = max(0.5, cam_dist - offset)
+        aperture = max(1e-4, float(view.get("dof_aperture", 0.072)))
+        dof.use_dof = True
+        dof.focus_distance = d_focus
+        dof.aperture_fstop = max(0.0005, 1.0 / (2.0 * aperture * d_focus))
+        dof.aperture_blades = int(view.get("dof_blades", 0))
+        return
+
+    dof_cfg = (framing_data or {}).get("dof") or ((style or {}).get("camera", {}) or {}).get("dof")
+    if isinstance(dof_cfg, dict) and bool(dof_cfg.get("enabled", False)):
+        cam_obj.rotation_mode = "QUATERNION"
+        back = (cam_obj.rotation_quaternion @ Vector((0.0, 0.0, 1.0))).normalized()
+        tgt = framing_data["target"] if (framing_data and "target" in framing_data) else Vector((0.0, 0.0, 0.0))
+        cam_dist = float((cam_obj.location - tgt).dot(back))
+        fp = dof_cfg.get("focus_point")
+        if isinstance(fp, (list, tuple)) and len(fp) == 3:
+            offset = float((Vector((float(fp[0]), float(fp[1]), float(fp[2]))) - tgt).dot(back))
+        else:
+            offset = float(dof_cfg.get("focus_offset", 0.0))
+        d_focus = max(0.5, cam_dist - offset)
+        aperture = max(1e-4, float(dof_cfg.get("aperture", 0.072)))
+        dof.use_dof = True
+        dof.focus_distance = d_focus
+        dof.aperture_fstop = max(0.0005, 1.0 / (2.0 * aperture * d_focus))
+        dof.aperture_blades = int(dof_cfg.get("blades", 0))
+    else:
+        dof.use_dof = False
+
+
 def apply_camera_view(
     scene: bpy.types.Scene,
     cam_obj: bpy.types.Object,
@@ -622,6 +684,7 @@ def apply_camera_view(
         else:
             cam_obj.rotation_mode = "QUATERNION"
             cam_obj.rotation_quaternion = rot_quat
+        _apply_camera_dof(cam_obj, view, framing_data=framing_data, style=style)
         return
 
     # Dict view (from view.json)
@@ -656,6 +719,7 @@ def apply_camera_view(
             base_distance=base_dist,
             base_clip_end=base_clip_end,
         )
+        _apply_camera_dof(cam_obj, view, framing_data=framing_data, style=style)
         return
 
     if "location" not in view or "ortho_scale" not in view:
@@ -666,6 +730,7 @@ def apply_camera_view(
     cam_obj.data.ortho_scale = float(view["ortho_scale"])
     cam_obj.data.clip_start = float(view.get("clip_start", cam_cfg.get("clip_start", 1.0)))
     cam_obj.data.clip_end = float(view.get("clip_end", cam_cfg.get("clip_end", 1000.0)))
+    _apply_camera_dof(cam_obj, view, framing_data=framing_data, style=style)
 
 
 def export_camera_view(scene: bpy.types.Scene, cam_obj: bpy.types.Object) -> dict[str, Any]:
@@ -673,6 +738,7 @@ def export_camera_view(scene: bpy.types.Scene, cam_obj: bpy.types.Object) -> dic
     cam_obj.rotation_mode = "QUATERNION"
     q = cam_obj.rotation_quaternion
     loc = cam_obj.location
+    dof = getattr(cam_obj.data, "dof", None)
     return {
         "schema_version": 1,
         "camera_type": cam_obj.data.type,
@@ -684,6 +750,8 @@ def export_camera_view(scene: bpy.types.Scene, cam_obj: bpy.types.Object) -> dic
         "clip_end": float(cam_obj.data.clip_end),
         "resolution": [int(scene.render.resolution_x), int(scene.render.resolution_y)],
         "fit_to_scene": False,
+        "dof_enabled": bool(dof.use_dof) if dof is not None else False,
+        "dof_focus_distance": float(dof.focus_distance) if dof is not None else 200.0,
     }
 
 
@@ -923,6 +991,64 @@ def build_scene(
         obj.location = pos
         col.objects.link(obj)
 
+    emitter_map: dict[int, dict[str, Any]] = {}
+    for entry in structure.get("light_sources", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            l_idx = int(entry.get("index", -1))
+        except Exception:
+            continue
+        if 0 <= l_idx < len(symbols):
+            emitter_map[l_idx] = entry
+
+    if emitter_map:
+        for l_idx, lcfg in sorted(emitter_map.items()):
+            elem = symbols[l_idx]
+            pos = positions[l_idx]
+            a_val = round(alphas[l_idx], 3)
+            r_val = round(r_scales[l_idx], 3)
+            atom_col = atom_colors[l_idx]
+            l_hex = str(lcfg.get("color") or "").strip()
+            if not l_hex or l_hex.lower() == "auto":
+                l_hex = atom_col
+            l_int = max(0.05, float(lcfg.get("intensity", 1.0)))
+
+            # Upgrade emitter sphere material with subtle internal emission and disable shadow casting
+            atom_obj = bpy.data.objects.get(f"atom_{l_idx}_{elem}")
+            if elem not in elem_radii_cache:
+                elem_radii_cache[elem] = resolve_element_radius(elem, style) * eff_radius_scale
+            rad = elem_radii_cache[elem] * r_val
+            if atom_obj is not None:
+                mat_kwargs = _element_material_kwargs(elem, style)
+                em_mat = make_material(
+                    f"mat_emitter_{l_idx}_{elem}_{l_hex.lstrip('#')}",
+                    atom_col,
+                    alpha=a_val,
+                    emission_color=l_hex,
+                    emission_strength=0.35 * l_int,
+                    **mat_kwargs,
+                )
+                em_mesh = _create_uv_sphere_mesh(
+                    name=f"proto_emitter_{l_idx}_{elem}",
+                    radius=rad,
+                    segments=segments,
+                    ring_count=ring_count,
+                    smooth=smooth,
+                    mat=em_mat,
+                )
+                atom_obj.data = em_mesh
+                if hasattr(atom_obj, "visible_shadow"):
+                    atom_obj.visible_shadow = False
+
+            ldata = bpy.data.lights.new(f"AtomicAtomLight_{l_idx}", type="POINT")
+            ldata.color = srgb_hex_to_linear_rgba(l_hex)[:3]
+            ldata.energy = 120.0 * l_int
+            ldata.shadow_soft_size = max(0.25, rad * 1.15)
+            lobj = bpy.data.objects.new(f"AtomicAtomLight_{l_idx}", ldata)
+            lobj.location = pos
+            col.objects.link(lobj)
+
     # Bonds (single-color or MolecularNodes-style bicolor split cylinders)
     bond_cfg = dict(style.get("bonds", {}))
     if bonds_mode_override is not None and bonds_mode_override != "style":
@@ -1151,6 +1277,7 @@ def build_scene(
         "cell_vecs": cell_vecs if has_cell else None,
         "n_atoms": len(symbols),
         "n_bonds": len(bond_pairs),
+        "dof": structure.get("dof"),
     }
 
     cam_data = bpy.data.cameras.new("OrthoCam")

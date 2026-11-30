@@ -28,6 +28,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -83,7 +84,7 @@ from atomic_blender.core import (
     resolve_batch_output_paths,
     validate_gui_config,
 )
-from atomic_blender.elements import classify_dropped_file
+from atomic_blender.elements import classify_dropped_file, resolve_element_color
 from atomic_blender.qt_gui.gl_viewport import AtomicGLViewport, draw_checkerboard, pil_to_qpixmap
 from atomic_blender.viewport3d import (
     ViewportScene,
@@ -95,6 +96,7 @@ from atomic_blender.viewport3d import (
     preset_to_quat,
     quat_to_axes,
     render_atom_labels_and_selection_overlay,
+    render_emitter_glow_underlay,
     render_reference_axes_overlay,
     render_scale_bar_overlay,
 )
@@ -645,6 +647,9 @@ class AtomicStudioQtWindow(QMainWindow):
         self._selected_atoms: set[int] = set()
         self._selection_order: list[int] = []
         self._custom_element_colors: dict[str, str] = {}
+        self._light_atom_indices: set[int] = set()
+        self._light_custom_color: str = ""
+        self._dof_focus_atoms: set[int] = set()
         self._show_atoms: bool = True
 
         self._history = UndoHistory(max_depth=50)
@@ -1062,6 +1067,7 @@ class AtomicStudioQtWindow(QMainWindow):
         lay.addLayout(btn_row)
 
         self.atom_list = QListWidget()
+        self.atom_list.setMinimumHeight(130)
         self.atom_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.atom_list.itemSelectionChanged.connect(self._on_atom_list_selection_changed)
         lay.addWidget(self.atom_list, 1)
@@ -1101,7 +1107,76 @@ class AtomicStudioQtWindow(QMainWindow):
         self.lbl_measurement.setObjectName("MeasureLabel")
         self.lbl_measurement.setWordWrap(True)
         lay.addWidget(self.lbl_measurement)
-        return panel
+
+        light_card = QFrame()
+        light_card.setObjectName("CardGroup")
+        ll = QVBoxLayout(light_card)
+        ll.setContentsMargins(8, 8, 8, 8)
+        ll.setSpacing(6)
+        lhdr = QLabel("ATOM LIGHT SOURCE")
+        lhdr.setObjectName("SectionHeader")
+        ll.addWidget(lhdr)
+
+        lbtn_row = QHBoxLayout()
+        lbtn_row.setSpacing(4)
+        self.btn_set_light = QPushButton("Set Selected as Light")
+        self.btn_set_light.setToolTip("Turn selected atom(s) into colored point lights with an optical radial halo")
+        self.btn_set_light.clicked.connect(self._on_set_selected_as_light)
+        self.btn_clear_lights = QPushButton("Clear")
+        self.btn_clear_lights.setMaximumWidth(58)
+        self.btn_clear_lights.setToolTip("Remove all atom light sources")
+        self.btn_clear_lights.clicked.connect(self._on_clear_light_sources)
+        lbtn_row.addWidget(self.btn_set_light, 1)
+        lbtn_row.addWidget(self.btn_clear_lights)
+        ll.addLayout(lbtn_row)
+
+        self.lbl_light_sources = QLabel("Lights: None")
+        self.lbl_light_sources.setObjectName("MutedLabel")
+        self.lbl_light_sources.setWordWrap(True)
+        ll.addWidget(self.lbl_light_sources)
+
+        lcol_row = QHBoxLayout()
+        lcol_row.setSpacing(4)
+        lcol_row.addWidget(QLabel("Color"))
+        self.btn_light_color = QPushButton("Color: Auto")
+        self.btn_light_color.setToolTip("Pick a custom emission/light color (defaults to the emitter atom color)")
+        self.btn_light_color.clicked.connect(self._on_pick_light_color)
+        self.btn_reset_light_color = QPushButton("↺")
+        self.btn_reset_light_color.setMaximumWidth(26)
+        self.btn_reset_light_color.setToolTip("Reset light color to Auto (atom element color)")
+        self.btn_reset_light_color.clicked.connect(self._on_reset_light_color)
+        lcol_row.addWidget(self.btn_light_color, 1)
+        lcol_row.addWidget(self.btn_reset_light_color)
+        ll.addLayout(lcol_row)
+
+        lpow_row = QHBoxLayout()
+        lpow_row.addWidget(QLabel("Power"))
+        self.slider_light_power = QSlider(Qt.Orientation.Horizontal)
+        self.slider_light_power.setRange(20, 300)
+        self.slider_light_power.setValue(100)
+        self.slider_light_power.valueChanged.connect(self._on_light_power_changed)
+        self.slider_light_power.sliderReleased.connect(self._on_light_slider_released)
+        self.lbl_light_power = QLabel("1.0×")
+        self.lbl_light_power.setMinimumWidth(38)
+        lpow_row.addWidget(self.slider_light_power, 1)
+        lpow_row.addWidget(self.lbl_light_power)
+        ll.addLayout(lpow_row)
+
+        lhalo_row = QHBoxLayout()
+        lhalo_row.addWidget(QLabel("Halo"))
+        self.slider_light_halo = QSlider(Qt.Orientation.Horizontal)
+        self.slider_light_halo.setRange(0, 250)
+        self.slider_light_halo.setValue(100)
+        self.slider_light_halo.valueChanged.connect(self._on_light_halo_changed)
+        self.slider_light_halo.sliderReleased.connect(self._on_light_slider_released)
+        self.lbl_light_halo = QLabel("100%")
+        self.lbl_light_halo.setMinimumWidth(38)
+        lhalo_row.addWidget(self.slider_light_halo, 1)
+        lhalo_row.addWidget(self.lbl_light_halo)
+        ll.addLayout(lhalo_row)
+
+        lay.addWidget(light_card)
+        return self._wrap_scroll(panel)
 
     def _build_scene_tab(self) -> QScrollArea:
         inner = QWidget()
@@ -1138,6 +1213,68 @@ class AtomicStudioQtWindow(QMainWindow):
             p_grid.addWidget(b, r, c)
         cl.addLayout(p_grid)
         lay.addWidget(cam_card)
+
+        # Depth of Field (Bokeh)
+        dof_card = QFrame()
+        dof_card.setObjectName("CardGroup")
+        dl = QVBoxLayout(dof_card)
+        dl.setContentsMargins(8, 8, 8, 8)
+        dl.setSpacing(6)
+        dhdr = QLabel("DEPTH OF FIELD (BOKEH)")
+        dhdr.setObjectName("SectionHeader")
+        dl.addWidget(dhdr)
+
+        self.chk_dof = QCheckBox("Enable Bokeh (DOF)")
+        self.chk_dof.setChecked(False)
+        self.chk_dof.setToolTip("Enable depth-of-field Bokeh blur in 60fps GL preview and Blender Cycles")
+        self.chk_dof.toggled.connect(self._on_dof_toggled)
+        dl.addWidget(self.chk_dof)
+
+        df_btn_row = QHBoxLayout()
+        df_btn_row.setSpacing(4)
+        self.btn_dof_focus_sel = QPushButton("Focus Selected")
+        self.btn_dof_focus_sel.setToolTip("Lock focal plane onto selected atom(s) even while orbiting")
+        self.btn_dof_focus_sel.clicked.connect(self._on_dof_focus_selected)
+        self.btn_dof_focus_reset = QPushButton("Center")
+        self.btn_dof_focus_reset.setMaximumWidth(58)
+        self.btn_dof_focus_reset.setToolTip("Reset focal plane to structure center (0.0 Å)")
+        self.btn_dof_focus_reset.clicked.connect(self._on_dof_focus_reset)
+        df_btn_row.addWidget(self.btn_dof_focus_sel, 1)
+        df_btn_row.addWidget(self.btn_dof_focus_reset)
+        dl.addLayout(df_btn_row)
+
+        self.lbl_dof_target = QLabel("Focus Plane: Center (0.0 Å)")
+        self.lbl_dof_target.setObjectName("MutedLabel")
+        self.lbl_dof_target.setWordWrap(True)
+        dl.addWidget(self.lbl_dof_target)
+
+        df_focus_row = QHBoxLayout()
+        df_focus_row.addWidget(QLabel("Focus"))
+        self.slider_dof_focus = QSlider(Qt.Orientation.Horizontal)
+        self.slider_dof_focus.setRange(-300, 300)
+        self.slider_dof_focus.setValue(0)
+        self.slider_dof_focus.valueChanged.connect(self._on_dof_focus_slider_changed)
+        self.slider_dof_focus.sliderReleased.connect(self._on_dof_slider_released)
+        self.lbl_dof_focus = QLabel("0.0 Å")
+        self.lbl_dof_focus.setMinimumWidth(46)
+        df_focus_row.addWidget(self.slider_dof_focus, 1)
+        df_focus_row.addWidget(self.lbl_dof_focus)
+        dl.addLayout(df_focus_row)
+
+        df_blur_row = QHBoxLayout()
+        df_blur_row.addWidget(QLabel("Blur"))
+        self.slider_dof_blur = QSlider(Qt.Orientation.Horizontal)
+        self.slider_dof_blur.setRange(5, 200)
+        self.slider_dof_blur.setValue(60)
+        self.slider_dof_blur.valueChanged.connect(self._on_dof_blur_slider_changed)
+        self.slider_dof_blur.sliderReleased.connect(self._on_dof_slider_released)
+        self.lbl_dof_blur = QLabel("60%")
+        self.lbl_dof_blur.setMinimumWidth(46)
+        df_blur_row.addWidget(self.slider_dof_blur, 1)
+        df_blur_row.addWidget(self.lbl_dof_blur)
+        dl.addLayout(df_blur_row)
+
+        lay.addWidget(dof_card)
 
         # Supercell + Crop Z
         cell_card = QFrame()
@@ -1397,6 +1534,10 @@ class AtomicStudioQtWindow(QMainWindow):
         self._structure_summary = summary
         self._selected_atoms.clear()
         self._selection_order.clear()
+        self._light_atom_indices.clear()
+        self._refresh_light_source_ui()
+        self._dof_focus_atoms.clear()
+        self._sync_dof_state(trigger_blender=False, clear_preview=False, redraw=False)
         self._trajectory_frames = frames
         self._trajectory_index = 0
         self._base_structure_cache = dict(frames[0])
@@ -1547,6 +1688,14 @@ class AtomicStudioQtWindow(QMainWindow):
                 self._structure_cache.pop("show_cell_vectors", None)
             self._written_struct_version = -1
 
+        lights = self._build_light_sources_list(style)
+        if self._structure_cache.get("light_sources", []) != lights:
+            if lights:
+                self._structure_cache["light_sources"] = lights
+            else:
+                self._structure_cache.pop("light_sources", None)
+            self._written_struct_version = -1
+
     def _rebuild_viewport(self, reset_camera: bool = False, trigger_preview: bool = False) -> None:
         if self._structure_cache is None:
             return
@@ -1582,6 +1731,7 @@ class AtomicStudioQtWindow(QMainWindow):
         else:
             self._apply_view_to_viewport(vp)
         self._vp_scene = vp
+        self._sync_dof_state(trigger_blender=False, clear_preview=False, redraw=False)
 
         self._refresh_atom_list()
         self._update_measurement_label()
@@ -1677,6 +1827,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self._use_interactive_cam = False
         if self._vp_scene is not None:
             self._apply_view_to_viewport(self._vp_scene)
+            self._sync_dof_state(trigger_blender=False, clear_preview=True, redraw=False)
             self.viewport.clear_blender_preview()
             self.viewport.mark_geometry_dirty()
             self.viewport.update()
@@ -1688,6 +1839,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self._use_interactive_cam = False
         if self._vp_scene is not None:
             self._apply_view_to_viewport(self._vp_scene)
+            self._sync_dof_state(trigger_blender=False, clear_preview=True, redraw=False)
             self.viewport.clear_blender_preview()
             self.viewport.update()
             self._record_history_snapshot()
@@ -1721,6 +1873,8 @@ class AtomicStudioQtWindow(QMainWindow):
 
     def _on_gl_camera_changed(self) -> None:
         self._use_interactive_cam = True
+        if self._dof_focus_atoms and self._vp_scene is not None:
+            self._sync_dof_state(trigger_blender=False, clear_preview=False, redraw=False)
 
     def _on_gl_camera_settled(self) -> None:
         self._use_interactive_cam = True
@@ -1877,6 +2031,207 @@ class AtomicStudioQtWindow(QMainWindow):
         self._sync_selection_and_alphas(trigger_blender=True, alphas_override=alphas)
         self.lbl_status.setText(f"Spotlight applied ({len(focal)} focal atoms)")
 
+    # ---- Atom Light Sources & Halo ----
+    def _build_light_sources_list(self, style: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        if self._structure_cache is None or not self._light_atom_indices:
+            return []
+        syms = self._structure_cache.get("symbols", [])
+        st = style if style is not None else self._resolve_style_dict()
+        power = round(self.slider_light_power.value() / 100.0, 3)
+        halo = round(self.slider_light_halo.value() / 100.0, 3)
+        out: list[dict[str, Any]] = []
+        for idx in sorted(self._light_atom_indices):
+            if 0 <= idx < len(syms):
+                col = self._light_custom_color or resolve_element_color(str(syms[idx]), st)
+                out.append({"index": int(idx), "color": col, "intensity": power, "halo": halo})
+        return out
+
+    def _refresh_light_source_ui(self) -> None:
+        if self._structure_cache is not None and self._light_atom_indices:
+            syms = self._structure_cache.get("symbols", [])
+            labels = [atom_label(i, str(syms[i])) for i in sorted(self._light_atom_indices) if 0 <= i < len(syms)]
+            self.lbl_light_sources.setText(f"Lights: {', '.join(labels)}" if labels else "Lights: None")
+        else:
+            self.lbl_light_sources.setText("Lights: None")
+        self.btn_light_color.setText(
+            f"Color: {self._light_custom_color}" if self._light_custom_color else "Color: Auto"
+        )
+
+    def _sync_light_sources(self, trigger_blender: bool = False) -> None:
+        lights = self._build_light_sources_list()
+        if self._structure_cache is not None and self._structure_cache.get("light_sources", []) != lights:
+            if lights:
+                self._structure_cache["light_sources"] = lights
+            else:
+                self._structure_cache.pop("light_sources", None)
+            self._written_struct_version = -1
+        if self._vp_scene is not None:
+            self._vp_scene.light_sources = list(lights)
+            self.viewport.mark_geometry_dirty()
+            self.viewport.update()
+        self._refresh_light_source_ui()
+        if trigger_blender:
+            self._request_blender_preview()
+
+    def _on_set_selected_as_light(self) -> None:
+        if self._structure_cache is None or not self._selected_atoms:
+            self.lbl_status.setText("Select 1 or more atoms first to set as light source")
+            return
+        self._light_atom_indices = set(self._selected_atoms)
+        self._selected_atoms.clear()
+        self._selection_order.clear()
+        self._sync_selection_and_alphas(trigger_blender=False)
+        self._sync_light_sources(trigger_blender=True)
+        self._record_history_snapshot()
+        self.lbl_status.setText(f"Atom light source set on {len(self._light_atom_indices)} atom(s)")
+
+    def _on_clear_light_sources(self) -> None:
+        if not self._light_atom_indices:
+            return
+        self._light_atom_indices.clear()
+        self._sync_light_sources(trigger_blender=True)
+        self._record_history_snapshot()
+        self.lbl_status.setText("Cleared atom light sources")
+
+    def _on_pick_light_color(self) -> None:
+        init_col = QColor(self._light_custom_color or "#3B82F6")
+        col = QColorDialog.getColor(init_col, self, "Choose Atom Light Color")
+        if col.isValid():
+            self._light_custom_color = col.name().upper()
+            self._sync_light_sources(trigger_blender=True)
+            self._record_history_snapshot()
+
+    def _on_reset_light_color(self) -> None:
+        if not self._light_custom_color:
+            return
+        self._light_custom_color = ""
+        self._sync_light_sources(trigger_blender=True)
+        self._record_history_snapshot()
+
+    def _on_light_power_changed(self, val: int) -> None:
+        self.lbl_light_power.setText(f"{val / 100.0:.1f}×")
+        self._sync_light_sources(trigger_blender=False)
+
+    def _on_light_halo_changed(self, val: int) -> None:
+        self.lbl_light_halo.setText(f"{val}%")
+        self._sync_light_sources(trigger_blender=False)
+
+    def _on_light_slider_released(self) -> None:
+        self._request_blender_preview()
+        self._record_history_snapshot()
+
+    # ---- Depth of Field (Bokeh) ----
+    def _compute_dof_focus_point(self) -> list[float] | None:
+        if self._structure_cache is None or not self._dof_focus_atoms:
+            return None
+        pos = self._structure_cache.get("positions", [])
+        pts = [pos[i] for i in sorted(self._dof_focus_atoms) if 0 <= i < len(pos)]
+        if not pts:
+            return None
+        mean_pt = np.mean(np.asarray(pts, dtype=np.float64), axis=0)
+        return [float(mean_pt[0]), float(mean_pt[1]), float(mean_pt[2])]
+
+    def _current_dof_aperture(self) -> float:
+        return round(0.0012 * float(self.slider_dof_blur.value()), 5)
+
+    def _sync_dof_state(
+        self,
+        trigger_blender: bool = False,
+        clear_preview: bool = True,
+        redraw: bool = True,
+    ) -> None:
+        fp = self._compute_dof_focus_point()
+        if self._vp_scene is not None and fp is not None:
+            _, _, back = quat_to_axes(self._vp_scene.quat)
+            offset = float(np.dot(np.asarray(fp, dtype=np.float64) - self._vp_scene.target, back))
+            slider_val = max(-300, min(300, int(round(offset * 10.0))))
+            self.slider_dof_focus.blockSignals(True)
+            self.slider_dof_focus.setValue(slider_val)
+            self.slider_dof_focus.blockSignals(False)
+        else:
+            offset = self.slider_dof_focus.value() / 10.0
+
+        self.lbl_dof_focus.setText(f"{offset:+.1f} Å")
+        if self._structure_cache is not None and self._dof_focus_atoms:
+            syms = self._structure_cache.get("symbols", [])
+            labels = [atom_label(i, str(syms[i])) for i in sorted(self._dof_focus_atoms) if 0 <= i < len(syms)]
+            self.lbl_dof_target.setText(f"Focus: {', '.join(labels)} ({offset:+.1f} Å)")
+        elif abs(offset) < 0.05:
+            self.lbl_dof_target.setText("Focus Plane: Center (0.0 Å)")
+        else:
+            self.lbl_dof_target.setText(f"Focus Plane: {offset:+.1f} Å")
+
+        enabled = bool(self.chk_dof.isChecked())
+        aperture = self._current_dof_aperture()
+        if self._structure_cache is not None:
+            if enabled:
+                dof_dict: dict[str, Any] = {
+                    "enabled": True,
+                    "focus_offset": round(offset, 3),
+                    "aperture": aperture,
+                }
+                if fp is not None:
+                    dof_dict["focus_point"] = [round(v, 5) for v in fp]
+                if self._structure_cache.get("dof") != dof_dict:
+                    self._structure_cache["dof"] = dof_dict
+                    self._written_struct_version = -1
+            elif "dof" in self._structure_cache:
+                self._structure_cache.pop("dof", None)
+                self._written_struct_version = -1
+
+        if self._vp_scene is not None:
+            self._vp_scene.dof_enabled = enabled
+            self._vp_scene.dof_focus_offset = float(offset)
+            self._vp_scene.dof_aperture = float(aperture)
+            if clear_preview:
+                self.viewport.clear_blender_preview()
+            if redraw:
+                self.viewport.update()
+
+        if trigger_blender:
+            self._request_blender_preview()
+
+    def _on_dof_toggled(self, _checked: bool) -> None:
+        self._sync_dof_state(trigger_blender=True)
+        self._record_history_snapshot()
+
+    def _on_dof_focus_selected(self) -> None:
+        if self._structure_cache is None or not self._selected_atoms:
+            self.lbl_status.setText("Select 1 or more atoms first to lock Bokeh focus")
+            return
+        self._dof_focus_atoms = set(self._selected_atoms)
+        self._selected_atoms.clear()
+        self._selection_order.clear()
+        self._sync_selection_and_alphas(trigger_blender=False)
+        if not self.chk_dof.isChecked():
+            self.chk_dof.blockSignals(True)
+            self.chk_dof.setChecked(True)
+            self.chk_dof.blockSignals(False)
+        self._sync_dof_state(trigger_blender=True)
+        self._record_history_snapshot()
+        self.lbl_status.setText(f"Bokeh focus locked on {len(self._dof_focus_atoms)} atom(s)")
+
+    def _on_dof_focus_reset(self) -> None:
+        self._dof_focus_atoms.clear()
+        self.slider_dof_focus.blockSignals(True)
+        self.slider_dof_focus.setValue(0)
+        self.slider_dof_focus.blockSignals(False)
+        self._sync_dof_state(trigger_blender=True)
+        self._record_history_snapshot()
+        self.lbl_status.setText("Bokeh focus reset to structure center")
+
+    def _on_dof_focus_slider_changed(self, _val: int) -> None:
+        self._dof_focus_atoms.clear()
+        self._sync_dof_state(trigger_blender=False)
+
+    def _on_dof_blur_slider_changed(self, val: int) -> None:
+        self.lbl_dof_blur.setText(f"{val}%")
+        self._sync_dof_state(trigger_blender=False)
+
+    def _on_dof_slider_released(self) -> None:
+        self._request_blender_preview()
+        self._record_history_snapshot()
+
     # ---- Trajectory Stepping ----
     def _step_frame(self, delta: int) -> None:
         if not self._trajectory_frames:
@@ -1927,7 +2282,11 @@ class AtomicStudioQtWindow(QMainWindow):
             eff_style_path.write_text(json.dumps(self._resolve_style_dict(for_dark_bg=dark_cell), indent=2), encoding="utf-8")
 
         prev_w, prev_h = compute_preview_resolution(self._res_w, self._res_h, max_side=640)
-        prev_samples = min(8, max(4, int(self.spin_samples.value())))
+        prev_samples = (
+            min(16, max(4, int(self.spin_samples.value())))
+            if self._vp_scene.dof_enabled
+            else min(8, max(4, int(self.spin_samples.value())))
+        )
         view_arg: str | dict[str, Any] = self._vp_scene.to_view_dict(prev_w, prev_h)
         r_scale, b_mode, b_col = self._effective_bonds_and_scale()
         crop_z = "auto" if self._crop_z_mode == "auto" else (self._crop_z_custom if self._crop_z_mode == "custom" else None)
@@ -1947,6 +2306,7 @@ class AtomicStudioQtWindow(QMainWindow):
             list(self._structure_cache.get("dashed_bonds", [])),
             len(self._structure_cache.get("polyhedra", [])),
             bool(self._structure_cache.get("show_cell_vectors", False)),
+            list(self._structure_cache.get("light_sources", [])),
         ]
         geom_key = json.dumps(geom_payload)
         scene_key = json.dumps(geom_payload + [fin_key])
@@ -1992,6 +2352,8 @@ class AtomicStudioQtWindow(QMainWindow):
             from PIL import Image
 
             pil_img = Image.open(png_path).convert("RGBA")
+            if self._vp_scene is not None and self._vp_scene.light_sources:
+                pil_img = render_emitter_glow_underlay(pil_img, self._vp_scene, pil_img.width, pil_img.height)
             self.viewport.set_blender_preview(pil_img)
             if not self._busy:
                 self.lbl_status.setText("Blender preview ready (drag for 60fps GL 3D)")
@@ -2195,6 +2557,8 @@ class AtomicStudioQtWindow(QMainWindow):
                     from PIL import Image
 
                     out_img = Image.open(target_path).convert("RGBA")
+                    if self._vp_scene is not None and self._vp_scene.light_sources:
+                        out_img = render_emitter_glow_underlay(out_img, self._vp_scene, out_img.width, out_img.height)
                     save_bg = self.save_bg_mode
                     overlay_dark = (save_bg == "dark") if save_bg in ("dark", "white") else self._is_dark_backdrop()
                     if self.chk_scale_bar.isChecked() and self._vp_scene is not None:
@@ -2239,6 +2603,9 @@ class AtomicStudioQtWindow(QMainWindow):
         save_bg = self.save_bg_mode
         dark_bg = save_bg != "white"
         transparent_panel = save_bg == "transparent"
+        panel_struct = dict(self._structure_cache) if self._structure_cache is not None else None
+        panel_style = self._resolve_style_dict(for_dark_bg=dark_bg) if panel_struct else None
+        panel_crop_z = self._parse_crop_z_tuple()
         self._task_start = time.monotonic()
         self._set_busy(True, "Rendering Top + Side panel...")
 
@@ -2275,9 +2642,33 @@ class AtomicStudioQtWindow(QMainWindow):
                     if rc != 0:
                         self._bridge.panel_done.emit(int(rc), str(panel_png), f"Panel render exited with status {rc}")
                         return
+                top_img = Image.open(top_png).convert("RGBA")
+                side_img = Image.open(side_png).convert("RGBA")
+                if panel_struct and panel_struct.get("light_sources") and panel_style is not None:
+                    for preset, img in (("c", top_img), ("side-oblique", side_img)):
+                        vp_p = ViewportScene.from_neutral_dict(
+                            panel_struct,
+                            style=panel_style,
+                            radius_scale=cli_cfg.radius_scale,
+                            bonds_mode=cli_cfg.bonds,
+                            bond_color=cli_cfg.bond_color,
+                            show_cell=bool(cli_cfg.show_cell),
+                            dark_backdrop=dark_bg,
+                        )
+                        cell = vp_p.cell_vecs if vp_p.has_cell else None
+                        vp_p.fit_camera(
+                            quat=preset_to_quat(preset, cell),
+                            aspect=img.width / max(1, img.height),
+                            crop_z=panel_crop_z,
+                        )
+                        glowed = render_emitter_glow_underlay(img, vp_p, img.width, img.height)
+                        if preset == "c":
+                            top_img = glowed
+                        else:
+                            side_img = glowed
                 panel_img = compose_dual_view_panel(
-                    Image.open(top_png),
-                    Image.open(side_png),
+                    top_img,
+                    side_img,
                     dark_backdrop=dark_bg,
                     transparent_bg=transparent_panel,
                 )
@@ -2450,6 +2841,14 @@ class AtomicStudioQtWindow(QMainWindow):
             "fade_selected": bool(self.chk_fade_selected.isChecked()),
             "fade_unselected": bool(self.chk_fade_unselected.isChecked()),
             "show_selection_outline": bool(self.chk_selection_outline.isChecked()),
+            "light_atoms": sorted(self._light_atom_indices),
+            "light_color": self._light_custom_color,
+            "light_power": int(self.slider_light_power.value()),
+            "light_halo": int(self.slider_light_halo.value()),
+            "dof_enabled": bool(self.chk_dof.isChecked()),
+            "dof_focus_slider": int(self.slider_dof_focus.value()),
+            "dof_blur_slider": int(self.slider_dof_blur.value()),
+            "dof_focus_atoms": sorted(self._dof_focus_atoms),
         }
         if self._vp_scene is not None:
             snap["camera"] = {
@@ -2487,6 +2886,11 @@ class AtomicStudioQtWindow(QMainWindow):
                 self.chk_fade_selected,
                 self.chk_fade_unselected,
                 self.chk_selection_outline,
+                self.slider_light_power,
+                self.slider_light_halo,
+                self.chk_dof,
+                self.slider_dof_focus,
+                self.slider_dof_blur,
             )
             for w in widgets:
                 w.blockSignals(True)
@@ -2515,11 +2919,23 @@ class AtomicStudioQtWindow(QMainWindow):
             self.chk_fade_selected.setChecked(bool(snap.get("fade_selected", False)))
             self.chk_fade_unselected.setChecked(bool(snap.get("fade_unselected", False)))
             self.chk_selection_outline.setChecked(bool(snap.get("show_selection_outline", True)))
+            self.slider_light_power.setValue(int(snap.get("light_power", 100)))
+            self.lbl_light_power.setText(f"{self.slider_light_power.value() / 100.0:.1f}×")
+            self.slider_light_halo.setValue(int(snap.get("light_halo", 100)))
+            self.lbl_light_halo.setText(f"{self.slider_light_halo.value()}%")
+            self.chk_dof.setChecked(bool(snap.get("dof_enabled", False)))
+            self.slider_dof_focus.setValue(int(snap.get("dof_focus_slider", 0)))
+            self.slider_dof_blur.setValue(int(snap.get("dof_blur_slider", 60)))
+            self.lbl_dof_blur.setText(f"{self.slider_dof_blur.value()}%")
             for w in widgets:
                 w.blockSignals(False)
 
             self._selected_atoms = {int(i) for i in snap.get("selected_atoms", [])}
             self._selection_order = [int(i) for i in snap.get("selection_order", [])]
+            self._light_atom_indices = {int(i) for i in snap.get("light_atoms", [])}
+            self._light_custom_color = str(snap.get("light_color", ""))
+            self._dof_focus_atoms = {int(i) for i in snap.get("dof_focus_atoms", [])}
+            self._refresh_light_source_ui()
             self._rebuild_viewport(reset_camera=False, trigger_preview=False)
             cam = snap.get("camera")
             if isinstance(cam, dict) and self._vp_scene is not None:

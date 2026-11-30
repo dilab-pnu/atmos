@@ -226,6 +226,141 @@ class TestQtGui(unittest.TestCase):
                 f"ortho_scale collapsed ({vp.ortho_scale}) on preset {preset}",
             )
 
+    def test_atom_light_source_and_radial_glow(self) -> None:
+        from PIL import Image
+        import numpy as np
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+        from atomic_blender.viewport3d import render_emitter_glow_underlay
+
+        repo_root = Path(__file__).resolve().parents[1]
+        cu_cif = repo_root / "examples" / "fcc_cu_bulk.cif"
+        win = AtomicStudioQtWindow(prompt_missing_blender=False, enable_welcome_cycles=False)
+        preview_calls: list[dict] = []
+        win._preview_worker.request = lambda payload: preview_calls.append(dict(payload))  # type: ignore[method-assign]
+        win.entry_blender.setText(str(cu_cif))
+
+        try:
+            win.open_path(str(cu_cif))
+            ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+            self.assertTrue(ok)
+            win.switch_tab("select")
+            win._on_gl_atom_clicked(0, False)
+            self.assertEqual(win._selected_atoms, {0})
+
+            before_cnt = len(preview_calls)
+            win.btn_set_light.click()
+            self.app.processEvents()
+            self.assertEqual(win._selected_atoms, set())
+            self.assertEqual(win._light_atom_indices, {0})
+            self.assertEqual(len(win._structure_cache.get("light_sources", [])), 1)
+            self.assertEqual(win._structure_cache["light_sources"][0]["index"], 0)
+            self.assertEqual(len(win._vp_scene.light_sources), 1)
+            self.assertGreater(len(preview_calls), before_cnt)
+
+            win.slider_light_power.setValue(180)
+            win.slider_light_halo.setValue(160)
+            self.app.processEvents()
+            ls0 = win._vp_scene.light_sources[0]
+            self.assertAlmostEqual(ls0["intensity"], 1.8, places=2)
+            self.assertAlmostEqual(ls0["halo"], 1.6, places=2)
+
+            win.undo()
+            self.app.processEvents()
+            self.assertEqual(win._light_atom_indices, set())
+            win.redo()
+            self.app.processEvents()
+            self.assertEqual(win._light_atom_indices, {0})
+
+            rgba = Image.new("RGBA", (240, 240), (0, 0, 0, 0))
+            out = render_emitter_glow_underlay(rgba, win._vp_scene, 240, 240)
+            arr = np.asarray(rgba)
+            self.assertEqual(rgba.getpixel((0, 0)), (0, 0, 0, 0))
+            self.assertEqual(out.getpixel((0, 0)), (0, 0, 0, 0))
+            self.assertGreater(int(arr[:, :, 3].max()), 20)
+
+            win.btn_clear_lights.click()
+            self.app.processEvents()
+            self.assertEqual(win._light_atom_indices, set())
+            self.assertNotIn("light_sources", win._structure_cache)
+        finally:
+            win.close()
+            self.app.processEvents()
+
+    def test_bokeh_dof_focus_and_aperture_controls(self) -> None:
+        import numpy as np
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+        from atomic_blender.viewport3d import quat_to_axes
+
+        repo_root = Path(__file__).resolve().parents[1]
+        cu_cif = repo_root / "examples" / "fcc_cu_bulk.cif"
+        win = AtomicStudioQtWindow(prompt_missing_blender=False, enable_welcome_cycles=False)
+        win._preview_worker.request = lambda _payload: None  # type: ignore[method-assign]
+        win.entry_blender.setText(str(cu_cif))
+
+        try:
+            win.show()
+            win.open_path(str(cu_cif))
+            ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+            self.assertTrue(ok)
+
+            # Pick atom furthest toward camera along +back
+            _, _, back = quat_to_axes(win._vp_scene.quat)
+            depths = (win._vp_scene.positions - win._vp_scene.target) @ back
+            idx_front = int(np.argmax(depths))
+            expected_offset = float(depths[idx_front])
+
+            win.switch_tab("scene")
+            win._on_gl_atom_clicked(idx_front, False)
+            win.btn_dof_focus_sel.click()
+            self.app.processEvents()
+
+            self.assertTrue(win.chk_dof.isChecked())
+            self.assertTrue(win._vp_scene.dof_enabled)
+            self.assertEqual(win._selected_atoms, set())
+            self.assertEqual(win._dof_focus_atoms, {idx_front})
+            self.assertAlmostEqual(win._vp_scene.dof_focus_offset, expected_offset, places=3)
+
+            vd = win._vp_scene.to_view_dict(640, 640)
+            self.assertTrue(vd["dof_enabled"])
+            self.assertAlmostEqual(vd["dof_focus_offset"], expected_offset, places=4)
+            self.assertLess(vd["dof_focus_distance"], 200.0 if expected_offset > 0 else 200.1)
+
+            # Orbit camera and verify atom-locked focus dynamically updates
+            win._vp_scene.orbit(0.85, 0.35)
+            win.viewport.camera_changed.emit()
+            self.app.processEvents()
+            _, _, back2 = quat_to_axes(win._vp_scene.quat)
+            expected_offset2 = float(np.dot(win._vp_scene.positions[idx_front] - win._vp_scene.target, back2))
+            self.assertAlmostEqual(win._vp_scene.dof_focus_offset, expected_offset2, places=3)
+
+            # Manual focus & blur sliders + reset + GL Bokeh draw
+            win.slider_dof_focus.setValue(-45)
+            self.app.processEvents()
+            self.assertEqual(win._dof_focus_atoms, set())
+            self.assertAlmostEqual(win._vp_scene.dof_focus_offset, -4.5, places=3)
+
+            win.slider_dof_blur.setValue(140)
+            self.app.processEvents()
+            self.assertAlmostEqual(win._vp_scene.dof_aperture, round(0.0012 * 140, 5), places=5)
+
+            for w, h in ((1024, 768), (1440, 900)):
+                win.resize(w, h)
+                self.app.processEvents()
+                _ = win.grab()
+                self.assertFalse(win.viewport._gl_failed)
+
+            win.btn_dof_focus_reset.click()
+            self.app.processEvents()
+            self.assertAlmostEqual(win._vp_scene.dof_focus_offset, 0.0, places=3)
+
+            win.undo()
+            self.app.processEvents()
+            win.redo()
+            self.app.processEvents()
+        finally:
+            win.close()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
