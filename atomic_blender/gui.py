@@ -5789,8 +5789,12 @@ def main(argv: list[str] | None = None) -> int:
 
             if HAS_PYSIDE6:
                 return launch_qt_gui(initial_input=args.input)
-        except Exception:
+        except ImportError:
             pass
+        except Exception:
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
     return launch_gui(initial_input=args.input)
 
 

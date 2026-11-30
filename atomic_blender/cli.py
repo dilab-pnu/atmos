@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import glob
 import json
 import os
@@ -852,8 +853,35 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
         tmp_path = Path(tmpdir)
         entry_py = tmp_path / "launch_studio.py"
         entry_py.write_text(
-            "from atomic_blender.gui import main\n"
-            "raise SystemExit(main())\n",
+            "import os, sys, traceback\n"
+            "from pathlib import Path\n\n"
+            "def _boot() -> int:\n"
+            "    raw = sys.argv[1:]\n"
+            "    if len(raw) >= 2 and raw[0] == '-m' and raw[1] == 'atomic_blender.cli':\n"
+            "        from atomic_blender.cli import main as cli_main\n"
+            "        return cli_main(raw[2:])\n"
+            "    if '--tk' in raw or os.environ.get('ATOMIC_BLENDER_BACKEND', '').strip().lower() == 'tk':\n"
+            "        from atomic_blender.gui import main as gui_main\n"
+            "        return gui_main(raw)\n"
+            "    inp = next((a for a in raw if not a.startswith('-')), None)\n"
+            "    from atomic_blender.qt_gui import launch_qt_gui\n"
+            "    return launch_qt_gui(initial_input=inp)\n\n"
+            "if __name__ == '__main__':\n"
+            "    try:\n"
+            "        raise SystemExit(_boot())\n"
+            "    except SystemExit:\n"
+            "        raise\n"
+            "    except BaseException:\n"
+            "        tb = traceback.format_exc()\n"
+            "        try:\n"
+            "            log_p = Path.home() / '.atomic_blender' / 'startup_error.log'\n"
+            "            log_p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "            log_p.write_text(tb, encoding='utf-8')\n"
+            "            import ctypes\n"
+            "            ctypes.windll.user32.MessageBoxW(0, tb[-1800:], 'Atomic Blender Studio - Startup Error', 0x10)\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        raise SystemExit(1)\n",
             encoding="utf-8",
         )
         runner_py = tmp_path / "run_pyinstaller.py"
@@ -997,7 +1025,7 @@ if ($env:AB_DO_DESKTOP -eq '1') {
     $s.TargetPath = $env:AB_TARGET_EXE
     $s.WorkingDirectory = $env:AB_WORK_DIR
     $s.IconLocation = "$($env:AB_ICON_PATH),0"
-    $s.Description = 'Atomic Blender Studio — Publication Atomic Structure Renderer'
+    $s.Description = 'Atomic Blender Studio - Publication Atomic Structure Renderer'
     $s.Save()
     $created += $lnkPath
 }
@@ -1009,7 +1037,7 @@ if ($env:AB_DO_START -eq '1') {
     $s.TargetPath = $env:AB_TARGET_EXE
     $s.WorkingDirectory = $env:AB_WORK_DIR
     $s.IconLocation = "$($env:AB_ICON_PATH),0"
-    $s.Description = 'Atomic Blender Studio — Publication Atomic Structure Renderer'
+    $s.Description = 'Atomic Blender Studio - Publication Atomic Structure Renderer'
     $s.Save()
     $created += $lnkPath
 }
@@ -1024,10 +1052,13 @@ $created | ForEach-Object { Write-Output $_ }
     env["AB_WORK_DIR"] = str(exe_path.parent)
     env["AB_ICON_PATH"] = str(ico_path)
 
+    encoded_ps = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
     res = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded_ps],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
         env=env,
         **_subprocess_no_window_kwargs(),

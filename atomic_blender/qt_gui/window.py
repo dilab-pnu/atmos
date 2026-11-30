@@ -400,6 +400,126 @@ class _WelcomeCyclesWorker:
             return
 
 
+class _InstantEmblemCanvas(QWidget):
+    """Lightweight 2D RGBA 3D-sprite turntable so the Welcome window appears instantaneously."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.scene: ViewportScene | None = None
+        self.res_w: int = 240
+        self.res_h: int = 220
+        self.backdrop_mode: str = "dark"
+        self.dark_backdrop: bool = True
+        self.material_finish: str = "studio"
+        self._pixmap: QPixmap = QPixmap()
+        self._cache: dict[tuple[int, str, bool], QPixmap] = {}
+
+    def set_backdrop_mode(self, mode: str) -> None:
+        norm = str(mode or "dark").strip().lower()
+        self.backdrop_mode = norm if norm in ("dark", "white", "transparent") else "dark"
+        self.dark_backdrop = self.backdrop_mode != "white"
+        self.update()
+
+    def set_scene(
+        self,
+        scene: ViewportScene | None,
+        res_w: int = 240,
+        res_h: int = 220,
+        dark_backdrop: bool = True,
+        material_finish: str = "studio",
+        backdrop_mode: str | None = None,
+        cache_key: int | None = None,
+    ) -> None:
+        self.scene = scene
+        self.res_w = max(16, int(res_w))
+        self.res_h = max(16, int(res_h))
+        self.dark_backdrop = bool(dark_backdrop)
+        if backdrop_mode is not None:
+            self.backdrop_mode = str(backdrop_mode).strip().lower()
+        self.material_finish = str(material_finish or "studio").strip().lower()
+        if scene is None:
+            self._pixmap = QPixmap()
+            self.update()
+            return
+
+        ck = (int(cache_key), self.material_finish, self.dark_backdrop) if cache_key is not None else None
+        if ck is not None and ck in self._cache:
+            self._pixmap = self._cache[ck]
+            self.update()
+            return
+
+        try:
+            from PIL import Image, ImageDraw
+
+            rw, rh = max(16, self.res_w), max(16, self.res_h)
+            img = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(img, "RGBA")
+            cx0, cy0 = rw * 0.5, rh * 0.5
+            px_per_a = min(rw, rh) / max(1e-3, float(scene.ortho_scale))
+            right, up, back = quat_to_axes(scene.quat)
+
+            items: list[tuple[float, tuple[Any, ...]]] = []
+            seg_p0, seg_p1, _, _, seg_cols = scene._get_trimmed_bond_segments()
+            if len(seg_p0) > 0:
+                r0 = seg_p0 - scene.target
+                r1 = seg_p1 - scene.target
+                x0s = cx0 + (r0 @ right) * px_per_a
+                y0s = cy0 - (r0 @ up) * px_per_a
+                z0s = r0 @ back
+                x1s = cx0 + (r1 @ right) * px_per_a
+                y1s = cy0 - (r1 @ up) * px_per_a
+                z1s = r1 @ back
+                bw = max(2, int(round(2.0 * float(scene.bond_radius) * px_per_a)))
+                for k in range(len(seg_p0)):
+                    hx = str(seg_cols[k]).strip().lstrip("#")
+                    rgb = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)) if len(hx) == 6 else (180, 190, 205)
+                    items.append((
+                        0.5 * (float(z0s[k]) + float(z1s[k])),
+                        ("bond", float(x0s[k]), float(y0s[k]), float(x1s[k]), float(y1s[k]), bw, rgb + (245,)),
+                    ))
+
+            if len(scene.positions) > 0:
+                arel = scene.positions - scene.target
+                axs = cx0 + (arel @ right) * px_per_a
+                ays = cy0 - (arel @ up) * px_per_a
+                azs = arel @ back
+                for i in range(len(scene.positions)):
+                    diam = max(6, int(round(2.0 * float(scene.radii[i]) * px_per_a)))
+                    s_key = scene._sprite_keys[i] if i < len(scene._sprite_keys) else scene.symbols[i]
+                    items.append((float(azs[i]), ("atom", s_key, diam, float(axs[i]), float(ays[i]))))
+
+            items.sort(key=lambda t: t[0])
+            for _, payload in items:
+                if payload[0] == "bond":
+                    _, x0, y0, x1, y1, bw, col = payload
+                    draw.line((x0, y0, x1, y1), fill=col, width=bw)
+                    hr = bw * 0.45
+                    draw.ellipse((x0 - hr, y0 - hr, x0 + hr, y0 + hr), fill=col)
+                    draw.ellipse((x1 - hr, y1 - hr, x1 + hr, y1 + hr), fill=col)
+                else:
+                    _, s_key, diam, ax, ay = payload
+                    sp = scene._get_sprite(s_key, diam, interactive=False)
+                    if sp is not None:
+                        img.alpha_composite(sp, dest=(int(round(ax - diam * 0.5)), int(round(ay - diam * 0.5))))
+
+            pm = pil_to_qpixmap(img)
+            if ck is not None:
+                if len(self._cache) >= N_WELCOME_FRAMES * 6:
+                    self._cache.clear()
+                self._cache[ck] = pm
+            self._pixmap = pm
+        except Exception:
+            self._pixmap = QPixmap()
+        self.update()
+
+    def paintEvent(self, _event: Any) -> None:
+        if self._pixmap.isNull():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawPixmap(QRectF(0.0, 0.0, float(self.width()), float(self.height())), self._pixmap, QRectF(0, 0, self._pixmap.width(), self._pixmap.height()))
+
+
 class _CyclesEmblemCanvas(QWidget):
     """Draws live-rendered 32-bit RGBA Blender Cycles Welcome frames transparently over active backdrop."""
 
@@ -444,7 +564,7 @@ class _WelcomeEmblemWidget(QStackedWidget):
         self._gl_scenes: list[ViewportScene] = []
         self._build_gl_scenes()
 
-        self.gl_emblem = AtomicGLViewport(self, emblem_mode=True)
+        self.gl_emblem = _InstantEmblemCanvas(self)
         self.gl_emblem.setFixedSize(240, 220)
         self.cycles_canvas = _CyclesEmblemCanvas(self)
         self.addWidget(self.gl_emblem)
@@ -489,6 +609,7 @@ class _WelcomeEmblemWidget(QStackedWidget):
                 dark_backdrop=self.backdrop_mode != "white",
                 material_finish=self._finishes[s_idx],
                 backdrop_mode=self.backdrop_mode,
+                cache_key=self.frame_idx,
             )
         else:
             self.cycles_canvas.frame_idx = self.frame_idx
@@ -705,7 +826,13 @@ class AtomicStudioQtWindow(QMainWindow):
         elif self._enable_welcome_cycles:
             blender_exe = self.entry_blender.text().strip()
             if blender_exe and Path(blender_exe).is_file():
-                self._welcome_cycles_worker.start(blender_exe)
+                QTimer.singleShot(250, lambda b=blender_exe: self._start_welcome_cycles_if_open(b))
+
+    def _start_welcome_cycles_if_open(self, blender_exe: str) -> None:
+        if self._welcome_cycles_worker._stopped:
+            return
+        if self.canvas_stack.currentWidget() is self.welcome_widget:
+            self._welcome_cycles_worker.start(blender_exe)
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -866,7 +993,6 @@ class AtomicStudioQtWindow(QMainWindow):
         self.viewport.interaction_started.connect(self._on_gl_interaction_started)
 
         self.canvas_stack.addWidget(self.welcome_widget)
-        self.canvas_stack.addWidget(self.viewport)
         center_v.addWidget(self.canvas_stack, 1)
 
         # Multi-frame trajectory strip (visible only when len(frames) > 1)
@@ -1522,6 +1648,10 @@ class AtomicStudioQtWindow(QMainWindow):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _ensure_viewport_mounted(self) -> None:
+        if self.canvas_stack.indexOf(self.viewport) < 0:
+            self.canvas_stack.addWidget(self.viewport)
+
     def _on_inspect_done(self, req_seq: int, req_path: str, summary: str, frames_obj: Any, err: str) -> None:
         cur_path = extract_input_path(self.entry_input.text())
         if req_seq != self._inspect_seq or (cur_path and cur_path != req_path):
@@ -1558,6 +1688,7 @@ class AtomicStudioQtWindow(QMainWindow):
         else:
             self.traj_bar.hide()
 
+        self._ensure_viewport_mounted()
         self.canvas_stack.setCurrentWidget(self.viewport)
         self._rebuild_viewport(reset_camera=True, trigger_preview=True)
         self.lbl_status.setText(f"Loaded {Path(req_path).name} (GL 3D ready)")
@@ -1735,6 +1866,9 @@ class AtomicStudioQtWindow(QMainWindow):
 
         self._refresh_atom_list()
         self._update_measurement_label()
+        self._ensure_viewport_mounted()
+        if self.canvas_stack.currentWidget() is not self.viewport:
+            self.canvas_stack.setCurrentWidget(self.viewport)
         self.viewport.clear_blender_preview()
         self.viewport.set_scene(
             vp,
@@ -3041,6 +3175,11 @@ class AtomicStudioQtWindow(QMainWindow):
         for tmp_p in self._temp_view_files:
             try:
                 tmp_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        if hasattr(self, "viewport") and self.viewport is not None and self.viewport.parent() is None:
+            try:
+                self.viewport.close()
             except Exception:
                 pass
         super().closeEvent(event)
