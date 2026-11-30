@@ -71,6 +71,7 @@ from atomic_blender.core import (
     UndoHistory,
     auto_detect_adsorbate_indices,
     build_render_cli_args,
+    composite_rgba_background,
     compute_adsorbate_spotlight_alphas,
     compute_atom_alphas,
     compute_preview_resolution,
@@ -84,7 +85,7 @@ from atomic_blender.core import (
     resolve_batch_output_paths,
     validate_gui_config,
 )
-from atomic_blender.elements import classify_dropped_file, resolve_element_color
+from atomic_blender.elements import classify_dropped_file, resolve_element_color, resolve_style_light_sources
 from atomic_blender.qt_gui.gl_viewport import AtomicGLViewport, draw_checkerboard, pil_to_qpixmap
 from atomic_blender.viewport3d import (
     ViewportScene,
@@ -106,20 +107,8 @@ N_WELCOME_FRAMES = 48
 
 
 def composite_export_background(pil_rgba: Any, save_bg_mode: str = "transparent") -> Any:
-    """Apply user-selected export background (``transparent``, ``dark``, or ``white``) to an RGBA image."""
-    from PIL import Image
-
-    img = pil_rgba.convert("RGBA")
-    mode = str(save_bg_mode or "transparent").strip().lower()
-    if mode == "dark":
-        bg = Image.new("RGBA", img.size, (17, 20, 25, 255))
-        bg.alpha_composite(img)
-        return bg
-    if mode == "white":
-        bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
-        bg.alpha_composite(img)
-        return bg
-    return img
+    """Apply user-selected export background (``transparent``, ``dark``, ``white``, or ``#RRGGBB``)."""
+    return composite_rgba_background(pil_rgba, save_bg_mode)
 
 
 def _welcome_logo_spec() -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -747,6 +736,8 @@ class AtomicStudioQtWindow(QMainWindow):
     def __init__(
         self,
         initial_input: str | None = None,
+        initial_style: str | None = None,
+        initial_view: str | None = None,
         prompt_missing_blender: bool = False,
         enable_welcome_cycles: bool | None = None,
     ) -> None:
@@ -784,6 +775,10 @@ class AtomicStudioQtWindow(QMainWindow):
         self._custom_element_colors: dict[str, str] = {}
         self._light_atom_indices: set[int] = set()
         self._light_custom_color: str = ""
+        self._pending_style_path: str | None = str(initial_style).strip() if initial_style else None
+        self._pending_view_path: str | None = str(initial_view).strip() if initial_view else None
+        self._style_light_entries: list[dict[str, Any]] = []
+        self._explicit_style_active: bool = bool(initial_style)
         self._dof_focus_atoms: set[int] = set()
         self._show_atoms: bool = True
         self._style_file_cache: dict[tuple[str, int], dict[str, Any]] = {}
@@ -845,11 +840,17 @@ class AtomicStudioQtWindow(QMainWindow):
         self._detect_blender_initial()
 
         if initial_input:
-            self.open_path(initial_input)
-        elif self._enable_welcome_cycles:
-            blender_exe = self.entry_blender.text().strip()
-            if blender_exe and Path(blender_exe).is_file():
-                QTimer.singleShot(250, lambda b=blender_exe: self._start_welcome_cycles_if_open(b))
+            self.open_path(initial_input, style_override=initial_style, view_override=initial_view)
+        else:
+            if initial_style:
+                self._select_style_value(initial_style)
+            if initial_view and Path(initial_view).expanduser().is_file():
+                self._view_file_value = str(Path(initial_view).expanduser())
+                self._apply_loaded_view_state(self._view_file_value)
+            if self._enable_welcome_cycles:
+                blender_exe = self.entry_blender.text().strip()
+                if blender_exe and Path(blender_exe).is_file():
+                    QTimer.singleShot(250, lambda b=blender_exe: self._start_welcome_cycles_if_open(b))
 
     def _start_welcome_cycles_if_open(self, blender_exe: str) -> None:
         if self._welcome_cycles_worker._stopped:
@@ -1474,7 +1475,7 @@ class AtomicStudioQtWindow(QMainWindow):
         style_names = sorted(set(_collect_style_files().keys()) | {"default", "studio", "matte", "ball_and_stick"})
         self.combo_style.addItems(style_names)
         self.combo_style.setCurrentText("default")
-        self.combo_style.currentTextChanged.connect(lambda: self._rebuild_viewport(reset_camera=False, trigger_preview=True))
+        self.combo_style.currentTextChanged.connect(self._on_style_combo_changed)
         rg.addWidget(self.combo_style, 0, 1, 1, 2)
 
         rg.addWidget(QLabel("Resolution"), 1, 0)
@@ -1542,11 +1543,219 @@ class AtomicStudioQtWindow(QMainWindow):
         self.tabs.setCurrentIndex(idx)
 
     # ---- File Opening & Inspection ----
-    def open_path(self, path_str: str) -> None:
+    def _select_style_value(self, style_val: str) -> None:
+        val = str(style_val or "").strip()
+        if not val:
+            return
+        self.combo_style.blockSignals(True)
+        try:
+            if self.combo_style.findText(val) < 0:
+                self.combo_style.addItem(val)
+            self.combo_style.setCurrentText(val)
+        finally:
+            self.combo_style.blockSignals(False)
+
+    def _on_style_combo_changed(self, *_args: Any) -> None:
+        raw_st = self._resolve_raw_style_dict()
+        syms = self._structure_cache.get("symbols", []) if self._structure_cache else []
+        sl = self._structure_cache.get("site_labels") if self._structure_cache else None
+        self._apply_loaded_style_state(raw_st, syms=syms, site_labels=sl, is_explicit_style=True)
+        self._rebuild_viewport(reset_camera=False, trigger_preview=True)
+
+    def _resolve_raw_style_dict(self) -> dict[str, Any]:
+        try:
+            sp = resolve_style_path(self.combo_style.currentText().strip() or "default")
+            mtime_ns = int(sp.stat().st_mtime_ns) if sp.is_file() else 0
+            ck = (str(sp), mtime_ns)
+            base_data = self._style_file_cache.get(ck)
+            if base_data is None:
+                base_data = json.loads(sp.read_text(encoding="utf-8"))
+                self._style_file_cache[ck] = base_data
+            return copy.deepcopy(base_data)
+        except Exception:
+            return {}
+
+    def _apply_loaded_style_state(
+        self,
+        style_dict: dict[str, Any],
+        syms: list[str] | None = None,
+        site_labels: list[str] | None = None,
+        is_explicit_style: bool = False,
+    ) -> None:
+        """Synchronize GUI controls (polyhedra, lights, cell, bonds, background, samples) from ``style_dict``."""
+        if not isinstance(style_dict, dict):
+            return
+        poly_cfg = style_dict.get("polyhedra")
+        if isinstance(poly_cfg, dict):
+            self.chk_polyhedra.blockSignals(True)
+            self.chk_polyhedra.setChecked(bool(poly_cfg.get("enabled", False)))
+            self.chk_polyhedra.blockSignals(False)
+        elif is_explicit_style:
+            self.chk_polyhedra.blockSignals(True)
+            self.chk_polyhedra.setChecked(False)
+            self.chk_polyhedra.blockSignals(False)
+
+        if isinstance(style_dict.get("cell"), dict):
+            self.chk_show_cell.blockSignals(True)
+            self.chk_show_cell.setChecked(bool(style_dict["cell"].get("enabled", True)))
+            self.chk_show_cell.blockSignals(False)
+
+        if is_explicit_style or isinstance(style_dict.get("polyhedra"), dict) or isinstance(style_dict.get("light_sources"), list):
+            bonds_cfg = style_dict.get("bonds", {}) if isinstance(style_dict.get("bonds"), dict) else {}
+            b_enabled = bool(bonds_cfg.get("enabled", True)) and str(bonds_cfg.get("mode", "table")).lower() != "none"
+            self.combo_bonds.blockSignals(True)
+            self.combo_bonds.setCurrentText("style" if b_enabled else "none")
+            self.combo_bonds.blockSignals(False)
+            self.combo_bond_color.blockSignals(True)
+            self.combo_bond_color.setCurrentText("style")
+            self.combo_bond_color.blockSignals(False)
+            self.slider_scale.blockSignals(True)
+            self.slider_scale.setValue(100)
+            self.lbl_scale.setText("1.00×")
+            self.slider_scale.blockSignals(False)
+
+        ren_cfg = style_dict.get("render", {}) if isinstance(style_dict.get("render"), dict) else {}
+        if "samples" in ren_cfg and ren_cfg["samples"] is not None:
+            try:
+                self.spin_samples.blockSignals(True)
+                self.spin_samples.setValue(max(1, min(512, int(ren_cfg["samples"]))))
+                self.spin_samples.blockSignals(False)
+            except Exception:
+                pass
+
+        bg_val = str(ren_cfg.get("background", "") or "").strip()
+        if bg_val:
+            low = bg_val.lower()
+            if low in ("white", "dark", "transparent"):
+                bd_lbl = low.capitalize()
+                sb_lbl = low.capitalize()
+            elif bg_val.startswith("#") and len(bg_val) == 7:
+                try:
+                    r_b, g_b, b_b = int(bg_val[1:3], 16), int(bg_val[3:5], 16), int(bg_val[5:7], 16)
+                    lum = 0.299 * r_b + 0.587 * g_b + 0.114 * b_b
+                    bd_lbl = "White" if lum > 150.0 else "Dark"
+                except ValueError:
+                    bd_lbl = "Dark"
+                sb_lbl = bg_val.upper()
+            else:
+                bd_lbl, sb_lbl = "Dark", "Transparent"
+            self.combo_backdrop.blockSignals(True)
+            self.combo_backdrop.setCurrentText(bd_lbl)
+            self.combo_backdrop.blockSignals(False)
+            self.welcome_widget.set_backdrop_mode(bd_lbl.lower())
+            self.viewport.set_backdrop_mode(bd_lbl.lower())
+            self.combo_save_bg.blockSignals(True)
+            if self.combo_save_bg.findText(sb_lbl) < 0:
+                self.combo_save_bg.addItem(sb_lbl)
+            self.combo_save_bg.setCurrentText(sb_lbl)
+            self.combo_save_bg.blockSignals(False)
+
+        ov_cfg = style_dict.get("overlays")
+        if isinstance(ov_cfg, dict):
+            for key, chk in (("axes", self.chk_show_axes), ("show_axes", self.chk_show_axes), ("scale_bar", self.chk_scale_bar), ("show_scale_bar", self.chk_scale_bar), ("labels", self.chk_labels), ("show_labels", self.chk_labels)):
+                if key in ov_cfg:
+                    chk.blockSignals(True)
+                    chk.setChecked(bool(ov_cfg[key]))
+                    chk.blockSignals(False)
+
+        if syms:
+            resolved_lights = resolve_style_light_sources(
+                symbols=syms,
+                style=style_dict,
+                existing_lights=None,
+                site_labels=site_labels,
+            )
+            if resolved_lights:
+                self._style_light_entries = list(resolved_lights)
+                self._light_atom_indices = {int(e["index"]) for e in resolved_lights}
+                first_col = str(resolved_lights[0].get("color", ""))
+                self._light_custom_color = first_col if all(str(e.get("color", "")) == first_col for e in resolved_lights) else ""
+                p_val = max(20, min(300, int(round(float(resolved_lights[0].get("intensity", 1.0)) * 100))))
+                h_val = max(0, min(250, int(round(float(resolved_lights[0].get("halo", 1.0)) * 100))))
+                self.slider_light_power.blockSignals(True)
+                self.slider_light_power.setValue(p_val)
+                self.lbl_light_power.setText(f"{p_val / 100.0:.1f}×")
+                self.slider_light_power.blockSignals(False)
+                self.slider_light_halo.blockSignals(True)
+                self.slider_light_halo.setValue(h_val)
+                self.lbl_light_halo.setText(f"{h_val}%")
+                self.slider_light_halo.blockSignals(False)
+                self._refresh_light_source_ui()
+            elif is_explicit_style:
+                self._style_light_entries = []
+                self._light_atom_indices.clear()
+                self._light_custom_color = ""
+                self._refresh_light_source_ui()
+
+    def _apply_loaded_view_state(self, view_path_str: str) -> None:
+        """Sync GUI resolution, DOF controls, and PERSP overlay behavior from a ``view.json`` file."""
+        vp_file = Path(view_path_str).expanduser()
+        if not vp_file.is_file():
+            return
+        try:
+            vd = json.loads(vp_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(vd, dict):
+            return
+        res = vd.get("resolution")
+        if isinstance(res, (list, tuple)) and len(res) == 2:
+            self._res_w = max(16, int(res[0]))
+            self._res_h = max(16, int(res[1]))
+        if "dof_enabled" in vd:
+            self.chk_dof.blockSignals(True)
+            self.chk_dof.setChecked(bool(vd.get("dof_enabled", False)))
+            self.chk_dof.blockSignals(False)
+        if "dof_focus_offset" in vd:
+            try:
+                sv = max(-300, min(300, int(round(float(vd["dof_focus_offset"]) * 10.0))))
+                self.slider_dof_focus.blockSignals(True)
+                self.slider_dof_focus.setValue(sv)
+                self.lbl_dof_focus.setText(f"{sv / 10.0:+.1f} Å")
+                self.slider_dof_focus.blockSignals(False)
+            except Exception:
+                pass
+        if "dof_aperture" in vd:
+            try:
+                bv = max(5, min(200, int(round(float(vd["dof_aperture"]) / 0.0012))))
+                self.slider_dof_blur.blockSignals(True)
+                self.slider_dof_blur.setValue(bv)
+                self.lbl_dof_blur.setText(f"{bv}%")
+                self.slider_dof_blur.blockSignals(False)
+            except Exception:
+                pass
+        if str(vd.get("camera_type", "ORTHO")).upper() == "PERSP":
+            raw_st = self._resolve_raw_style_dict()
+            ov = raw_st.get("overlays") if isinstance(raw_st.get("overlays"), dict) else {}
+            if "scale_bar" not in ov and "show_scale_bar" not in ov:
+                self.chk_scale_bar.blockSignals(True)
+                self.chk_scale_bar.setChecked(False)
+                self.chk_scale_bar.blockSignals(False)
+
+    def open_path(
+        self,
+        path_str: str,
+        style_override: str | None = None,
+        view_override: str | None = None,
+    ) -> None:
         p = Path(extract_input_path(path_str)).expanduser()
         self.entry_input.setText(format_input_display(str(p)))
         if not self.entry_output.text().strip():
             self.entry_output.setText(str(p.with_suffix(".png")))
+
+        eff_style = str(style_override).strip() if style_override else ""
+        if not eff_style:
+            comp_style = p.parent / f"{p.stem}.style.json"
+            if comp_style.is_file():
+                eff_style = str(comp_style)
+        self._pending_style_path = eff_style or None
+
+        eff_view = str(view_override).strip() if view_override else ""
+        if not eff_view:
+            comp_view = p.parent / f"{p.stem}.view.json"
+            if comp_view.is_file():
+                eff_view = str(comp_view)
+        self._pending_view_path = eff_view if eff_view else ""
         self._schedule_inspect()
 
     def load_builtin_sample(self, sample_key: str) -> None:
@@ -1717,6 +1926,8 @@ class AtomicStudioQtWindow(QMainWindow):
         self._selected_atoms.clear()
         self._selection_order.clear()
         self._light_atom_indices.clear()
+        self._style_light_entries = []
+        self._light_custom_color = ""
         self._refresh_light_source_ui()
         self._dof_focus_atoms.clear()
         self._sync_dof_state(trigger_blender=False, clear_preview=False, redraw=False)
@@ -1729,6 +1940,32 @@ class AtomicStudioQtWindow(QMainWindow):
         self._use_interactive_cam = False
         self._history.clear()
         self._add_recent_file(req_path)
+
+        pend_style = self._pending_style_path
+        self._pending_style_path = None
+        if pend_style:
+            self._select_style_value(pend_style)
+            self._explicit_style_active = True
+        else:
+            self._explicit_style_active = False
+
+        raw_style = self._resolve_raw_style_dict()
+        syms0 = self._structure_cache.get("symbols", [])
+        sl0 = self._structure_cache.get("site_labels")
+        self._apply_loaded_style_state(
+            raw_style,
+            syms=syms0,
+            site_labels=sl0,
+            is_explicit_style=self._explicit_style_active,
+        )
+
+        pend_view = self._pending_view_path
+        self._pending_view_path = None
+        if pend_view == "":
+            self._view_file_value = ""
+        elif pend_view and Path(pend_view).expanduser().is_file():
+            self._view_file_value = str(Path(pend_view).expanduser())
+            self._apply_loaded_view_state(self._view_file_value)
 
         if len(frames) > 1:
             self.slider_frame.blockSignals(True)
@@ -1751,8 +1988,13 @@ class AtomicStudioQtWindow(QMainWindow):
 
     @property
     def save_bg_mode(self) -> str:
-        val = self.combo_save_bg.currentText().strip().lower()
-        return val if val in ("transparent", "dark", "white") else "transparent"
+        val = self.combo_save_bg.currentText().strip()
+        low = val.lower()
+        if low in ("transparent", "dark", "white"):
+            return low
+        if val.startswith("#") and len(val) == 7:
+            return val
+        return "transparent"
 
     def _is_dark_backdrop(self) -> bool:
         return self.backdrop_mode != "white"
@@ -1820,25 +2062,7 @@ class AtomicStudioQtWindow(QMainWindow):
         if self._view_file_value and Path(self._view_file_value).is_file():
             try:
                 vd = json.loads(Path(self._view_file_value).read_text(encoding="utf-8"))
-                q = tuple(float(x) for x in vd["rotation_quaternion"])
-                if not bool(vd.get("fit_to_scene", False)) and "location" in vd and "ortho_scale" in vd:
-                    vp.quat = (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
-                    vp.ortho_scale = float(vd["ortho_scale"])
-                    _, _, back = quat_to_axes(vp.quat)
-                    loc = np.asarray(vd["location"], dtype=np.float64)
-                    cam_dist = max(10.0, float(vd.get("clip_end", 1000.0)) * 0.25)
-                    if "dof_focus_distance" in vd and "dof_focus_offset" in vd:
-                        cam_dist = float(vd["dof_focus_distance"]) + float(vd["dof_focus_offset"])
-                    elif len(vp.positions) > 0:
-                        max_ext = max(float(np.max(np.linalg.norm(vp.positions, axis=1))), vp.ortho_scale * 0.6)
-                        cam_dist = max(200.0, max_ext * 4.0)
-                    vp.target = loc - back * cam_dist
-                    if "dof_enabled" in vd:
-                        vp.dof_enabled = bool(vd["dof_enabled"])
-                        vp.dof_focus_offset = float(vd.get("dof_focus_offset", 0.0))
-                        vp.dof_aperture = float(vd.get("dof_aperture", vp.dof_aperture))
-                    return
-                vp.fit_camera(quat=q, aspect=aspect, crop_z=crop_z)  # type: ignore[arg-type]
+                vp.apply_view_dict(vd, aspect=aspect, crop_z=crop_z)
                 return
             except Exception:
                 pass
@@ -1951,7 +2175,11 @@ class AtomicStudioQtWindow(QMainWindow):
             self._apply_view_to_viewport(vp)
         self._vp_scene = vp
         self._vp_base_radii = vp.radii / max(1e-4, float(r_scale))
-        self._sync_dof_state(trigger_blender=False, clear_preview=False, redraw=False)
+        if vp.camera_type == "PERSP" and vp.dof_fstop is not None:
+            self._sync_dof_state(trigger_blender=False, clear_preview=False, redraw=False)
+            vp.dof_fstop = vp.dof_fstop
+        else:
+            self._sync_dof_state(trigger_blender=False, clear_preview=False, redraw=False)
 
         self._refresh_atom_list()
         self._update_measurement_label()
@@ -2129,6 +2357,10 @@ class AtomicStudioQtWindow(QMainWindow):
     def _on_gl_interaction_started(self) -> None:
         self._preview_seq += 1
         self._use_interactive_cam = True
+        if self._vp_scene is not None and self._vp_scene.camera_type == "PERSP":
+            self._vp_scene.camera_type = "ORTHO"
+            self._vp_scene.camera_location = None
+            self._vp_scene.dof_fstop = None
 
     def _on_gl_camera_changed(self) -> None:
         self._use_interactive_cam = True
@@ -2316,13 +2548,16 @@ class AtomicStudioQtWindow(QMainWindow):
         if self._structure_cache is None or not self._light_atom_indices:
             return []
         syms = self._structure_cache.get("symbols", [])
+        sl_list = self._structure_cache.get("site_labels")
         st = style if style is not None else self._resolve_style_dict()
         power = round(self.slider_light_power.value() / 100.0, 3)
         halo = round(self.slider_light_halo.value() / 100.0, 3)
+        style_map = {int(e["index"]): e for e in self._style_light_entries if "index" in e}
         out: list[dict[str, Any]] = []
         for idx in sorted(self._light_atom_indices):
             if 0 <= idx < len(syms):
-                col = self._light_custom_color or resolve_element_color(str(syms[idx]), st)
+                sl = str(sl_list[idx]) if (isinstance(sl_list, list) and idx < len(sl_list) and sl_list[idx]) else None
+                col = self._light_custom_color or str((style_map.get(idx) or {}).get("color") or resolve_element_color(str(syms[idx]), st, sl))
                 out.append({"index": int(idx), "color": col, "intensity": power, "halo": halo})
         return out
 
@@ -2835,6 +3070,8 @@ class AtomicStudioQtWindow(QMainWindow):
         out_png = Path(cfg.output_path).expanduser() if cfg.output_path.strip() else in_path.with_suffix(".png")
         self.entry_output.setText(str(out_png))
         args = build_render_cli_args(cli_cfg, out_png=out_png)
+        if "--raw-rgba" not in args:
+            args.append("--raw-rgba")
         snap_vp = None
         if self._vp_scene is not None:
             snap_vp = copy.copy(self._vp_scene)
@@ -2988,7 +3225,10 @@ class AtomicStudioQtWindow(QMainWindow):
                         samples=cli_cfg.samples,
                         blender_exe=cli_cfg.blender_exe,
                     )
-                    proc = self._popen_cli(build_render_cli_args(c, out_png=out_p))
+                    panel_args = build_render_cli_args(c, out_png=out_p)
+                    if "--raw-rgba" not in panel_args:
+                        panel_args.append("--raw-rgba")
+                    proc = self._popen_cli(panel_args)
                     self._active_render_proc = proc
                     try:
                         assert proc.stdout is not None
@@ -3116,7 +3356,10 @@ class AtomicStudioQtWindow(QMainWindow):
                     samples=cfg.samples,
                     blender_exe=cfg.blender_exe,
                 )
-                proc = self._popen_cli(build_render_cli_args(c, out_png=outp))
+                batch_args = build_render_cli_args(c, out_png=outp)
+                if "--raw-rgba" not in batch_args:
+                    batch_args.append("--raw-rgba")
+                proc = self._popen_cli(batch_args)
                 self._active_render_proc = proc
                 try:
                     assert proc.stdout is not None
@@ -3385,24 +3628,44 @@ class AtomicStudioQtWindow(QMainWindow):
     def dropEvent(self, event: Any) -> None:
         urls = event.mimeData().urls()
         paths = [u.toLocalFile() for u in urls if u.isLocalFile()]
+        struct_paths: list[Path] = []
+        style_paths: list[Path] = []
+        view_paths: list[Path] = []
         for raw in paths:
             p = Path(raw).expanduser()
             if not p.is_file():
                 continue
             kind = classify_dropped_file(p)
             if kind == "view":
-                self._view_file_value = str(p)
-                self._use_interactive_cam = False
-                if self._vp_scene is not None:
-                    self._apply_view_to_viewport(self._vp_scene)
-                    self.viewport.update()
-                    self._request_blender_preview()
+                view_paths.append(p)
             elif kind == "style":
-                self.combo_style.addItem(str(p))
-                self.combo_style.setCurrentText(str(p))
+                style_paths.append(p)
             else:
-                self.entry_output.setText(str(p.with_suffix(".png")))
-                self.open_path(str(p))
+                struct_paths.append(p)
+
+        if struct_paths:
+            sp_str = str(style_paths[-1]) if style_paths else None
+            vp_str = str(view_paths[-1]) if view_paths else None
+            self.entry_output.setText(str(struct_paths[-1].with_suffix(".png")))
+            self.open_path(str(struct_paths[-1]), style_override=sp_str, view_override=vp_str)
+            return
+
+        changed = False
+        if style_paths:
+            self._select_style_value(str(style_paths[-1]))
+            self._explicit_style_active = True
+            raw_st = self._resolve_raw_style_dict()
+            syms = self._structure_cache.get("symbols", []) if self._structure_cache else []
+            sl = self._structure_cache.get("site_labels") if self._structure_cache else None
+            self._apply_loaded_style_state(raw_st, syms=syms, site_labels=sl, is_explicit_style=True)
+            changed = True
+        if view_paths:
+            self._view_file_value = str(view_paths[-1])
+            self._use_interactive_cam = False
+            self._apply_loaded_view_state(self._view_file_value)
+            changed = True
+        if changed and self._structure_cache is not None:
+            self._rebuild_viewport(reset_camera=not self._use_interactive_cam, trigger_preview=True)
 
     def closeEvent(self, event: Any) -> None:
         if hasattr(self, "welcome_widget") and hasattr(self.welcome_widget, "_timer"):

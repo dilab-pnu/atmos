@@ -149,20 +149,96 @@ def _find_addon_init() -> Path:
     raise FileNotFoundError("Could not locate bundled atomic_blender_studio/__init__.py.")
 
 
+def _parse_crop_z_opt(val: str | None) -> tuple[float, float] | None:
+    if not val or val.lower() == "none":
+        return None
+    if val.lower() == "auto":
+        return (2.0, 4.0)
+    parts = [float(x.strip()) for x in val.split(",")]
+    if len(parts) == 1:
+        return (parts[0], parts[0])
+    if len(parts) == 2:
+        return (parts[0], parts[1])
+    raise ValueError(f"Invalid --crop-z value: {val!r}")
+
+
+def _postprocess_rendered_png(
+    out_png: Path,
+    payload: dict[str, Any],
+    style_dict: dict[str, Any],
+    args: argparse.Namespace,
+) -> None:
+    """Apply emitter optical halos and background compositing after a CLI Blender render."""
+    if not out_png.is_file():
+        return
+    eff_bg = str(getattr(args, "background", None) or (style_dict.get("render", {}) or {}).get("background", "transparent") or "transparent").strip()
+
+    from atomic_blender.viewport3d import ViewportScene, preset_to_quat, render_emitter_glow_underlay
+
+    vp = ViewportScene.from_neutral_dict(
+        payload,
+        style=style_dict,
+        radius_scale=float(getattr(args, "radius_scale", 1.0)),
+        bonds_mode=getattr(args, "bonds", None),
+        bond_color=getattr(args, "bond_color", None),
+        show_cell=not bool(getattr(args, "no_cell", False)),
+    )
+    has_halos = any(float(lc.get("halo", 0.0)) > 0.01 for lc in vp.light_sources)
+    if not has_halos and eff_bg.lower() == "transparent":
+        return
+
+    from PIL import Image
+    from atomic_blender.core.config import composite_rgba_background
+
+    with Image.open(out_png) as im_in:
+        dpi_meta = im_in.info.get("dpi")
+        img = im_in.convert("RGBA")
+
+    if has_halos:
+        res_x, res_y = img.size
+        aspect = res_x / max(1, res_y)
+        crop_z = _parse_crop_z_opt(getattr(args, "crop_z", None))
+        view_raw = str(getattr(args, "view", "iso"))
+        vp_path = Path(view_raw)
+        if vp_path.is_file():
+            vd = json.loads(vp_path.read_text(encoding="utf-8"))
+            vp.apply_view_dict(vd, aspect=aspect, crop_z=crop_z, fit_override=bool(getattr(args, "fit_view", False)))
+        else:
+            q = preset_to_quat(view_raw, vp.cell_vecs if vp.has_cell else None)
+            vp.fit_camera(quat=q, aspect=aspect, crop_z=crop_z)
+        img = render_emitter_glow_underlay(img, vp, res_x, res_y)
+
+    if eff_bg.lower() != "transparent":
+        img = composite_rgba_background(img, eff_bg)
+
+    save_kwargs: dict[str, Any] = {"format": "PNG"}
+    if dpi_meta is not None:
+        save_kwargs["dpi"] = dpi_meta
+    img.save(out_png, **save_kwargs)
+
+
 def cmd_render(args: argparse.Namespace) -> int:
     style_path = resolve_style_path(args.style)
+    style_dict = json.loads(style_path.read_text(encoding="utf-8"))
     blender_exe = find_blender_executable(args.blender)
     scene_script = package_dir() / "scene_builder.py"
 
     with tempfile.TemporaryDirectory(prefix="atomic_blender_") as tmpdir:
         tmp_path = Path(tmpdir)
-        if args.input.suffix.lower() == ".json" and tuple(args.replicate) == (1, 1, 1) and not args.no_wrap and not args.format:
+        is_plain_json = (
+            args.input.suffix.lower() == ".json"
+            and tuple(args.replicate) == (1, 1, 1)
+            and not args.no_wrap
+            and not args.format
+        )
+        if is_plain_json:
             neutral_json = args.input.resolve()
+            payload = json.loads(neutral_json.read_text(encoding="utf-8"))
         else:
             from atomic_blender.convert import convert_file
 
             neutral_json = tmp_path / "structure.json"
-            convert_file(
+            payload = convert_file(
                 input_path=args.input,
                 output_json=neutral_json,
                 fmt=args.format,
@@ -172,6 +248,34 @@ def cmd_render(args: argparse.Namespace) -> int:
                 wrap=not args.no_wrap,
                 index=int(args.index) if args.index.lstrip("-").isdigit() else args.index,
             )
+
+        poly_mode = str(getattr(args, "polyhedra", "style") or "style").lower()
+        poly_cfg = style_dict.get("polyhedra", {})
+        style_poly_enabled = isinstance(poly_cfg, dict) and bool(poly_cfg.get("enabled", False))
+        need_poly_compute = (
+            poly_mode == "auto"
+            or (poly_mode == "style" and style_poly_enabled and "polyhedra" not in payload)
+        )
+        payload_dirty = False
+        if poly_mode == "none" and "polyhedra" in payload:
+            payload = dict(payload)
+            payload.pop("polyhedra", None)
+            payload_dirty = True
+        elif need_poly_compute:
+            from atomic_blender.viewport3d import find_coordination_polyhedra
+
+            payload = dict(payload)
+            payload["polyhedra"] = find_coordination_polyhedra(
+                payload.get("symbols", []),
+                payload.get("positions", []),
+                style=style_dict,
+                cell_vecs=payload.get("cell") if payload.get("has_cell") else None,
+                pbc=payload.get("pbc"),
+            )
+            payload_dirty = True
+        if payload_dirty:
+            neutral_json = tmp_path / "structure.json"
+            neutral_json.write_text(json.dumps(payload), encoding="utf-8")
 
         blender_args = [
             str(blender_exe),
@@ -215,6 +319,8 @@ def cmd_render(args: argparse.Namespace) -> int:
         env["PYTHONPATH"] = f"{root_str}{os.pathsep}{existing_pp}" if existing_pp else root_str
 
         proc = subprocess.run(blender_args, env=env, **_subprocess_no_window_kwargs())
+        if proc.returncode == 0 and args.out is not None and not getattr(args, "raw_rgba", False):
+            _postprocess_rendered_png(args.out.resolve(), payload, style_dict, args)
         return proc.returncode
 
 
@@ -863,9 +969,14 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
             "    if '--tk' in raw or os.environ.get('ATOMIC_BLENDER_BACKEND', '').strip().lower() == 'tk':\n"
             "        from atomic_blender.gui import main as gui_main\n"
             "        return gui_main(raw)\n"
-            "    inp = next((a for a in raw if not a.startswith('-')), None)\n"
+            "    import argparse\n"
+            "    p = argparse.ArgumentParser(add_help=False)\n"
+            "    p.add_argument('input', nargs='?', default=None)\n"
+            "    p.add_argument('--style', default=None)\n"
+            "    p.add_argument('--view', default=None)\n"
+            "    ns, _ = p.parse_known_args(raw)\n"
             "    from atomic_blender.qt_gui import launch_qt_gui\n"
-            "    return launch_qt_gui(initial_input=inp)\n\n"
+            "    return launch_qt_gui(initial_input=ns.input, initial_style=ns.style, initial_view=ns.view)\n\n"
             "if __name__ == '__main__':\n"
             "    try:\n"
             "        raise SystemExit(_boot())\n"
@@ -1086,12 +1197,14 @@ def cmd_gui(args: argparse.Namespace) -> int:
     """Launch the standalone desktop GUI client."""
     backend = getattr(args, "backend", "auto")
     initial = str(args.input) if args.input else None
+    init_style = str(args.style) if getattr(args, "style", None) else None
+    init_view = str(args.view) if getattr(args, "view", None) else None
     if backend in ("auto", "qt"):
         try:
             from atomic_blender.qt_gui import HAS_PYSIDE6, launch_qt_gui
 
             if HAS_PYSIDE6:
-                return launch_qt_gui(initial_input=initial)
+                return launch_qt_gui(initial_input=initial, initial_style=init_style, initial_view=init_view)
             if backend == "qt":
                 raise RuntimeError("PySide6 backend requested but PySide6 is not installed.")
         except Exception:
@@ -1121,6 +1234,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--bond-color", choices=["style", "single", "bicolor"], default=None)
     p_ren.add_argument("--radius-scale", type=float, default=1.0, help="Scale factor for atom sphere radii")
     p_ren.add_argument("--no-cell", action="store_true", help="Hide periodic cell wireframe")
+    p_ren.add_argument(
+        "--polyhedra",
+        choices=["style", "auto", "none"],
+        default="style",
+        help="Coordination polyhedra mode (style: follow style.json, auto: detect automatically, none: disable)",
+    )
+    p_ren.add_argument(
+        "--background",
+        default=None,
+        help="Final PNG background compositing (transparent, white, dark, or #RRGGBB)",
+    )
+    p_ren.add_argument("--raw-rgba", action="store_true", help=argparse.SUPPRESS)
     p_ren.add_argument("--fit-view", action="store_true", help="Re-fit view.json camera orientation to structure")
     p_ren.add_argument("--format", default=None, help="Explicit ASE format override")
     p_ren.add_argument("--type-map", default=None, help="LAMMPS type map, e.g. '1:Al,2:C,3:H'")
@@ -1153,6 +1278,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gui = sub.add_parser("gui", help="Launch the standalone desktop GUI client")
     p_gui.add_argument("input", nargs="?", type=Path, default=None, help="Optional structure file to prefill")
+    p_gui.add_argument("--style", default=None, help="Optional initial style name or style.json path")
+    p_gui.add_argument("--view", default=None, help="Optional initial view.json path")
     p_gui.add_argument(
         "--backend",
         choices=["auto", "qt", "tk"],

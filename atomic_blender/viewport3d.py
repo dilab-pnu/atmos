@@ -14,10 +14,12 @@ from typing import Any
 import numpy as np
 
 from atomic_blender.elements import (
+    ALKALI_ALKALINE_METALS,
     COVALENT_RADII,
     METAL_ELEMENTS,
     resolve_element_color,
     resolve_element_radius,
+    resolve_style_light_sources,
 )
 
 try:
@@ -637,10 +639,23 @@ class ViewportScene:
     dof_enabled: bool = False
     dof_focus_offset: float = 0.0
     dof_aperture: float = 0.072
+    site_labels: list[str] = field(default_factory=list)
+    bicolor_split: str = "center"
+    pair_radii: dict[tuple[str, str], float] = field(default_factory=dict)
+    single_color_pairs: set[tuple[str, str]] = field(default_factory=set)
+    single_pair_colors: dict[tuple[str, str], str] = field(default_factory=dict)
+    camera_type: str = "ORTHO"
+    camera_location: np.ndarray | None = None
+    camera_lens: float = 50.0
+    camera_sensor_fit: str = "AUTO"
+    camera_sensor_width: float = 36.0
+    camera_sensor_height: float = 24.0
+    dof_fstop: float | None = None
     _sprite_keys: list[str] = field(default_factory=list)
-    _sprite_specs: dict[str, tuple[str, float, float, float, float, float, bool]] = field(default_factory=dict, repr=False)
+    _sprite_specs: dict[str, tuple[str, float, float, float, float, float, float, bool]] = field(default_factory=dict, repr=False)
     _bond_cache_key: Any = field(default=None, repr=False)
     _bond_cache_data: Any = field(default=None, repr=False)
+    _bond_seg_radii: np.ndarray | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.target is None:
@@ -676,6 +691,12 @@ class ViewportScene:
     ) -> ViewportScene:
         symbols = list(structure["symbols"])
         positions = np.asarray(structure["positions"], dtype=np.float64).reshape(-1, 3)
+        raw_sl = structure.get("site_labels")
+        site_labels = (
+            [str(x) for x in raw_sl]
+            if isinstance(raw_sl, list) and len(raw_sl) == len(symbols)
+            else [""] * len(symbols)
+        )
         raw_alphas = atom_alphas if atom_alphas is not None else structure.get("alphas")
         if raw_alphas is not None and len(raw_alphas) == len(symbols):
             alphas_arr = np.clip(np.asarray(raw_alphas, dtype=np.float64), 0.02, 1.0)
@@ -685,31 +706,39 @@ class ViewportScene:
         origin = np.asarray(structure.get("origin", [0.0, 0.0, 0.0]), dtype=np.float64)
         cell_vecs = np.asarray(structure.get("cell", [[0, 0, 0], [0, 0, 0], [0, 0, 0]]), dtype=np.float64)
 
-        eff_scale = float(style.get("elements", {}).get("radius_scale", 1.0)) * float(radius_scale)
+        elem_cfg = style.get("elements", {})
+        eff_scale = float(elem_cfg.get("radius_scale", 1.0)) * float(radius_scale)
+        site_colors_cfg = elem_cfg.get("site_colors", {})
+        if not isinstance(site_colors_cfg, dict):
+            site_colors_cfg = {}
         mat_cfg = style.get("material", {})
         has_rim = isinstance(style.get("lighting", {}).get("rim"), dict)
 
         raw_colors = structure.get("colors")
         use_custom_cols = isinstance(raw_colors, list) and len(raw_colors) == len(symbols)
-        colors = (
-            [str(c) for c in raw_colors]
-            if use_custom_cols
-            else [resolve_element_color(s, style) for s in symbols]
-        )
-
-        elem_r: dict[str, float] = {}
-        for sym in set(symbols):
-            elem_r[sym] = resolve_element_radius(sym, style) * eff_scale
+        colors: list[str] = []
+        base_elem_colors: dict[str, str] = {}
+        for i, sym in enumerate(symbols):
+            sl = site_labels[i]
+            if sl and sl in site_colors_cfg:
+                colors.append(str(site_colors_cfg[sl]))
+            elif use_custom_cols and raw_colors[i]:
+                colors.append(str(raw_colors[i]))
+            else:
+                colors.append(resolve_element_color(sym, style, sl or None))
+            if sym not in base_elem_colors:
+                base_elem_colors[sym] = resolve_element_color(sym, style)
 
         base_sprites: dict[tuple[str, int], Any] = {}
-        sprite_specs: dict[str, tuple[str, float, float, float, float, float, bool]] = {}
+        sprite_specs: dict[str, tuple[str, float, float, float, float, float, float, bool]] = {}
         outline_syms: set[str] = set()
         dark_outline_syms: set[str] = set()
         sprite_keys: list[str] = []
         built_keys: set[str] = set()
 
         for sym, c in zip(symbols, colors):
-            s_key = f"{sym}:{c}" if use_custom_cols else sym
+            is_default_col = (not use_custom_cols) and (c == base_elem_colors.get(sym))
+            s_key = sym if is_default_col else f"{sym}:{c}"
             sprite_keys.append(s_key)
             if s_key in built_keys:
                 continue
@@ -731,7 +760,10 @@ class ViewportScene:
                 ao_factor = float(mat_cfg.get("ao_factor", 0.0))
                 sprite_specs[s_key] = (c, roughness, specular, metallic, sss, coat, ao_factor, has_rim)
 
-        radii = np.array([elem_r[s] for s in symbols], dtype=np.float64)
+        radii = np.array(
+            [resolve_element_radius(sym, style, sl or None) * eff_scale for sym, sl in zip(symbols, site_labels)],
+            dtype=np.float64,
+        )
         raw_r_scales = structure.get("radius_scales")
         if isinstance(raw_r_scales, list) and len(raw_r_scales) == len(symbols):
             r_mult = np.clip(np.asarray(raw_r_scales, dtype=np.float64), 0.15, 3.0)
@@ -768,6 +800,33 @@ class ViewportScene:
         )
         single_bond_color = str(bond_cfg.get("color", "#9CA3AF"))
         bond_radius = float(bond_cfg.get("radius", 0.12))
+        bicolor_split = str(bond_cfg.get("bicolor_split", "center")).strip().lower()
+        pair_radii: dict[tuple[str, str], float] = {}
+        raw_pr = bond_cfg.get("pair_radii", {})
+        if isinstance(raw_pr, dict):
+            for k, v in raw_pr.items():
+                parts = [p.strip() for p in str(k).replace("_", "-").split("-") if p.strip()]
+                if len(parts) == 2:
+                    pair_radii[(parts[0], parts[1])] = float(v)
+                    pair_radii[(parts[1], parts[0])] = float(v)
+        single_color_pairs: set[tuple[str, str]] = set()
+        single_pair_colors: dict[tuple[str, str], str] = {}
+        raw_scp = bond_cfg.get("single_color_pairs", [])
+        if isinstance(raw_scp, dict):
+            for k, v in raw_scp.items():
+                parts = [p.strip() for p in str(k).replace("_", "-").split("-") if p.strip()]
+                if len(parts) == 2:
+                    single_color_pairs.add((parts[0], parts[1]))
+                    single_color_pairs.add((parts[1], parts[0]))
+                    if v:
+                        single_pair_colors[(parts[0], parts[1])] = str(v)
+                        single_pair_colors[(parts[1], parts[0])] = str(v)
+        elif isinstance(raw_scp, (list, tuple, set)):
+            for k in raw_scp:
+                parts = [p.strip() for p in str(k).replace("_", "-").split("-") if p.strip()]
+                if len(parts) == 2:
+                    single_color_pairs.add((parts[0], parts[1]))
+                    single_color_pairs.add((parts[1], parts[0]))
 
         cell_cfg = style.get("cell", {})
         cell_enabled = show_cell and bool(cell_cfg.get("enabled", True))
@@ -788,32 +847,22 @@ class ViewportScene:
         else:
             cell_edges = np.empty((0, 2, 3), dtype=np.float64)
 
-        norm_lights: list[dict[str, Any]] = []
-        seen_l_idx: set[int] = set()
-        for entry in structure.get("light_sources", []) or []:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                li = int(entry.get("index", -1))
-            except Exception:
-                continue
-            if not (0 <= li < len(symbols)) or li in seen_l_idx:
-                continue
-            seen_l_idx.add(li)
-            lcol = str(entry.get("color") or "").strip()
-            if not lcol or lcol.lower() == "auto":
-                lcol = colors[li]
-            norm_lights.append({
-                "index": li,
-                "color": lcol,
-                "intensity": max(0.05, float(entry.get("intensity", 1.0))),
-                "halo": max(0.0, float(entry.get("halo", 1.0))),
-            })
+        norm_lights = resolve_style_light_sources(
+            symbols=symbols,
+            style=style,
+            existing_lights=structure.get("light_sources"),
+            site_labels=site_labels,
+            atom_colors=colors,
+        )
 
         dof_cfg = structure.get("dof") if isinstance(structure.get("dof"), dict) else {}
+        if not dof_cfg and isinstance((style.get("camera", {}) or {}).get("dof"), dict):
+            dof_cfg = style["camera"]["dof"]
         dof_enabled = bool(dof_cfg.get("enabled", False))
         dof_focus_offset = float(dof_cfg.get("focus_offset", 0.0))
         dof_aperture = max(0.0, float(dof_cfg.get("aperture", 0.072)))
+        raw_fstop = dof_cfg.get("fstop", dof_cfg.get("aperture_fstop"))
+        dof_fstop = float(raw_fstop) if raw_fstop is not None else None
 
         cam_cfg = style.get("camera", {})
         return cls(
@@ -859,6 +908,13 @@ class ViewportScene:
             dof_enabled=dof_enabled,
             dof_focus_offset=dof_focus_offset,
             dof_aperture=dof_aperture,
+            site_labels=site_labels,
+            bicolor_split=bicolor_split,
+            pair_radii=pair_radii,
+            single_color_pairs=single_color_pairs,
+            single_pair_colors=single_pair_colors,
+            camera_type=str(cam_cfg.get("type", "ORTHO")).upper(),
+            dof_fstop=dof_fstop,
             _sprite_keys=sprite_keys,
             _sprite_specs=sprite_specs,
         )
@@ -1026,12 +1082,18 @@ class ViewportScene:
         return int(hit_indices[np.argmax(az[hit_indices])])
 
     def _get_trimmed_bond_segments(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str]]:
-        """Precompute surface-trimmed 3D bond segments once per scene topology/color state."""
+        """Precompute surface-trimmed 3D bond segments (with split mode, pair radii & single-color pairs)."""
+        r_sig = tuple(np.round(self.radii, 4).tolist()) if self.bicolor_split == "surface" else ()
         cache_key = (
             len(self.positions),
             len(self.bond_i),
             self.bond_color_mode,
             self.single_bond_color,
+            self.bicolor_split,
+            self.bond_radius,
+            len(self.pair_radii),
+            len(self.single_color_pairs),
+            r_sig,
         )
         if self._bond_cache_key == cache_key and self._bond_cache_data is not None:
             return self._bond_cache_data
@@ -1040,6 +1102,7 @@ class ViewportScene:
             empty3 = np.empty((0, 3), dtype=np.float64)
             empty1 = np.empty(0, dtype=np.int32)
             data = (empty3, empty3, empty1, empty1, [])
+            self._bond_seg_radii = np.empty(0, dtype=np.float32)
             self._bond_cache_key = cache_key
             self._bond_cache_data = data
             return data
@@ -1057,29 +1120,75 @@ class ViewportScene:
             empty3 = np.empty((0, 3), dtype=np.float64)
             empty1 = np.empty(0, dtype=np.int32)
             data = (empty3, empty3, empty1, empty1, [])
+            self._bond_seg_radii = np.empty(0, dtype=np.float32)
             self._bond_cache_key = cache_key
             self._bond_cache_data = data
             return data
 
         bi_k = bi[keep]
         bj_k = bj[keep]
-        d_hat = dv[keep] / dist3[keep, None]
-        p_start = pi3[keep] + d_hat * ti[keep, None]
-        p_end = pj3[keep] - d_hat * tj[keep, None]
+        pi_k = pi3[keep]
+        pj_k = pj3[keep]
+        d_k = dist3[keep]
+        d_hat = dv[keep] / d_k[:, None]
+        p_start = pi_k + d_hat * ti[keep, None]
+        p_end = pj_k - d_hat * tj[keep, None]
 
         if self.bond_color_mode == "bicolor":
-            p_mid = 0.5 * (pi3[keep] + pj3[keep])
-            seg_p0 = np.concatenate([p_start, p_mid], axis=0)
-            seg_p1 = np.concatenate([p_mid, p_end], axis=0)
-            seg_a = np.concatenate([bi_k, bj_k], axis=0)
-            seg_b = seg_a
-            seg_colors = [self.colors[int(i)] for i in bi_k] + [self.colors[int(j)] for j in bj_k]
+            seg_p0_l: list[np.ndarray] = []
+            seg_p1_l: list[np.ndarray] = []
+            seg_a_l: list[int] = []
+            seg_b_l: list[int] = []
+            seg_cols: list[str] = []
+            seg_rads: list[float] = []
+            is_surface = self.bicolor_split == "surface"
+            for m in range(len(bi_k)):
+                ia = int(bi_k[m])
+                ib = int(bj_k[m])
+                ea, eb = self.symbols[ia], self.symbols[ib]
+                brad = self.pair_radii.get((ea, eb), self.bond_radius)
+                if (ea, eb) in self.single_color_pairs:
+                    scol = self.single_pair_colors.get((ea, eb))
+                    if not scol:
+                        scol = self.colors[ia] if (ea == eb and self.colors[ia] == self.colors[ib]) else self.single_bond_color
+                    seg_p0_l.append(p_start[m])
+                    seg_p1_l.append(p_end[m])
+                    seg_a_l.append(ia)
+                    seg_b_l.append(ib)
+                    seg_cols.append(scol)
+                    seg_rads.append(brad)
+                else:
+                    if is_surface:
+                        dm = max(1e-6, float(d_k[m]))
+                        t_split = max(0.22, min(0.78, (dm + float(self.radii[ia]) - float(self.radii[ib])) / (2.0 * dm)))
+                    else:
+                        t_split = 0.5
+                    p_mid = pi_k[m] * (1.0 - t_split) + pj_k[m] * t_split
+                    seg_p0_l.extend((p_start[m], p_mid))
+                    seg_p1_l.extend((p_mid, p_end[m]))
+                    seg_a_l.extend((ia, ib))
+                    seg_b_l.extend((ia, ib))
+                    seg_cols.extend((self.colors[ia], self.colors[ib]))
+                    seg_rads.extend((brad, brad))
+            seg_p0 = np.asarray(seg_p0_l, dtype=np.float64)
+            seg_p1 = np.asarray(seg_p1_l, dtype=np.float64)
+            seg_a = np.asarray(seg_a_l, dtype=np.int32)
+            seg_b = np.asarray(seg_b_l, dtype=np.int32)
+            seg_colors = seg_cols
+            self._bond_seg_radii = np.asarray(seg_rads, dtype=np.float32)
         else:
             seg_p0 = p_start
             seg_p1 = p_end
             seg_a = bi_k
             seg_b = bj_k
             seg_colors = [self.single_bond_color] * len(seg_a)
+            if self.pair_radii:
+                self._bond_seg_radii = np.asarray(
+                    [self.pair_radii.get((self.symbols[int(ia)], self.symbols[int(ib)]), self.bond_radius) for ia, ib in zip(seg_a, seg_b)],
+                    dtype=np.float32,
+                )
+            else:
+                self._bond_seg_radii = np.full(len(seg_a), self.bond_radius, dtype=np.float32)
 
         data = (seg_p0, seg_p1, seg_a, seg_b, seg_colors)
         self._bond_cache_key = cache_key
@@ -1479,6 +1588,118 @@ class ViewportScene:
             img = img.resize((cw, ch), Image.Resampling.BILINEAR)
         return img
 
+    def apply_view_dict(
+        self,
+        vd: dict[str, Any],
+        aspect: float = 1.0,
+        crop_z: tuple[float, float] | None = None,
+        fit_override: bool = False,
+    ) -> None:
+        """Apply an ORTHO or PERSP ``view.json`` dictionary onto this ``ViewportScene``."""
+        cam_type = str(vd.get("camera_type", self.camera_type or "ORTHO")).upper()
+        self.camera_type = cam_type
+        if "lens" in vd:
+            self.camera_lens = max(1.0, float(vd["lens"]))
+        if "sensor_fit" in vd:
+            self.camera_sensor_fit = str(vd["sensor_fit"]).upper()
+        if "sensor_width" in vd:
+            self.camera_sensor_width = max(1.0, float(vd["sensor_width"]))
+        if "sensor_height" in vd:
+            self.camera_sensor_height = max(1.0, float(vd["sensor_height"]))
+        if "dof_fstop" in vd:
+            self.dof_fstop = float(vd["dof_fstop"])
+
+        if "rotation_quaternion" in vd:
+            q_raw = vd["rotation_quaternion"]
+            q = quat_normalize((float(q_raw[0]), float(q_raw[1]), float(q_raw[2]), float(q_raw[3])))
+        elif "preset" in vd:
+            q = preset_to_quat(str(vd["preset"]), self.cell_vecs if self.has_cell else None)
+        else:
+            q = self.quat
+
+        fit_flag = bool(fit_override or vd.get("fit_to_scene", False))
+        if fit_flag or "location" not in vd:
+            self.camera_location = None
+            self.fit_camera(quat=q, aspect=aspect, crop_z=crop_z)
+        else:
+            self.quat = q
+            loc = np.asarray(vd["location"], dtype=np.float64).reshape((3,))
+            self.camera_location = loc
+            _, _, back = quat_to_axes(self.quat)
+            if cam_type == "PERSP":
+                # Focus plane or structure center defines visual target and effective ortho_scale for GL/overlays
+                center_pts, _ = self._framing_points(crop_z)
+                cam_dist = float(vd.get("dof_focus_distance", float(np.dot(loc - center_pts, back))))
+                if cam_dist < 0.5:
+                    cam_dist = max(5.0, float(np.dot(loc - center_pts, back)))
+                self.target = loc - back * cam_dist
+                sw = max(1e-3, self.camera_sensor_width)
+                sh = max(1e-3, self.camera_sensor_height)
+                sfit = self.camera_sensor_fit
+                if sfit == "VERTICAL" or (sfit == "AUTO" and aspect < 1.0):
+                    eff_h = cam_dist * (sh / max(1e-3, self.camera_lens))
+                    self.ortho_scale = eff_h * max(aspect, 1.0)
+                else:
+                    eff_w = cam_dist * (sw / max(1e-3, self.camera_lens))
+                    self.ortho_scale = eff_w / min(aspect, 1.0) if aspect < 1.0 else eff_w
+                if "ortho_scale" in vd:
+                    self.ortho_scale = float(vd["ortho_scale"])
+            else:
+                self.ortho_scale = float(vd.get("ortho_scale", self.ortho_scale))
+                if "dof_focus_distance" in vd and "dof_focus_offset" in vd:
+                    cam_dist = float(vd["dof_focus_distance"]) + float(vd["dof_focus_offset"])
+                elif len(self.positions) > 0:
+                    max_ext = max(float(np.max(np.linalg.norm(self.positions, axis=1))), self.ortho_scale * 0.6)
+                    cam_dist = max(200.0, max_ext * 4.0)
+                else:
+                    cam_dist = max(10.0, float(vd.get("clip_end", 1000.0)) * 0.25)
+                self.target = loc - back * cam_dist
+
+        if "dof_enabled" in vd:
+            self.dof_enabled = bool(vd["dof_enabled"])
+        if "dof_focus_offset" in vd:
+            self.dof_focus_offset = float(vd["dof_focus_offset"])
+        if "dof_aperture" in vd:
+            self.dof_aperture = max(0.0, float(vd["dof_aperture"]))
+
+    def project_point_px(
+        self,
+        pt3: np.ndarray,
+        fw: float,
+        fh: float,
+        res_w: int,
+        res_h: int,
+    ) -> tuple[float, float, float, float] | None:
+        """Project 3D point into 2D frame pixels ``(sx, sy, px_per_a, depth_from_focus)`` matching Blender."""
+        right, up, back = quat_to_axes(self.quat)
+        if self.camera_type == "PERSP" and self.camera_location is not None:
+            cam_pos = self.camera_location
+            rel_cam = np.asarray(pt3, dtype=np.float64) - cam_pos
+            z_depth = float(-np.dot(rel_cam, back))
+            if z_depth <= 1e-4:
+                return None
+            x_cam = float(np.dot(rel_cam, right))
+            y_cam = float(np.dot(rel_cam, up))
+            sfit = self.camera_sensor_fit
+            if sfit == "VERTICAL" or (sfit == "AUTO" and res_h > res_w):
+                sensor_span = self.camera_sensor_height
+                px_span = float(fh)
+            else:
+                sensor_span = self.camera_sensor_width
+                px_span = float(fw)
+            px_per_a = (self.camera_lens / max(1e-3, sensor_span)) * (px_span / z_depth)
+            sx = fw * 0.5 + x_cam * px_per_a
+            sy = fh * 0.5 - y_cam * px_per_a
+            dz_focus = float(np.dot(np.asarray(pt3, dtype=np.float64) - self.target, back)) - float(self.dof_focus_offset)
+            return sx, sy, px_per_a, dz_focus
+
+        px_per_a = (fw / max(1e-3, self.ortho_scale)) if res_w >= res_h else (fh / max(1e-3, self.ortho_scale))
+        rel = np.asarray(pt3, dtype=np.float64) - self.target
+        sx = fw * 0.5 + float(np.dot(rel, right)) * px_per_a
+        sy = fh * 0.5 - float(np.dot(rel, up)) * px_per_a
+        dz_focus = float(np.dot(rel, back)) - float(self.dof_focus_offset)
+        return sx, sy, px_per_a, dz_focus
+
     def to_view_dict(
         self,
         res_x: int,
@@ -1486,8 +1707,34 @@ class ViewportScene:
         base_distance: float = 200.0,
         base_clip_end: float = 1000.0,
     ) -> dict[str, Any]:
-        """Export current viewport camera in ``view.json`` format for Cycles."""
+        """Export current viewport camera in ``view.json`` format for Cycles (ORTHO or PERSP)."""
         _, _, back = quat_to_axes(self.quat)
+        if self.camera_type == "PERSP" and self.camera_location is not None:
+            loc = self.camera_location
+            dist = max(0.5, float(np.dot(loc - self.target, back)))
+            focus_dist = max(0.5, float(dist - self.dof_focus_offset))
+            out: dict[str, Any] = {
+                "schema_version": 1,
+                "camera_type": "PERSP",
+                "location": [float(loc[0]), float(loc[1]), float(loc[2])],
+                "rotation_quaternion": [float(v) for v in self.quat],
+                "lens": float(self.camera_lens),
+                "sensor_fit": str(self.camera_sensor_fit),
+                "sensor_width": float(self.camera_sensor_width),
+                "sensor_height": float(self.camera_sensor_height),
+                "clip_start": 0.5,
+                "clip_end": float(max(base_clip_end, dist * 4.0)),
+                "resolution": [int(res_x), int(res_y)],
+                "fit_to_scene": False,
+                "dof_enabled": bool(self.dof_enabled),
+                "dof_focus_distance": focus_dist,
+                "dof_focus_offset": float(self.dof_focus_offset),
+                "dof_aperture": float(self.dof_aperture),
+            }
+            if self.dof_fstop is not None:
+                out["dof_fstop"] = float(self.dof_fstop)
+            return out
+
         if len(self.positions) > 0:
             max_ext = float(np.max(np.linalg.norm(self.positions - self.target, axis=1)))
         else:
@@ -1496,22 +1743,26 @@ class ViewportScene:
         dist = max(base_distance, max_ext * 4.0)
         loc = self.target + back * dist
         focus_dist = max(0.5, float(dist - self.dof_focus_offset))
-        return {
+        out = {
             "schema_version": 1,
             "camera_type": "ORTHO",
             "location": [float(loc[0]), float(loc[1]), float(loc[2])],
             "rotation_quaternion": [float(v) for v in self.quat],
             "ortho_scale": float(self.ortho_scale),
-            "lens": 50.0,
+            "lens": float(self.camera_lens),
+            "sensor_fit": str(self.camera_sensor_fit),
             "clip_start": 1.0,
             "clip_end": float(max(base_clip_end, dist + max_ext * 4.0)),
             "resolution": [int(res_x), int(res_y)],
             "fit_to_scene": False,
-            "dof_enabled": bool(self.dof_enabled and self.dof_aperture > 1e-5),
+            "dof_enabled": bool(self.dof_enabled and (self.dof_aperture > 1e-5 or (self.dof_fstop or 0) > 0)),
             "dof_focus_distance": focus_dist,
             "dof_focus_offset": float(self.dof_focus_offset),
             "dof_aperture": float(self.dof_aperture),
         }
+        if self.dof_fstop is not None:
+            out["dof_fstop"] = float(self.dof_fstop)
+        return out
 
 
 def render_atom_labels_and_selection_overlay(
@@ -1833,16 +2084,12 @@ def render_emitter_glow_underlay(
     res_w: int,
     res_h: int,
 ) -> Any:
-    """Composite smooth colored radial halos behind emitter atoms onto an RGBA ``PIL.Image``."""
+    """Composite smooth colored radial halos behind emitter atoms onto an RGBA ``PIL.Image`` (ORTHO & PERSP)."""
     if not _HAS_PIL or target_img is None or vp is None or not vp.light_sources or len(vp.positions) == 0:
         return target_img
 
     fg_img = target_img.convert("RGBA")
     fw, fh = fg_img.size
-    cx0 = fw * 0.5
-    cy0 = fh * 0.5
-    px_per_a = (fw / max(1e-3, vp.ortho_scale)) if res_w >= res_h else (fh / max(1e-3, vp.ortho_scale))
-    right, up, back = quat_to_axes(vp.quat)
 
     underlay = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
     for lcfg in vp.light_sources:
@@ -1852,18 +2099,18 @@ def render_emitter_glow_underlay(
         halo_mult = max(0.0, float(lcfg.get("halo", 1.0)))
         if halo_mult <= 0.01:
             continue
+        proj = vp.project_point_px(vp.positions[idx], float(fw), float(fh), int(res_w), int(res_h))
+        if proj is None:
+            continue
+        sx, sy, px_per_a, dz_focus = proj
         intensity = max(0.05, float(lcfg.get("intensity", 1.0)))
         r_c, g_c, b_c = _hex_to_rgb(str(lcfg.get("color", "#38BDF8")))
 
-        rel = vp.positions[idx] - vp.target
-        sx = cx0 + float(np.dot(rel, right)) * px_per_a
-        sy = cy0 - float(np.dot(rel, up)) * px_per_a
         r_px = max(3.0, float(vp.radii[idx]) * px_per_a)
         r_inner = r_px * 0.45
         r_out = max(int(math.ceil(r_px + 4.0)), min(max(fw, fh), int(math.ceil(r_px * (1.0 + 2.6 * halo_mult)))))
         if vp.dof_enabled and vp.dof_aperture > 1e-4:
-            dz = abs(float(np.dot(rel, back)) - float(vp.dof_focus_offset))
-            coc_px = dz * float(vp.dof_aperture) * px_per_a
+            coc_px = abs(dz_focus) * float(vp.dof_aperture) * px_per_a
             r_out = min(max(fw, fh), int(math.ceil(math.hypot(float(r_out), coc_px))))
 
         peak_a = min(0.78, 0.44 * intensity * min(1.4, halo_mult))
@@ -2127,6 +2374,9 @@ def merge_ghost_structure(
     raw_cols = main_struct.get("colors")
     if isinstance(raw_cols, list) and len(raw_cols) == n_main:
         merged["colors"] = list(raw_cols) + [ghost_tint] * n_ghost
+    raw_sls = main_struct.get("site_labels")
+    if isinstance(raw_sls, list) and len(raw_sls) == n_main:
+        merged["site_labels"] = [str(x) for x in raw_sls] + [""] * n_ghost
 
     disp_pairs: list[list[int]] = []
     if n_main == n_ghost and n_main > 0:
@@ -2190,20 +2440,35 @@ def find_coordination_polyhedra(
     symbols: list[str],
     positions: Any,
     style: dict[str, Any] | None = None,
-    cutoff_a: float = 2.55,
-    alpha: float = 0.36,
+    cutoff_a: float | None = None,
+    alpha: float | None = None,
     cell_vecs: Any = None,
     pbc: Any = None,
 ) -> list[dict[str, Any]]:
-    """Build translucent coordination polyhedra for cation centers (with periodic-image ligands when cell is periodic)."""
+    """Build coordination polyhedra for non-Group-1/2 cations and style-configured centers."""
     pos = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
     n = min(len(symbols), len(pos))
     if n < 5:
         return []
-    poly_centers = METAL_ELEMENTS | {"Si", "B", "P", "Ge", "As", "Sb"}
-    anions = {"O", "F", "N", "Cl", "S", "Br", "I"}
+    style_dict = style or {}
+    poly_cfg = style_dict.get("polyhedra", {})
+    if not isinstance(poly_cfg, dict):
+        poly_cfg = {}
+
+    default_centers = (METAL_ELEMENTS - ALKALI_ALKALINE_METALS) | {"Si", "B", "P", "Ge", "As", "Sb"}
+    raw_centers = poly_cfg.get("centers")
+    poly_centers = {str(x) for x in raw_centers} if isinstance(raw_centers, (list, tuple, set)) else default_centers
+    default_ligands = {"O", "F", "N", "Cl", "S", "Br", "I"}
+    raw_ligands = poly_cfg.get("ligands")
+    anions = {str(x) for x in raw_ligands} if isinstance(raw_ligands, (list, tuple, set)) else default_ligands
+
+    eff_cutoff = float(cutoff_a) if cutoff_a is not None else float(poly_cfg.get("cutoff", 2.55))
+    eff_alpha = float(alpha) if alpha is not None else float(poly_cfg.get("alpha", 0.36))
+    min_verts = max(4, int(poly_cfg.get("min_vertices", 4)))
+    max_verts = max(min_verts, int(poly_cfg.get("max_vertices", 12)))
+
     lig_idx = [i for i in range(n) if symbols[i] in anions]
-    if len(lig_idx) < 4:
+    if not lig_idx:
         return []
 
     shifts = [np.zeros(3, dtype=np.float64)]
@@ -2221,39 +2486,70 @@ def find_coordination_polyhedra(
 
     lig_pos = pos[lig_idx]
     all_lig_pts = np.vstack([lig_pos + s for s in shifts])
-    style_dict = style or {}
+    if len(all_lig_pts) < min_verts:
+        return []
+
+    poly_col_map = poly_cfg.get("colors", {}) if isinstance(poly_cfg.get("colors"), dict) else {}
     out: list[dict[str, Any]] = []
     for i in range(n):
         sym = symbols[i]
         if sym not in poly_centers:
             continue
         dists = np.linalg.norm(all_lig_pts - pos[i], axis=1)
-        cand_mask = (dists >= 0.4) & (dists <= float(cutoff_a))
-        cand_pts = all_lig_pts[cand_mask]
-        if len(cand_pts) < 4:
+        cand_idx = np.flatnonzero((dists >= 0.4) & (dists <= eff_cutoff))
+        if len(cand_idx) < min_verts:
             continue
+        order = cand_idx[np.argsort(dists[cand_idx])]
         uniq_pts: list[np.ndarray] = []
         seen_keys: set[tuple[int, int, int]] = set()
-        for pt in cand_pts:
+        for ci in order:
+            pt = all_lig_pts[ci]
             k = (int(round(float(pt[0]) * 1000)), int(round(float(pt[1]) * 1000)), int(round(float(pt[2]) * 1000)))
             if k not in seen_keys:
                 seen_keys.add(k)
                 uniq_pts.append(pt)
-        if not (4 <= len(uniq_pts) <= 12):
+                if len(uniq_pts) >= max_verts:
+                    break
+        if not (min_verts <= len(uniq_pts) <= max_verts):
             continue
         v_pts = np.asarray(uniq_pts, dtype=np.float64)
         faces, edges = _convex_hull_3d_triangles(v_pts)
         if not faces:
             continue
-        out.append({
+        p_color = str(
+            poly_col_map.get(sym)
+            or poly_cfg.get("color")
+            or resolve_element_color(sym, style_dict)
+        )
+        entry: dict[str, Any] = {
             "center": i,
+            "center_pos": [float(pos[i, 0]), float(pos[i, 1]), float(pos[i, 2])],
             "symbol": sym,
-            "color": resolve_element_color(sym, style_dict),
-            "alpha": float(alpha),
+            "color": p_color,
+            "alpha": float(eff_alpha),
             "vertices": [[float(x), float(y), float(z)] for x, y, z in v_pts],
             "faces": faces,
             "edges": edges,
-        })
+        }
+        for k_opt in (
+            "roughness",
+            "coat_weight",
+            "coat_roughness",
+            "ior",
+            "specular",
+            "metallic",
+            "edge_radius",
+            "edge_color",
+            "edge_metallic",
+            "edge_roughness",
+            "show_center_bonds",
+            "center_bond_radius",
+            "bevel_width",
+            "inset_scale",
+        ):
+            if k_opt in poly_cfg:
+                entry[k_opt] = poly_cfg[k_opt]
+        out.append(entry)
     return out
 
 

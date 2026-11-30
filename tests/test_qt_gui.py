@@ -428,6 +428,93 @@ class TestQtGui(unittest.TestCase):
             win.close()
             self.app.processEvents()
 
+    def test_specimen_companion_files_persp_lights_and_multidrop(self) -> None:
+        import json
+        import tempfile
+        from PySide6.QtCore import QMimeData, QPointF, QUrl, Qt
+        from PySide6.QtGui import QDropEvent
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ext = td / "co_n4.extxyz"
+            ext.write_text(
+                "5\n"
+                'Lattice="14 0 0 0 14 0 0 0 14" Properties=species:S:1:pos:R:3:site_label:S:1\n'
+                "Co 0.0 0.0 0.0 Co_cat\n"
+                "N  1.8 0.0 0.0 N_1\n"
+                "N -1.8 0.0 0.0 N_2\n"
+                "C  3.1 0.0 0.0 C_1\n"
+                "O  3.1 1.5 0.0 O_1\n",
+                encoding="utf-8",
+            )
+            style_p = td / "co_n4.style.json"
+            style_p.write_text(
+                json.dumps({
+                    "elements": {"colors": {"Co": "#050B8F", "N": "#57A6F2", "C": "#F2ED9E"}},
+                    "bonds": {"enabled": True, "mode": "table", "color_mode": "bicolor", "bicolor_split": "surface", "cutoffs": {"Co-N": 2.1, "N-C": 1.6}},
+                    "polyhedra": {"enabled": True, "centers": ["Co"], "ligands": ["N", "O"], "cutoff": 2.2, "min_vertices": 4},
+                    "light_sources": [{"element": "Co", "color": "#245BFF", "intensity": 1.4, "halo": 1.45}],
+                    "render": {"background": "white", "samples": 96},
+                }),
+                encoding="utf-8",
+            )
+            view_p = td / "co_n4.view.json"
+            view_p.write_text(
+                json.dumps({
+                    "camera_type": "PERSP",
+                    "location": [0.0, 0.0, 22.0],
+                    "rotation_quaternion": [1.0, 0.0, 0.0, 0.0],
+                    "lens": 56.0,
+                    "sensor_fit": "VERTICAL",
+                    "sensor_height": 36.0,
+                    "resolution": [1200, 900],
+                    "dof_enabled": True,
+                    "dof_focus_distance": 21.5,
+                    "dof_fstop": 3.4,
+                }),
+                encoding="utf-8",
+            )
+
+            win = AtomicStudioQtWindow(
+                initial_input=str(ext),
+                prompt_missing_blender=False,
+                enable_welcome_cycles=False,
+            )
+            win._preview_worker.request = lambda _payload: None  # type: ignore[method-assign]
+            try:
+                ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+                self.assertTrue(ok)
+                self.assertEqual(win.combo_style.currentText(), str(style_p))
+                self.assertTrue(win.chk_polyhedra.isChecked())
+                self.assertEqual(win._light_atom_indices, {0})
+                self.assertEqual(win.combo_backdrop.currentText(), "White")
+                self.assertEqual(win.combo_save_bg.currentText(), "White")
+                self.assertEqual(win.spin_samples.value(), 96)
+                self.assertEqual(win._view_file_value, str(view_p))
+                self.assertEqual(win._vp_scene.camera_type, "PERSP")
+                self.assertAlmostEqual(win._vp_scene.camera_lens, 56.0)
+                self.assertTrue(win.chk_dof.isChecked())
+                self.assertFalse(win.chk_scale_bar.isChecked())
+                vd_exp = win._vp_scene.to_view_dict(1200, 900)
+                self.assertEqual(vd_exp["camera_type"], "PERSP")
+                self.assertAlmostEqual(vd_exp["dof_fstop"], 3.4)
+
+                # Multi-drop with custom ordering preserves style, view, and structure
+                ext2 = td / "plain.extxyz"
+                ext2.write_text("2\nLattice=\"10 0 0 0 10 0 0 0 10\"\nCo 0 0 0\nN 1.8 0 0\n", encoding="utf-8")
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(str(view_p)), QUrl.fromLocalFile(str(style_p)), QUrl.fromLocalFile(str(ext2))])
+                ev = QDropEvent(QPointF(10, 10), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+                win.dropEvent(ev)
+                ok2 = _process_until(self.app, lambda: win._structure_cache is not None and len(win._structure_cache["symbols"]) == 2)
+                self.assertTrue(ok2)
+                self.assertEqual(win._view_file_value, str(view_p))
+                self.assertEqual(win._light_atom_indices, {0})
+            finally:
+                win.close()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

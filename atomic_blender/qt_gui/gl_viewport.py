@@ -1331,7 +1331,10 @@ class AtomicGLViewport(QOpenGLWidget):
                 barr = np.zeros((nb, 11), dtype=np.float32)
                 barr[:, 0:3] = seg_p0.astype(np.float32)
                 barr[:, 3:6] = seg_p1.astype(np.float32)
-                barr[:, 6] = float(scene.bond_radius)
+                if scene._bond_seg_radii is not None and len(scene._bond_seg_radii) == nb:
+                    barr[:, 6] = scene._bond_seg_radii.astype(np.float32)
+                else:
+                    barr[:, 6] = float(scene.bond_radius)
                 barr[:, 7:10] = np.asarray([lut_b[hx] for hx in seg_colors], dtype=np.float32)
                 if len(scene.atom_alphas) == len(scene.positions):
                     aa = np.asarray(scene.atom_alphas, dtype=np.float32)
@@ -1409,14 +1412,35 @@ class AtomicGLViewport(QOpenGLWidget):
                 verts = poly.get("vertices", [])
                 faces = poly.get("faces", [])
                 edges = poly.get("edges", [])
+                if not verts:
+                    continue
                 pr, pg, pb = _hex_to_rgb01(str(poly.get("color", "#38BDF8")))
                 pa = float(poly.get("alpha", 0.36))
+                inset = float(poly.get("inset_scale", 0.997))
+                if abs(inset - 1.0) > 1e-5 and len(verts) > 0:
+                    cx_p = sum(float(v[0]) for v in verts) / len(verts)
+                    cy_p = sum(float(v[1]) for v in verts) / len(verts)
+                    cz_p = sum(float(v[2]) for v in verts) / len(verts)
+                    f_verts = [
+                        (
+                            cx_p + (float(v[0]) - cx_p) * inset,
+                            cy_p + (float(v[1]) - cy_p) * inset,
+                            cz_p + (float(v[2]) - cz_p) * inset,
+                        )
+                        for v in verts
+                    ]
+                else:
+                    f_verts = [(float(v[0]), float(v[1]), float(v[2])) for v in verts]
                 for f in faces:
                     if len(f) == 3:
                         for vi in f:
-                            pt = verts[int(vi)]
-                            poly_verts.append([float(pt[0]), float(pt[1]), float(pt[2]), pr, pg, pb, pa])
-                er, eg, eb = min(1.0, pr + 0.18), min(1.0, pg + 0.18), min(1.0, pb + 0.18)
+                            pt = f_verts[int(vi)]
+                            poly_verts.append([pt[0], pt[1], pt[2], pr, pg, pb, pa])
+                e_hex = str(poly.get("edge_color", "") or "").strip()
+                if e_hex.startswith("#") and len(e_hex) == 7:
+                    er, eg, eb = _hex_to_rgb01(e_hex)
+                else:
+                    er, eg, eb = min(1.0, pr + 0.18), min(1.0, pg + 0.18), min(1.0, pb + 0.18)
                 for e in edges:
                     if len(e) == 2:
                         pa_pt, pb_pt = verts[int(e[0])], verts[int(e[1])]

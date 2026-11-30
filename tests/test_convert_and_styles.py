@@ -2008,6 +2008,220 @@ class TestAtomicBlender(unittest.TestCase):
         finally:
             app.destroy()
 
+    def test_specimen_parity_site_labels_polyhedra_bonds_persp_agx_and_cli_flags(self) -> None:
+        import argparse
+        import subprocess
+        from PIL import Image
+        import numpy as np
+        from atomic_blender.cli import _postprocess_rendered_png, build_parser, find_blender_executable
+        from atomic_blender.convert import read_structure, atoms_to_neutral_dict, transform_neutral_dict
+        from atomic_blender.elements import resolve_element_color, resolve_element_radius, resolve_style_light_sources
+        from atomic_blender.viewport3d import ViewportScene, find_coordination_polyhedra
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. CIF C 2/m _atom_site_label -> site_labels preserved & replicated
+            cif_c2m = tmp_path / "li2mno3.cif"
+            cif_c2m.write_text(
+                "data_Li2MnO3\n"
+                "_symmetry_space_group_name_H-M   'C 2/m'\n"
+                "_symmetry_Int_Tables_number      12\n"
+                "_cell_length_a   4.988\n"
+                "_cell_length_b   8.623\n"
+                "_cell_length_c   5.0705\n"
+                "_cell_angle_alpha 90.0\n"
+                "_cell_angle_beta  109.541\n"
+                "_cell_angle_gamma 90.0\n"
+                "loop_\n"
+                "_atom_site_label\n"
+                "_atom_site_type_symbol\n"
+                "_atom_site_fract_x\n"
+                "_atom_site_fract_y\n"
+                "_atom_site_fract_z\n"
+                "Li_4h Li 0.0000 0.6610 0.5000\n"
+                "Li_2c Li 0.0000 0.0000 0.5000\n"
+                "Li_2b Li 0.0000 0.5000 0.0000\n"
+                "Mn_4g Mn 0.0000 0.1670 0.0000\n"
+                "O_4i  O  0.2190 0.0000 0.2270\n"
+                "O_8j  O  0.2540 0.3210 0.2230\n",
+                encoding="utf-8",
+            )
+            li_atoms = read_structure(cif_c2m)
+            d1 = atoms_to_neutral_dict(li_atoms, replicate=(1, 1, 1))
+            self.assertEqual(len(d1["symbols"]), 24)
+            self.assertIn("site_labels", d1)
+            self.assertIn("Li_4h", d1["site_labels"])
+            self.assertIn("Li_2c", d1["site_labels"])
+            self.assertIn("Li_2b", d1["site_labels"])
+            d2 = atoms_to_neutral_dict(li_atoms, replicate=(2, 1, 1))
+            self.assertEqual(len(d2["site_labels"]), 48)
+            d2t = transform_neutral_dict(d1, replicate=(2, 1, 1))
+            self.assertEqual(len(d2t["site_labels"]), 48)
+
+            # 2. Extxyz site_label + color arrays + site_colors/site_radii priority
+            ext = tmp_path / "sac.extxyz"
+            ext.write_text(
+                "4\n"
+                'Lattice="14 0 0 0 14 0 0 0 14" Properties=species:S:1:pos:R:3:site_label:S:1:color:S:1\n'
+                "Co 0.0 0.0 0.0 Co_cat #245BFF\n"
+                "N  1.8 0.0 0.0 N_coord #57A6F2\n"
+                "C  3.1 0.0 0.0 C_ring #F2ED9E\n"
+                "C  4.4 0.0 0.0 C_ring #F2ED9E\n",
+                encoding="utf-8",
+            )
+            sac_d = atoms_to_neutral_dict(read_structure(ext))
+            self.assertEqual(sac_d["site_labels"][:2], ["Co_cat", "N_coord"])
+            self.assertEqual(sac_d["colors"][0], "#245BFF")
+
+            st_sac = {
+                "elements": {
+                    "colors": {"Co": "#111111", "N": "#222222", "C": "#333333"},
+                    "site_colors": {"Co_cat": "#050B8F"},
+                    "radii": {"Co": 0.66, "N": 0.39, "C": 0.37},
+                    "site_radii": {"Co_cat": 0.72},
+                },
+                "bonds": {
+                    "enabled": True,
+                    "mode": "table",
+                    "color_mode": "bicolor",
+                    "bicolor_split": "surface",
+                    "radius": 0.09,
+                    "pair_radii": {"Co-N": 0.098, "C-C": 0.090},
+                    "single_color_pairs": ["C-C"],
+                    "cutoffs": {"Co-N": 2.1, "N-C": 1.6, "C-C": 1.6},
+                },
+                "light_sources": [{"element": "Co", "color": "#245BFF", "intensity": 1.4, "halo": 1.45}],
+            }
+            self.assertEqual(resolve_element_color("Co", st_sac, "Co_cat"), "#050B8F")
+            self.assertAlmostEqual(resolve_element_radius("Co", st_sac, "Co_cat"), 0.72)
+
+            vp_sac = ViewportScene.from_neutral_dict(sac_d, st_sac)
+            self.assertEqual(vp_sac.colors[0], "#050B8F")
+            self.assertAlmostEqual(float(vp_sac.radii[0]), 0.72)
+            self.assertEqual(len(vp_sac.light_sources), 1)
+            self.assertEqual(vp_sac.light_sources[0]["index"], 0)
+            self.assertAlmostEqual(vp_sac.light_sources[0]["halo"], 1.45)
+
+            seg_p0, seg_p1, seg_a, seg_b, seg_cols = vp_sac._get_trimmed_bond_segments()
+            # 3 bonds: Co-N (2 segments), N-C (2 segments), C-C (1 unsplit segment due to single_color_pairs)
+            self.assertEqual(len(seg_p0), 5)
+            # Check surface split on Co-N (larger Co shifts split closer to N, t > 0.5)
+            co_mid_x = float(seg_p1[0][0])
+            self.assertGreater(co_mid_x, 0.90)
+            self.assertEqual(float(vp_sac._bond_seg_radii[0]), np.float32(0.098))
+            self.assertEqual(float(vp_sac._bond_seg_radii[-1]), np.float32(0.090))
+
+            # 3. Polyhedra excludes Li by default & supports custom style["polyhedra"]
+            st_poly = {
+                "polyhedra": {
+                    "enabled": True,
+                    "centers": ["Mn"],
+                    "ligands": ["O"],
+                    "cutoff": 2.35,
+                    "min_vertices": 6,
+                    "max_vertices": 6,
+                    "color": "#6B0454",
+                    "alpha": 0.46,
+                    "edge_radius": 0.04,
+                    "show_center_bonds": True,
+                    "center_bond_radius": 0.035,
+                    "bevel_width": 0.032,
+                    "inset_scale": 0.997,
+                }
+            }
+            polys = find_coordination_polyhedra(
+                d1["symbols"],
+                d1["positions"],
+                style=st_poly,
+                cell_vecs=d1["cell"],
+                pbc=d1["pbc"],
+            )
+            self.assertGreaterEqual(len(polys), 4)
+            self.assertTrue(all(p["symbol"] == "Mn" for p in polys))
+            self.assertTrue(all(p["show_center_bonds"] is True for p in polys))
+            self.assertAlmostEqual(polys[0]["inset_scale"], 0.997)
+
+            # 4. CLI flags & background/halo postprocess
+            parser = build_parser()
+            r_args = parser.parse_args([
+                "render", str(ext), "--polyhedra", "auto", "--background", "#FAF9F7", "-o", str(tmp_path / "out.png")
+            ])
+            self.assertEqual(r_args.polyhedra, "auto")
+            self.assertEqual(r_args.background, "#FAF9F7")
+            g_args = parser.parse_args(["gui", str(ext), "--style", "studio", "--view", "v.json"])
+            self.assertEqual(g_args.style, "studio")
+            self.assertEqual(g_args.view, "v.json")
+
+            out_png = tmp_path / "post_test.png"
+            Image.new("RGBA", (120, 120), (0, 0, 0, 0)).save(out_png)
+            ns = argparse.Namespace(view="iso", background="#F8FAFC", radius_scale=1.0, bonds="table", bond_color="bicolor", no_cell=True, fit_view=False, crop_z=None)
+            _postprocess_rendered_png(out_png, sac_d, st_sac, ns)
+            with Image.open(out_png) as post_im:
+                arr_post = np.asarray(post_im)
+                # Background composited cleanly to #F8FAFC and Co blue halo present inside frame
+                self.assertEqual(post_im.getpixel((119, 119)), (248, 250, 252, 255))
+                self.assertGreater(int((arr_post[:, :, 2].astype(int) - arr_post[:, :, 0].astype(int)).max()), 40)
+
+            # 5. Real Blender check for PERSP view.json, AgX, extra_lights, polyhedra bevel & edges
+            try:
+                blender_exe = find_blender_executable()
+            except FileNotFoundError:
+                blender_exe = None
+            if blender_exe is not None:
+                repo_root = Path(__file__).resolve().parent.parent
+                drv = tmp_path / "test_specimen_blender.py"
+                drv.write_text(
+                    "import bpy, sys\n"
+                    f"sys.path.insert(0, {str(repo_root)!r})\n"
+                    "from atomic_blender import scene_builder\n"
+                    "st = {\n"
+                    "  'symbols': ['Mn', 'O', 'O', 'O', 'O', 'O', 'O', 'Li'],\n"
+                    "  'site_labels': ['Mn_4g', 'O_4i', 'O_4i', 'O_8j', 'O_8j', 'O_8j', 'O_8j', 'Li_4h'],\n"
+                    "  'positions': [[0,0,0],[1.9,0,0],[-1.9,0,0],[0,1.9,0],[0,-1.9,0],[0,0,1.9],[0,0,-1.9],[3.2,0,0]],\n"
+                    "  'cell': [[10,0,0],[0,10,0],[0,0,10]],\n"
+                    "  'pbc': [False,False,False], 'has_cell': True, 'origin': [0,0,0],\n"
+                    "  'polyhedra': [{'center': 0, 'symbol': 'Mn', 'color': '#6B0454', 'alpha': 0.46,\n"
+                    "                 'vertices': [[1.9,0,0],[-1.9,0,0],[0,1.9,0],[0,-1.9,0],[0,0,1.9],[0,0,-1.9]],\n"
+                    "                 'faces': [[0,2,4],[2,1,4],[1,3,4],[3,0,4],[2,0,5],[1,2,5],[3,1,5],[0,3,5]],\n"
+                    "                 'edges': [[0,2],[2,1],[1,3],[3,0],[0,4],[2,4],[1,4],[3,4],[0,5],[2,5],[1,5],[3,5]]}],\n"
+                    "}\n"
+                    "style = {\n"
+                    "  'elements': {'site_colors': {'Li_4h': '#1263D1'}, 'site_radii': {'Li_4h': 0.50}, 'radii': {'Mn': 0.41, 'O': 0.33}},\n"
+                    "  'bonds': {'enabled': False},\n"
+                    "  'polyhedra': {'enabled': True, 'ior': 1.64, 'coat_weight': 0.78, 'bevel_width': 0.032, 'edge_radius': 0.04, 'show_center_bonds': True, 'inset_scale': 0.997},\n"
+                    "  'lighting': {'sun': {'energy': 3.0}, 'fill': {'energy': 1000.0}, 'extra_lights': [\n"
+                    "      {'name': 'EdgeStrip', 'type': 'AREA', 'energy': 2400.0, 'size': 4.0, 'size_y': 16.0, 'offset': [6.0, 12.0, 14.0], 'color': '#F8FAFC'},\n"
+                    "      {'name': 'PinSpot', 'type': 'SPOT', 'energy': 1800.0, 'spot_size_deg': 20.0, 'spot_blend': 0.5, 'offset': [-2.0, 2.0, 11.0]}\n"
+                    "  ]},\n"
+                    "  'render': {'view_transform': 'AgX', 'look': 'AgX - Medium High Contrast', 'exposure': -0.05},\n"
+                    "}\n"
+                    "view = {'camera_type': 'PERSP', 'location': [15.0, -8.0, 6.0], 'rotation_quaternion': [0.58, 0.45, -0.35, -0.58], 'lens': 56.0, 'sensor_fit': 'VERTICAL', 'sensor_height': 36.0, 'dof_enabled': True, 'dof_focus_distance': 16.0, 'dof_fstop': 3.2, 'resolution': [800, 600]}\n"
+                    "scene_builder.build_scene(st, style, view=view, reset_factory=True)\n"
+                    "sc = bpy.context.scene\n"
+                    "cam = sc.camera\n"
+                    "assert cam.data.type == 'PERSP'\n"
+                    "assert abs(cam.data.lens - 56.0) < 0.01\n"
+                    "assert cam.data.sensor_fit == 'VERTICAL'\n"
+                    "assert abs(cam.data.dof.aperture_fstop - 3.2) < 0.01\n"
+                    "assert 'AgX' in sc.view_settings.view_transform or 'Filmic' in sc.view_settings.view_transform\n"
+                    "assert bpy.data.objects.get('EdgeStrip') is not None\n"
+                    "assert bpy.data.objects.get('PinSpot') is not None\n"
+                    "p_obj = bpy.data.objects.get('poly_0')\n"
+                    "assert p_obj is not None and any(m.type == 'BEVEL' for m in p_obj.modifiers)\n"
+                    "assert any(o.name.startswith('poly_0_edge_') for o in bpy.data.objects)\n"
+                    "assert any(o.name.startswith('poly_0_cb_') for o in bpy.data.objects)\n"
+                    "print('SPECIMEN_BLENDER_OK')\n",
+                    encoding="utf-8",
+                )
+                b_proc = subprocess.run(
+                    [str(blender_exe), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(drv)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("SPECIMEN_BLENDER_OK", b_proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

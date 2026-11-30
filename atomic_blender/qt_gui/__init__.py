@@ -44,7 +44,11 @@ def _warmup_gl_static_context(fmt: object) -> None:
         _GL_WARMED = True
 
 
-def launch_qt_gui(initial_input: str | None = None) -> int:
+def launch_qt_gui(
+    initial_input: str | None = None,
+    initial_style: str | None = None,
+    initial_view: str | None = None,
+) -> int:
     """Launch the PySide6 + OpenGL Atomic Blender Studio desktop application."""
     if not HAS_PYSIDE6:
         raise RuntimeError("PySide6 is not installed. Install with: pip install 'atomic-blender[qt]'")
@@ -84,7 +88,12 @@ def launch_qt_gui(initial_input: str | None = None) -> int:
     except Exception:
         pass
 
-    win = AtomicStudioQtWindow(initial_input=initial_input, prompt_missing_blender=True)
+    win = AtomicStudioQtWindow(
+        initial_input=initial_input,
+        initial_style=initial_style,
+        initial_view=initial_view,
+        prompt_missing_blender=True,
+    )
     win.show()
     win.raise_()
     win.activateWindow()
