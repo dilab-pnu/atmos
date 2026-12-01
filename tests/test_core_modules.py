@@ -155,13 +155,15 @@ class TestCoreModules(unittest.TestCase):
         self.assertIn("Domain Publication Recipes", prompt)
         self.assertFalse(prompt.startswith("---"))
 
-        providers = core.discover_ai_providers(probe_ollama_http=False)
-        self.assertEqual([p.id for p in providers], ["gemini", "groq", "ollama", "copilot", "codex", "claude"])
+        providers = core.discover_ai_providers(probe_auth=False)
+        self.assertEqual([p.id for p in providers], ["gemini", "codex", "claude"])
         free_map = {p.id: p.free_tier for p in providers}
         self.assertEqual(
             free_map,
-            {"gemini": True, "groq": True, "ollama": True, "copilot": True, "codex": False, "claude": False},
+            {"gemini": True, "codex": False, "claude": False},
         )
+        self.assertIn("recommended", providers[0].label.lower())
+        self.assertIn("recommended", providers[0].quota_hint.lower())
         self.assertTrue(all(p.quota_hint for p in providers))
         claude_p = next(p for p in providers if p.id == "claude")
         self.assertEqual(claude_p.login_cmd[1:], ["auth", "login"])
@@ -176,15 +178,12 @@ class TestCoreModules(unittest.TestCase):
             with mock.patch("pathlib.Path.home", return_value=fake_home):
                 self.assertEqual(core.load_saved_ai_keys(), {})
                 core.save_ai_key("gemini", "AIzaFakeKey123")
-                core.save_ai_key("groq", "gsk_FakeKey456")
-                self.assertEqual(core.load_saved_ai_keys(), {"gemini": "AIzaFakeKey123", "groq": "gsk_FakeKey456"})
+                self.assertEqual(core.load_saved_ai_keys(), {"gemini": "AIzaFakeKey123"})
                 with mock.patch.dict("os.environ", {}, clear=False):
                     gem_p = core.AiProviderInfo(id="gemini", label="Gemini", installed=True, auth_kind="hybrid")
-                    groq_p = core.AiProviderInfo(id="groq", label="Groq", installed=True, auth_kind="api_key")
                     self.assertTrue(core.check_provider_auth(gem_p)[0])
-                    self.assertTrue(core.check_provider_auth(groq_p)[0])
                 core.save_ai_key("gemini", "")
-                self.assertEqual(core.load_saved_ai_keys(), {"groq": "gsk_FakeKey456"})
+                self.assertEqual(core.load_saved_ai_keys(), {})
 
         codex_p = core.AiProviderInfo(id="codex", label="Codex", executable="codex", installed=True)
         with mock.patch("atomic_blender.core.ai_copilot.subprocess.run") as m_run:
@@ -210,45 +209,14 @@ class TestCoreModules(unittest.TestCase):
             self.assertTrue(ok3)
             self.assertIn("claude.ai", detail3)
 
-        cop_p = core.AiProviderInfo(id="copilot", label="Copilot", executable="copilot.exe", installed=True)
-        with mock.patch("atomic_blender.core.ai_copilot.subprocess.run") as m_run:
             m_run.return_value = SimpleNamespace(returncode=0, stdout='{"reply":"ok","actions":[]}', stderr="")
-            rep, acts, err = core.run_ai_copilot_turn(cop_p, "Test\n---multiline", model="gpt-4.1")
+            rep, acts, err = core.run_ai_copilot_turn(claude_p, "Test prompt", model="sonnet")
             self.assertEqual(rep, "ok")
             self.assertEqual(acts, [])
             self.assertEqual(err, "")
             cmd_used = m_run.call_args.args[0]
-            self.assertNotIn("-p", cmd_used)
-            self.assertIn("--silent", cmd_used)
-            self.assertIn("--available-tools", cmd_used)
-            self.assertEqual(m_run.call_args.kwargs.get("input"), "Test\n---multiline")
-
-            # Unavailable model falls back automatically to --model auto
-            m_run.side_effect = [
-                SimpleNamespace(returncode=1, stdout="", stderr='Execution failed: Model "gpt-4.1" is not available.'),
-                SimpleNamespace(returncode=0, stdout='{"reply":"fallback ok","actions":[]}', stderr=""),
-            ]
-            rep2, acts2, err2 = core.run_ai_copilot_turn(cop_p, "Test fallback", model="gpt-4.1")
-            self.assertEqual(rep2, "fallback ok")
-            self.assertEqual(err2, "")
-            self.assertEqual(m_run.call_count, 3)
-            self.assertEqual(m_run.call_args.args[0][-1], "auto")
-
-        # Offline Ollama must report False even when executable is present, and filter sub-5B/embed models
-        ollama_p = core.AiProviderInfo(id="ollama", label="Ollama", executable="ollama.exe", installed=True)
-        with mock.patch("atomic_blender.core.ai_copilot._probe_ollama_models", return_value=(False, [])):
-            ok_off, det_off = core.check_provider_auth(ollama_p)
-            self.assertFalse(ok_off)
-            self.assertIn("offline", det_off.lower())
-        with mock.patch(
-            "atomic_blender.core.ai_copilot._probe_ollama_models",
-            return_value=(True, ["nomic-embed-text:latest", "llama3.2", "qwen3.5:9b"]),
-        ):
-            ok_on, det_on = core.check_provider_auth(ollama_p)
-            self.assertTrue(ok_on)
-            self.assertEqual(ollama_p.available_models, ["qwen3.5:9b"])
-            self.assertEqual(ollama_p.default_model, "qwen3.5:9b")
-            self.assertIn("1 local model", det_on)
+            self.assertEqual(cmd_used[1:], ["-p", "--model", "sonnet"])
+            self.assertEqual(m_run.call_args.kwargs.get("input"), "Test prompt")
 
     def test_translate_cli_to_actions_and_unified_response(self) -> None:
         import atmos_studio
