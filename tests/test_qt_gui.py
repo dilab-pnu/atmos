@@ -573,6 +573,7 @@ class TestQtGui(unittest.TestCase):
                 self.app.processEvents()
                 self.assertTrue(win.btn_ai_login.isHidden())
                 self.assertIn("Logged in using ChatGPT", win.lbl_ai_status.text())
+                self.assertGreaterEqual(win.combo_ai_model.count(), 1)
 
                 mock_actions = [
                     {"action": "set_display", "backdrop": "White"},
@@ -580,6 +581,8 @@ class TestQtGui(unittest.TestCase):
                     {"action": "set_polyhedra", "enabled": True, "centers": ["Mn"], "ligands": ["O"], "cutoff": 2.2},
                     {"action": "set_light_source", "elements": ["Mn"], "color": "#245BFF", "power": 1.4, "halo": 1.45},
                     {"action": "set_dof", "enabled": True, "blur": 0.8},
+                    {"action": "set_material", "roughness": 0.18, "coat_weight": 0.4},
+                    {"action": "set_lighting", "sun_energy": 2.6, "background_strength": 0.75},
                 ]
                 with mock.patch(
                     "atomic_blender.qt_gui.window.run_ai_copilot_turn",
@@ -596,6 +599,8 @@ class TestQtGui(unittest.TestCase):
                 self.assertEqual(win._light_atom_indices, {1})
                 self.assertEqual(win._light_custom_color, "#245BFF")
                 self.assertTrue(win.chk_dof.isChecked())
+                self.assertAlmostEqual(win._ai_style_overrides["material"]["roughness"], 0.18)
+                self.assertAlmostEqual(win._ai_style_overrides["lighting"]["sun"]["energy"], 2.6)
                 self.assertEqual(str(win._vp_scene.colors[0]).upper(), "#1263D1")
                 self.assertIn("Applied Li_4h color", win.ai_chat_box.toPlainText())
 
@@ -606,6 +611,7 @@ class TestQtGui(unittest.TestCase):
                 self.assertEqual(win.chk_polyhedra.isChecked(), orig_poly)
                 self.assertEqual(win.chk_dof.isChecked(), orig_dof)
                 self.assertEqual(win._light_atom_indices, orig_lights)
+                self.assertEqual(win._ai_style_overrides, {})
                 self.assertEqual(str(win._vp_scene.colors[0]).upper(), orig_li_color)
             finally:
                 win.close()

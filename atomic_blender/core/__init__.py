@@ -6,9 +6,12 @@ from atomic_blender.core.ai_copilot import (
     check_provider_auth,
     discover_ai_providers,
     launch_provider_login,
+    load_saved_ai_keys,
+    load_studio_agent_skill,
     parse_ai_response,
     probe_providers_auth,
     run_ai_copilot_turn,
+    save_ai_key,
 )
 from atomic_blender.core.clipboard import copy_pil_image_to_clipboard, open_folder
 from atomic_blender.core.config import (
@@ -64,11 +67,14 @@ __all__ = [
     "format_input_display",
     "inspect_structure_summary",
     "launch_provider_login",
+    "load_saved_ai_keys",
+    "load_studio_agent_skill",
     "open_folder",
     "parse_ai_response",
     "probe_providers_auth",
     "resolve_batch_output_paths",
     "run_ai_copilot_turn",
+    "save_ai_key",
     "select_path_strip_indices",
     "validate_gui_config",
 ]

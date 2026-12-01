@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace as _dc_replace
 import json
 import math
 import os
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import webbrowser
 
 import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
@@ -86,10 +88,13 @@ from atomic_blender.core import (
     format_input_display,
     inspect_structure_summary,
     launch_provider_login,
+    load_saved_ai_keys,
+    load_studio_agent_skill,
     open_folder as _open_folder,
     probe_providers_auth,
     resolve_batch_output_paths,
     run_ai_copilot_turn,
+    save_ai_key,
     validate_gui_config,
 )
 from atomic_blender.elements import classify_dropped_file, resolve_element_color, resolve_style_light_sources
@@ -1570,28 +1575,46 @@ class AtomicStudioQtWindow(QMainWindow):
         self.combo_ai_provider = QComboBox()
         self.combo_ai_provider.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_ai_provider.setMinimumContentsLength(8)
-        self.combo_ai_provider.setToolTip("Use an existing ChatGPT / Claude / Copilot / Google subscription CLI or free local Ollama")
+        self.combo_ai_provider.setToolTip("Free-tier ($0), local GPU Ollama, or subscription AI backend")
         self.combo_ai_provider.currentIndexChanged.connect(self._on_ai_provider_changed)
         self.btn_ai_refresh = QPushButton("↻")
         self.btn_ai_refresh.setMaximumWidth(28)
-        self.btn_ai_refresh.setToolTip("Re-check subscription sign-in status & local Ollama")
+        self.btn_ai_refresh.setToolTip("Re-check subscription status, free keys & local Ollama")
         self.btn_ai_refresh.clicked.connect(self._on_ai_refresh_clicked)
         self.btn_ai_login = QPushButton("Sign In")
-        self.btn_ai_login.setToolTip("Sign in with your existing AI subscription ($0 extra API billing)")
+        self.btn_ai_login.setToolTip("Sign in or enter a $0 free API key")
         self.btn_ai_login.clicked.connect(self._on_ai_login_clicked)
         row_p.addWidget(self.combo_ai_provider, 1)
         row_p.addWidget(self.btn_ai_refresh)
         row_p.addWidget(self.btn_ai_login)
         pl.addLayout(row_p)
 
-        self.lbl_ai_status = QLabel("Checking subscription status...")
+        row_m = QHBoxLayout()
+        row_m.setSpacing(4)
+        lbl_m = QLabel("Model")
+        lbl_m.setObjectName("MutedLabel")
+        self.combo_ai_model = QComboBox()
+        self.combo_ai_model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_ai_model.setMinimumContentsLength(8)
+        self.combo_ai_model.setToolTip("Model to use for Studio Agent requests")
+        self.btn_ai_key = QPushButton("Key")
+        self.btn_ai_key.setMaximumWidth(42)
+        self.btn_ai_key.setToolTip("Set or update free API key")
+        self.btn_ai_key.clicked.connect(self._on_ai_key_clicked)
+        self.btn_ai_key.hide()
+        row_m.addWidget(lbl_m)
+        row_m.addWidget(self.combo_ai_model, 1)
+        row_m.addWidget(self.btn_ai_key)
+        pl.addLayout(row_m)
+
+        self.lbl_ai_status = QLabel("Checking free & subscription backends...")
         self.lbl_ai_status.setObjectName("MutedLabel")
         self.lbl_ai_status.setWordWrap(True)
         pl.addWidget(self.lbl_ai_status)
 
         self.chk_ai_attach_view = QCheckBox("Attach Viewport Image")
         self.chk_ai_attach_view.setChecked(True)
-        self.chk_ai_attach_view.setToolTip("Send current viewport snapshot to vision-capable backends (e.g. Codex CLI)")
+        self.chk_ai_attach_view.setToolTip("Send current viewport snapshot to vision-capable backends")
         pl.addWidget(self.chk_ai_attach_view)
         lay.addWidget(prov_card)
 
@@ -1625,16 +1648,25 @@ class AtomicStudioQtWindow(QMainWindow):
         chl = QVBoxLayout(chat_card)
         chl.setContentsMargins(8, 8, 8, 8)
         chl.setSpacing(6)
+        hdr_c_row = QHBoxLayout()
+        hdr_c_row.setSpacing(4)
         hdr_c = QLabel("STUDIO AGENT")
         hdr_c.setObjectName("SectionHeader")
-        chl.addWidget(hdr_c)
+        self.btn_ai_skill = QPushButton("Skill")
+        self.btn_ai_skill.setMaximumWidth(48)
+        self.btn_ai_skill.setToolTip("Inspect the built-in Studio Skill & command manual passed to the Agent")
+        self.btn_ai_skill.clicked.connect(self._show_agent_skill_dialog)
+        hdr_c_row.addWidget(hdr_c)
+        hdr_c_row.addStretch(1)
+        hdr_c_row.addWidget(self.btn_ai_skill)
+        chl.addLayout(hdr_c_row)
 
         self.ai_chat_box = QPlainTextEdit()
         self.ai_chat_box.setReadOnly(True)
-        self.ai_chat_box.setMinimumHeight(210)
+        self.ai_chat_box.setMinimumHeight(185)
         self.ai_chat_box.setPlainText(
-            "Studio Agent ($0 extra cost via your existing subscription CLI or local Ollama).\n"
-            "• Ask about the loaded structure or command live edits (polyhedra, site colors, lighting, glow, Bokeh, camera).\n"
+            "Studio Agent ($0 Free options: GitHub Copilot, Ollama, Gemini Key, Groq Key, or ChatGPT Codex).\n"
+            "• Armed with the built-in Studio Skill covering all tabs, materials, polyhedra, bonds, lighting & Bokeh.\n"
             "• Press Ctrl+Z anytime to undo an entire Agent turn."
         )
         chl.addWidget(self.ai_chat_box, 1)
@@ -1660,7 +1692,9 @@ class AtomicStudioQtWindow(QMainWindow):
         if not prov.installed:
             return f"{prov.label} (not found)"
         if prov.authenticated:
-            return f"{prov.label} · Connected"
+            return f"{prov.label} · Ready"
+        if prov.free_tier:
+            return f"{prov.label} · Free OK"
         return prov.label
 
     def _current_ai_provider(self) -> AiProviderInfo | None:
@@ -1671,11 +1705,15 @@ class AtomicStudioQtWindow(QMainWindow):
 
     def _refresh_ai_providers(self, probe_http: bool = False) -> None:
         prev_id = self._current_ai_provider().id if self._current_ai_provider() is not None else ""
-        prev_auth = {p.id: (p.authenticated, p.auth_detail) for p in self._ai_providers}
+        prev_auth = {p.id: (p.authenticated, p.auth_detail, list(p.available_models), p.default_model) for p in self._ai_providers}
         self._ai_providers = discover_ai_providers(probe_ollama_http=probe_http, probe_auth=False)
         for p in self._ai_providers:
             if p.installed and p.id in prev_auth and not p.authenticated:
-                p.authenticated, p.auth_detail = prev_auth[p.id]
+                p.authenticated, p.auth_detail, prev_models, prev_def = prev_auth[p.id]
+                if prev_models:
+                    p.available_models = prev_models
+                if prev_def:
+                    p.default_model = prev_def
 
         self.combo_ai_provider.blockSignals(True)
         self.combo_ai_provider.clear()
@@ -1710,11 +1748,19 @@ class AtomicStudioQtWindow(QMainWindow):
         self._ai_auth_probed_once = True
         self._ai_auth_seq += 1
         seq = self._ai_auth_seq
-        provs_snap = list(self._ai_providers)
+        provs_snap = [
+            _dc_replace(p, available_models=list(p.available_models), login_cmd=list(p.login_cmd))
+            for p in self._ai_providers
+        ]
 
         def worker() -> None:
             res = probe_providers_auth(provs_snap)
-            self._bridge.ai_auth_done.emit(seq, res)
+            payload = {
+                p.id: (res[p.id][0], res[p.id][1], list(p.available_models), p.default_model)
+                for p in provs_snap
+                if p.id in res
+            }
+            self._bridge.ai_auth_done.emit(seq, payload)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1727,18 +1773,26 @@ class AtomicStudioQtWindow(QMainWindow):
         self.combo_ai_provider.blockSignals(True)
         for idx, prov in enumerate(self._ai_providers):
             if prov.id in results_obj:
-                ok, detail = results_obj[prov.id]
+                val = results_obj[prov.id]
+                if isinstance(val, (tuple, list)) and len(val) >= 4:
+                    ok, detail, mods, def_m = val[0], val[1], val[2], val[3]
+                    if isinstance(mods, list) and mods:
+                        prov.available_models = [str(m) for m in mods]
+                    if def_m:
+                        prov.default_model = str(def_m)
+                else:
+                    ok, detail = val[0], val[1]
                 prov.authenticated = bool(ok)
                 prov.auth_detail = str(detail or "")
             self.combo_ai_provider.setItemText(idx, self._format_ai_provider_item(prov))
             if prov.authenticated and first_auth < 0:
                 first_auth = idx
-        if first_auth >= 0 and cur_before is not None and not cur_before.installed:
+        if first_auth >= 0 and cur_before is not None and (not cur_before.installed or not cur_before.authenticated):
             self.combo_ai_provider.setCurrentIndex(first_auth)
         self.combo_ai_provider.blockSignals(False)
 
         if self._ai_watching_provider_id and self._ai_watching_provider_id in results_obj:
-            watched_ok, _ = results_obj[self._ai_watching_provider_id]
+            watched_ok = bool(results_obj[self._ai_watching_provider_id][0])
             if watched_ok:
                 watched_label = next(
                     (p.label for p in self._ai_providers if p.id == self._ai_watching_provider_id),
@@ -1747,26 +1801,43 @@ class AtomicStudioQtWindow(QMainWindow):
                 self._ai_login_watch_id += 1
                 self._ai_watching_provider_id = ""
                 if hasattr(self, "ai_chat_box"):
-                    self.ai_chat_box.appendPlainText(f"[System] Signed in to {watched_label} — ready!")
+                    self.ai_chat_box.appendPlainText(f"[System] Ready with {watched_label}!")
                 self.lbl_status.setText(f"Connected: {watched_label}")
         elif cur_id_before:
-            # Keep active item synced
-            for idx, prov in enumerate(self._ai_providers):
-                if prov.id == cur_id_before:
-                    self.combo_ai_provider.setCurrentIndex(idx)
-                    break
+            # Keep previously active item if it is already installed & authenticated
+            if cur_before is not None and cur_before.authenticated:
+                for idx, prov in enumerate(self._ai_providers):
+                    if prov.id == cur_id_before:
+                        self.combo_ai_provider.setCurrentIndex(idx)
+                        break
 
         self._on_ai_provider_changed()
 
     def _on_ai_provider_changed(self, *_args: Any) -> None:
         prov = self._current_ai_provider()
+        if hasattr(self, "combo_ai_model"):
+            prev_model = self.combo_ai_model.currentText().strip()
+            self.combo_ai_model.blockSignals(True)
+            self.combo_ai_model.clear()
+            if prov is not None:
+                models = list(prov.available_models) or ([prov.default_model] if prov.default_model else ["auto"])
+                for m in models:
+                    self.combo_ai_model.addItem(m)
+                if prev_model and prev_model in models:
+                    self.combo_ai_model.setCurrentText(prev_model)
+                elif prov.default_model and prov.default_model in models:
+                    self.combo_ai_model.setCurrentText(prov.default_model)
+            self.combo_ai_model.blockSignals(False)
+
         if prov is None:
             self.lbl_ai_status.setStyleSheet("")
             self.lbl_ai_status.setText("No backend configured.")
             self.btn_ai_login.show()
             self.btn_ai_login.setEnabled(False)
+            self.btn_ai_key.hide()
             return
         if not prov.installed:
+            self.btn_ai_key.hide()
             self.btn_ai_login.show()
             self.btn_ai_login.setEnabled(False)
             self.btn_ai_login.setText("Sign In")
@@ -1774,19 +1845,31 @@ class AtomicStudioQtWindow(QMainWindow):
             self.lbl_ai_status.setText(prov.install_hint)
         elif prov.authenticated:
             self.btn_ai_login.hide()
-            detail = prov.auth_detail or "Signed in"
+            self.btn_ai_key.setVisible(prov.auth_kind in ("api_key", "hybrid"))
+            detail = prov.auth_detail or "Ready"
+            badge = "Free / $0" if prov.free_tier else "Paid plan"
             vision = " · Vision ON" if prov.supports_image else ""
             self.lbl_ai_status.setStyleSheet("color: #34D399; font-size: 8.5pt;")
-            self.lbl_ai_status.setText(f"● {detail} ($0 extra API cost{vision})")
+            self.lbl_ai_status.setText(f"● {detail} ({badge}{vision})")
         else:
+            self.btn_ai_key.hide()
             self.btn_ai_login.show()
             self.btn_ai_login.setEnabled(True)
-            self.btn_ai_login.setText("Models" if prov.id == "ollama" else "Sign In")
+            if prov.auth_kind == "api_key" or (prov.auth_kind == "hybrid" and not prov.executable):
+                self.btn_ai_login.setText("Free Key")
+            elif prov.auth_kind == "hybrid" and prov.executable:
+                self.btn_ai_login.setText("Key / Login")
+            elif prov.id == "ollama":
+                self.btn_ai_login.setText("Models")
+            else:
+                self.btn_ai_login.setText("Sign In")
             self.lbl_ai_status.setStyleSheet("")
             if prov.id == "ollama":
                 self.lbl_ai_status.setText(prov.auth_detail or prov.install_hint)
+            elif prov.free_tier:
+                self.lbl_ai_status.setText("Free account supported ($0) — click button above to connect.")
             else:
-                self.lbl_ai_status.setText("Sign in once with your existing subscription ($0 extra API billing).")
+                self.lbl_ai_status.setText("Requires paid Claude Pro / Max CLI subscription.")
 
     def _start_ai_login_watch(self, provider: AiProviderInfo) -> None:
         self._ai_login_watch_id += 1
@@ -1808,9 +1891,88 @@ class AtomicStudioQtWindow(QMainWindow):
 
         threading.Thread(target=watcher, daemon=True).start()
 
+    def _prompt_free_api_key_dialog(self, prov: AiProviderInfo) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{prov.label} — Free Setup ($0)")
+        dlg.resize(460, 220)
+        v = QVBoxLayout(dlg)
+        v.setSpacing(8)
+        info = QLabel(
+            f"Create a 100% free key (no credit card required) at:\n{prov.key_url}\n"
+            "Keys are stored only locally in ~/.atomic_blender/ai_keys.json."
+        )
+        info.setWordWrap(True)
+        v.addWidget(info)
+
+        btn_row1 = QHBoxLayout()
+        btn_open = QPushButton("1. Open Free Key Page in Browser")
+        btn_open.clicked.connect(lambda: webbrowser.open(prov.key_url))
+        btn_row1.addWidget(btn_open)
+        if prov.auth_kind == "hybrid" and prov.executable:
+            btn_cli = QPushButton("Or Sign In via CLI")
+            btn_cli.clicked.connect(lambda: (launch_provider_login(prov), self._start_ai_login_watch(prov), dlg.accept()))
+            btn_row1.addWidget(btn_cli)
+        v.addLayout(btn_row1)
+
+        entry = QLineEdit()
+        entry.setEchoMode(QLineEdit.EchoMode.Password)
+        entry.setPlaceholderText("Paste your free API key here...")
+        existing = load_saved_ai_keys().get(prov.id, "")
+        if existing:
+            entry.setText(existing)
+        v.addWidget(entry)
+
+        btn_row2 = QHBoxLayout()
+        btn_save = QPushButton("Save Free Key")
+        btn_save.setObjectName("PrimaryButton")
+        btn_clear = QPushButton("Clear")
+        btn_cancel = QPushButton("Cancel")
+
+        def _do_save() -> None:
+            save_ai_key(prov.id, entry.text().strip())
+            dlg.accept()
+            self._probe_ai_auth_async()
+
+        def _do_clear() -> None:
+            save_ai_key(prov.id, "")
+            dlg.accept()
+            self._probe_ai_auth_async()
+
+        btn_save.clicked.connect(_do_save)
+        btn_clear.clicked.connect(_do_clear)
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_row2.addWidget(btn_clear)
+        btn_row2.addStretch(1)
+        btn_row2.addWidget(btn_cancel)
+        btn_row2.addWidget(btn_save)
+        v.addLayout(btn_row2)
+        dlg.exec()
+
+    def _on_ai_key_clicked(self) -> None:
+        prov = self._current_ai_provider()
+        if prov is not None and prov.key_url:
+            self._prompt_free_api_key_dialog(prov)
+
+    def _show_agent_skill_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Studio Agent Skill (SKILL.md)")
+        dlg.resize(680, 520)
+        v = QVBoxLayout(dlg)
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        txt.setPlainText(load_studio_agent_skill())
+        v.addWidget(txt, 1)
+        btn_ok = QPushButton("Close")
+        btn_ok.clicked.connect(dlg.accept)
+        v.addWidget(btn_ok, alignment=Qt.AlignmentFlag.AlignRight)
+        dlg.exec()
+
     def _on_ai_login_clicked(self) -> None:
         prov = self._current_ai_provider()
         if prov is None:
+            return
+        if prov.auth_kind in ("api_key", "hybrid") and prov.key_url:
+            self._prompt_free_api_key_dialog(prov)
             return
         if not prov.installed:
             QMessageBox.information(self, "Agent Subscription Setup", prov.install_hint)
@@ -1926,7 +2088,8 @@ class AtomicStudioQtWindow(QMainWindow):
         self._ai_busy = True
         self.btn_ai_send.setEnabled(False)
         self.btn_ai_send.setText("...")
-        self.lbl_status.setText(f"Asking {prov.id} (0 extra billing)...")
+        chosen_model = self.combo_ai_model.currentText().strip() if hasattr(self, "combo_ai_model") else ""
+        self.lbl_status.setText(f"Asking {prov.id} ({chosen_model or 'auto'})...")
 
         def worker() -> None:
             reply, actions, err = run_ai_copilot_turn(
@@ -1934,6 +2097,7 @@ class AtomicStudioQtWindow(QMainWindow):
                 full_prompt,
                 image_path=img_path,
                 cwd=str(Path.cwd()),
+                model=chosen_model or None,
             )
             self._bridge.ai_done.emit(seq, reply, actions, err)
 
@@ -2001,6 +2165,8 @@ class AtomicStudioQtWindow(QMainWindow):
         need_sync_lights = False
         need_sync_dof = False
         pending_render = False
+        pending_top_side = False
+        pending_copy = False
         spotlight_alphas: list[float] | None = None
         post_orbit: tuple[float, float] | None = None
         post_pan: tuple[float, float] | None = None
@@ -2063,6 +2229,35 @@ class AtomicStudioQtWindow(QMainWindow):
                     return applied + 1
                 if kind == "render_high_res":
                     pending_render = True
+                    applied += 1
+                    continue
+                if kind == "render_top_side":
+                    pending_top_side = True
+                    applied += 1
+                    continue
+                if kind == "copy_image":
+                    pending_copy = True
+                    applied += 1
+                    continue
+                if kind == "step_trajectory":
+                    if self._trajectory_frames:
+                        raw_f = act.get("frame", "next")
+                        n_f = len(self._trajectory_frames)
+                        cur_f = self._trajectory_index
+                        if str(raw_f).lower() == "first":
+                            tgt = 0
+                        elif str(raw_f).lower() == "last":
+                            tgt = n_f - 1
+                        elif str(raw_f).lower() == "next":
+                            tgt = min(n_f - 1, cur_f + 1)
+                        elif str(raw_f).lower() == "prev":
+                            tgt = max(0, cur_f - 1)
+                        else:
+                            tgt = max(0, min(n_f - 1, int(raw_f)))
+                        for w in widgets:
+                            w.blockSignals(False)
+                        self.slider_frame.setValue(tgt)
+                        return applied + 1
                     applied += 1
                     continue
 
@@ -2308,6 +2503,28 @@ class AtomicStudioQtWindow(QMainWindow):
                         self._schedule_inspect()
                     applied += 1
 
+                elif kind == "set_material":
+                    mat_ov = self._ai_style_overrides.setdefault("material", {})
+                    for mk in ("roughness", "metallic", "specular", "coat_weight", "subsurface_weight", "ao_factor", "metal", "nonmetal"):
+                        if mk in act:
+                            mat_ov[mk] = copy.deepcopy(act[mk])
+                            need_rebuild = True
+                    applied += 1
+
+                elif kind == "set_lighting":
+                    lt_ov = self._ai_style_overrides.setdefault("lighting", {})
+                    for lk in ("background_strength", "background_color", "extra_lights", "sun", "fill", "rim"):
+                        if lk in act:
+                            lt_ov[lk] = copy.deepcopy(act[lk])
+                            need_rebuild = True
+                    for shortcut_k, target_light in (("sun_energy", "sun"), ("fill_energy", "fill"), ("rim_energy", "rim")):
+                        if shortcut_k in act:
+                            sub = lt_ov.setdefault(target_light, {})
+                            if isinstance(sub, dict):
+                                sub["energy"] = float(act[shortcut_k])
+                            need_rebuild = True
+                    applied += 1
+
                 elif kind == "set_render_settings":
                     if "style" in act:
                         self._select_style_value(str(act["style"]))
@@ -2365,7 +2582,11 @@ class AtomicStudioQtWindow(QMainWindow):
             self._record_history_snapshot()
             self._request_blender_preview()
 
-        if pending_render and self._structure_cache is not None:
+        if pending_copy and self._vp_scene is not None:
+            self._on_copy_image()
+        if pending_top_side and self._structure_cache is not None:
+            self._on_render_top_side_panel()
+        elif pending_render and self._structure_cache is not None:
             self._on_render()
         return applied
 

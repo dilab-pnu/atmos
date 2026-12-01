@@ -130,6 +130,20 @@ class TestCoreModules(unittest.TestCase):
         self.assertEqual(plain_reply, "This structure has 12 atoms in C2/m symmetry.")
         self.assertEqual(plain_acts, [])
 
+        skill_txt = core.load_studio_agent_skill()
+        self.assertIn("set_polyhedra", skill_txt)
+        self.assertIn("set_light_source", skill_txt)
+        self.assertIn("set_material", skill_txt)
+        self.assertIn("set_lighting", skill_txt)
+
+        think_wrapped = (
+            "<think>\nLet's reason with {internal} braces...\n</think>\n"
+            'Prose {ignored}\n{"reply": "Cleaned!", "actions": [{"action": "set_material", "roughness": 0.2,},],}'
+        )
+        reply3, acts3 = core.parse_ai_response(think_wrapped)
+        self.assertEqual(reply3, "Cleaned!")
+        self.assertEqual(acts3, [{"action": "set_material", "roughness": 0.2}])
+
         prompt = core.build_ai_prompt(
             "Highlight Li_4h blue",
             {"atom_count": 4, "unique_site_labels": ["Li_4h"]},
@@ -138,15 +152,37 @@ class TestCoreModules(unittest.TestCase):
         self.assertIn("Highlight Li_4h blue", prompt)
         self.assertIn("Li_4h", prompt)
         self.assertIn("USER: Hello", prompt)
+        self.assertIn("Domain Publication Recipes", prompt)
 
         providers = core.discover_ai_providers(probe_ollama_http=False)
-        self.assertEqual([p.id for p in providers], ["codex", "claude", "copilot", "gemini", "ollama"])
+        self.assertEqual([p.id for p in providers], ["copilot", "ollama", "codex", "gemini", "groq", "claude"])
+        free_map = {p.id: p.free_tier for p in providers}
+        self.assertEqual(
+            free_map,
+            {"copilot": True, "ollama": True, "codex": True, "gemini": True, "groq": True, "claude": False},
+        )
         claude_p = next(p for p in providers if p.id == "claude")
         self.assertEqual(claude_p.login_cmd[1:], ["auth", "login"])
 
     def test_ai_provider_auth_status_checks(self) -> None:
+        import tempfile
         from types import SimpleNamespace
         from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            with mock.patch("pathlib.Path.home", return_value=fake_home):
+                self.assertEqual(core.load_saved_ai_keys(), {})
+                core.save_ai_key("gemini", "AIzaFakeKey123")
+                core.save_ai_key("groq", "gsk_FakeKey456")
+                self.assertEqual(core.load_saved_ai_keys(), {"gemini": "AIzaFakeKey123", "groq": "gsk_FakeKey456"})
+                with mock.patch.dict("os.environ", {}, clear=False):
+                    gem_p = core.AiProviderInfo(id="gemini", label="Gemini", installed=True, auth_kind="hybrid")
+                    groq_p = core.AiProviderInfo(id="groq", label="Groq", installed=True, auth_kind="api_key")
+                    self.assertTrue(core.check_provider_auth(gem_p)[0])
+                    self.assertTrue(core.check_provider_auth(groq_p)[0])
+                core.save_ai_key("gemini", "")
+                self.assertEqual(core.load_saved_ai_keys(), {"groq": "gsk_FakeKey456"})
 
         codex_p = core.AiProviderInfo(id="codex", label="Codex", executable="codex", installed=True)
         with mock.patch("atomic_blender.core.ai_copilot.subprocess.run") as m_run:

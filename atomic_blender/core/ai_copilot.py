@@ -15,14 +15,18 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
+import urllib.error
 import urllib.request
+
+
+_SKILL_CACHE: str | None = None
 
 
 @dataclass
 class AiProviderInfo:
-    """Discovered local subscription CLI or local Ollama AI backend."""
+    """Discovered local subscription CLI, free cloud key backend, or local Ollama backend."""
 
-    id: str  # "codex" | "claude" | "copilot" | "gemini" | "ollama"
+    id: str  # "copilot" | "ollama" | "codex" | "gemini" | "groq" | "claude"
     label: str
     executable: str = ""
     installed: bool = False
@@ -32,6 +36,54 @@ class AiProviderInfo:
     default_model: str = ""
     authenticated: bool = False
     auth_detail: str = ""
+    free_tier: bool = True
+    auth_kind: str = "cli"  # "cli" | "api_key" | "hybrid" | "local"
+    key_url: str = ""
+    available_models: list[str] = field(default_factory=list)
+
+
+def _ai_keys_file() -> Path:
+    return Path.home() / ".atomic_blender" / "ai_keys.json"
+
+
+def load_saved_ai_keys() -> dict[str, str]:
+    """Load user-saved free-tier API keys from ``~/.atomic_blender/ai_keys.json``."""
+    kf = _ai_keys_file()
+    if not kf.is_file():
+        return {}
+    try:
+        raw = json.loads(kf.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(v or "").strip()}
+    except Exception:
+        pass
+    return {}
+
+
+def save_ai_key(provider_id: str, api_key: str) -> None:
+    """Persist (or remove when blank) a provider's free API key locally under ``~/.atomic_blender``."""
+    pid = str(provider_id or "").strip().lower()
+    if not pid:
+        return
+    keys = load_saved_ai_keys()
+    val = str(api_key or "").strip()
+    if val:
+        keys[pid] = val
+    else:
+        keys.pop(pid, None)
+    kf = _ai_keys_file()
+    kf.parent.mkdir(parents=True, exist_ok=True)
+    kf.write_text(json.dumps(keys, indent=2), encoding="utf-8")
+
+
+def _resolve_provider_api_key(provider_id: str) -> str:
+    pid = str(provider_id or "").strip().lower()
+    if pid == "gemini":
+        env_key = os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("GOOGLE_API_KEY", "").strip()
+        return env_key or load_saved_ai_keys().get("gemini", "")
+    if pid == "groq":
+        return os.environ.get("GROQ_API_KEY", "").strip() or load_saved_ai_keys().get("groq", "")
+    return load_saved_ai_keys().get(pid, "")
 
 
 def _subprocess_no_window_kwargs() -> dict[str, int]:
@@ -52,24 +104,44 @@ def _latest_glob_match(patterns: list[str]) -> str:
     return str(matches[0])
 
 
-def _probe_ollama_model(timeout_s: float = 0.35) -> tuple[bool, str]:
+def _pick_fast_ollama_default(models: list[str]) -> str:
+    if not models:
+        return ""
+    heavy_tokens = ("27b", "32b", "70b", "72b", "110b")
+    for name in models:
+        low = name.lower()
+        if not any(tok in low for tok in heavy_tokens):
+            return name
+    return models[0]
+
+
+def _probe_ollama_models(timeout_s: float = 0.45) -> tuple[bool, list[str]]:
     try:
         req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             if getattr(resp, "status", 200) != 200:
-                return False, ""
+                return False, []
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         models = data.get("models", [])
-        if isinstance(models, list) and models:
-            first_name = str(models[0].get("name", "")).strip()
-            return True, first_name
-        return True, ""
+        names: list[str] = []
+        if isinstance(models, list):
+            for item in models:
+                if isinstance(item, dict):
+                    nm = str(item.get("name", "")).strip()
+                    if nm and nm not in names:
+                        names.append(nm)
+        return True, names
     except Exception:
-        return False, ""
+        return False, []
+
+
+def _probe_ollama_model(timeout_s: float = 0.35) -> tuple[bool, str]:
+    live, names = _probe_ollama_models(timeout_s=timeout_s)
+    return live, _pick_fast_ollama_default(names)
 
 
 def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tuple[bool, str]:
-    """Check whether an installed subscription CLI or local Ollama backend is signed in / ready."""
+    """Check whether a CLI subscription, free API key, or local Ollama backend is ready."""
     if not provider.installed:
         return False, ""
 
@@ -139,20 +211,52 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
             return False, "Sign in if prompted"
 
         if pid == "gemini":
-            if os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("GOOGLE_API_KEY", "").strip():
-                return True, "Signed in (API key)"
-            for fname in ("oauth_creds.json", "google_accounts.json"):
-                fp = Path.home() / ".gemini" / fname
-                if fp.is_file() and fp.stat().st_size > 20:
-                    return True, "Signed in (Google)"
-            return False, "Not signed in"
+            if _resolve_provider_api_key("gemini"):
+                return True, "Free AI Studio Key active"
+            if exe:
+                for fname in ("oauth_creds.json", "google_accounts.json"):
+                    fp = Path.home() / ".gemini" / fname
+                    if fp.is_file() and fp.stat().st_size > 20:
+                        return True, "Signed in (Google CLI)"
+            return False, "Free ($0) — click 'Free Key' or Sign In"
+
+        if pid == "groq":
+            if _resolve_provider_api_key("groq"):
+                return True, "Free Groq Key active"
+            return False, "Free ($0) — click 'Free Key' (no card needed)"
 
         if pid == "ollama":
-            live, model = _probe_ollama_model(timeout_s=min(1.2, timeout_s))
-            if live and model:
-                return True, f"Ready ({model})"
+            live, models = _probe_ollama_models(timeout_s=min(1.2, timeout_s))
+            if not models and exe and not exe.startswith("http"):
+                try:
+                    proc = subprocess.run(
+                        [exe, "list"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=min(3.0, timeout_s),
+                        **_subprocess_no_window_kwargs(),
+                    )
+                    if proc.returncode == 0:
+                        parsed = [
+                            line.split()[0].strip()
+                            for line in (proc.stdout or "").splitlines()[1:]
+                            if line.strip() and not line.strip().startswith("NAME")
+                        ]
+                        if parsed:
+                            live = True
+                            models = parsed
+                except Exception:
+                    pass
+            if models:
+                provider.available_models = list(models)
+                best = _pick_fast_ollama_default(models)
+                if best and (not provider.default_model or provider.default_model not in models):
+                    provider.default_model = best
+                return True, f"Ready ({len(models)} local model{'s' if len(models) != 1 else ''})"
             if live:
-                return False, "Pull a model (e.g. ollama pull llama3.2)"
+                return False, "Pull a model (e.g. ollama pull qwen2.5:7b)"
             return False, "Ollama server offline"
     except Exception:
         return False, "Status unavailable"
@@ -166,7 +270,7 @@ def probe_providers_auth(providers: list[AiProviderInfo], timeout_s: float = 4.0
     if not installed_list:
         return {}
     out: dict[str, tuple[bool, str]] = {}
-    with ThreadPoolExecutor(max_workers=min(5, len(installed_list))) as pool:
+    with ThreadPoolExecutor(max_workers=min(6, len(installed_list))) as pool:
         futs = {pool.submit(check_provider_auth, p, timeout_s): p.id for p in installed_list}
         for fut, pid in futs.items():
             try:
@@ -177,7 +281,7 @@ def probe_providers_auth(providers: list[AiProviderInfo], timeout_s: float = 4.0
 
 
 def discover_ai_providers(probe_ollama_http: bool = True, probe_auth: bool = False) -> list[AiProviderInfo]:
-    """Detect user-installed subscription AI CLIs and local Ollama without network API keys."""
+    """Detect free-tier, local GPU, and subscription AI backends without mandatory per-token billing."""
     local_app = os.environ.get("LOCALAPPDATA", "")
     app_data = os.environ.get("APPDATA", "")
     home = str(Path.home())
@@ -206,54 +310,93 @@ def discover_ai_providers(probe_ollama_http: bool = True, probe_auth: bool = Fal
         os.path.join(local_app, "Programs", "Ollama", "ollama.exe") if local_app else "",
         os.path.join(home, ".local", "bin", "ollama*"),
     ])
-    ollama_live, ollama_model = _probe_ollama_model() if probe_ollama_http else (False, "")
+    ollama_live, ollama_models = _probe_ollama_models() if probe_ollama_http else (False, [])
+    ollama_default = _pick_fast_ollama_default(ollama_models) or "qwen3.5:9b"
 
     providers = [
         AiProviderInfo(
-            id="codex",
-            label="ChatGPT Plus / Pro (Codex)",
-            executable=codex_exe,
-            installed=bool(codex_exe),
-            supports_image=True,
-            login_cmd=[codex_exe or "codex", "login"],
-            install_hint="Install ChatGPT Codex or npm i -g @openai/codex, then click Sign In.",
-        ),
-        AiProviderInfo(
-            id="claude",
-            label="Claude Pro / Max (Claude)",
-            executable=claude_exe,
-            installed=bool(claude_exe),
-            supports_image=False,
-            login_cmd=[claude_exe or "claude", "auth", "login"],
-            install_hint="Install Claude Code CLI and run 'claude auth login' with your Claude Pro account.",
-        ),
-        AiProviderInfo(
             id="copilot",
-            label="GitHub Copilot (CLI)",
+            label="GitHub Copilot · Free / Pro (CLI)",
             executable=copilot_exe,
             installed=bool(copilot_exe),
-            supports_image=False,
+            supports_image=True,
             login_cmd=[copilot_exe or "copilot", "login"],
-            install_hint="Install GitHub Copilot CLI (free with GitHub Education) and click Sign In.",
-        ),
-        AiProviderInfo(
-            id="gemini",
-            label="Google Gemini (CLI)",
-            executable=gemini_exe,
-            installed=bool(gemini_exe),
-            supports_image=False,
-            login_cmd=[gemini_exe or "gemini"],
-            install_hint="Install npm i -g @google/gemini-cli and sign in with a Google account.",
+            install_hint="Install GitHub Copilot CLI (free monthly credits / GitHub Education Pro) and click Sign In.",
+            default_model="auto",
+            free_tier=True,
+            auth_kind="cli",
+            available_models=["auto", "gpt-4.1", "gpt-5-mini", "claude-sonnet-4.5"],
         ),
         AiProviderInfo(
             id="ollama",
-            label="Ollama (Local GPU)",
+            label="Ollama · Local GPU (100% Free)",
             executable=ollama_exe or ("http://127.0.0.1:11434" if ollama_live else ""),
             installed=bool(ollama_exe or ollama_live),
             supports_image=False,
             login_cmd=[ollama_exe or "ollama", "list"],
             install_hint="Install Ollama (ollama.com) and pull a model (e.g. ollama pull qwen2.5:7b).",
-            default_model=ollama_model or "llama3.2",
+            default_model=ollama_default,
+            free_tier=True,
+            auth_kind="local",
+            available_models=ollama_models or ["qwen3.5:9b", "llama3.2"],
+        ),
+        AiProviderInfo(
+            id="codex",
+            label="ChatGPT · Free / Plus / Pro (Codex)",
+            executable=codex_exe,
+            installed=bool(codex_exe),
+            supports_image=True,
+            login_cmd=[codex_exe or "codex", "login"],
+            install_hint="Install ChatGPT Codex or npm i -g @openai/codex, then click Sign In.",
+            default_model="auto",
+            free_tier=True,
+            auth_kind="cli",
+            available_models=["auto", "gpt-5-codex-mini", "o4-mini"],
+        ),
+        AiProviderInfo(
+            id="gemini",
+            label="Google Gemini · Free Tier (Key / CLI)",
+            executable=gemini_exe,
+            installed=True,
+            supports_image=True,
+            login_cmd=[gemini_exe] if gemini_exe else [],
+            install_hint="Create a free Google AI Studio key (no credit card needed) or install @google/gemini-cli.",
+            default_model="gemini-2.5-flash",
+            free_tier=True,
+            auth_kind="hybrid",
+            key_url="https://aistudio.google.com/apikey",
+            available_models=["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
+        ),
+        AiProviderInfo(
+            id="groq",
+            label="Groq · Free Cloud (Llama 3.3 / Qwen)",
+            executable="https://api.groq.com",
+            installed=True,
+            supports_image=True,
+            login_cmd=[],
+            install_hint="Create a free Groq key at console.groq.com/keys (no credit card required).",
+            default_model="llama-3.3-70b-versatile",
+            free_tier=True,
+            auth_kind="api_key",
+            key_url="https://console.groq.com/keys",
+            available_models=[
+                "llama-3.3-70b-versatile",
+                "meta-llama/llama-4-scout-17b-16e-instruct",
+                "qwen/qwen3-32b",
+            ],
+        ),
+        AiProviderInfo(
+            id="claude",
+            label="Claude · Pro / Max (CLI, Paid)",
+            executable=claude_exe,
+            installed=bool(claude_exe),
+            supports_image=False,
+            login_cmd=[claude_exe or "claude", "auth", "login"],
+            install_hint="Install Claude Code CLI and run 'claude auth login' with a Claude Pro / Max account.",
+            default_model="auto",
+            free_tier=False,
+            auth_kind="cli",
+            available_models=["auto", "sonnet", "haiku"],
         ),
     ]
     if probe_auth:
@@ -278,7 +421,7 @@ def launch_provider_login(provider: AiProviderInfo) -> bool:
     return True
 
 
-_ACTION_SCHEMA_TEXT = """You are the AI Studio Assistant built inside Atomic Blender Studio.
+_FALLBACK_SKILL_TEXT = """You are the Studio Agent built inside Atomic Blender Studio.
 Respond ONLY with a single JSON object (no extra text outside the JSON):
 {"reply": "<concise helpful explanation in the user's language>", "actions": [<0 or more action objects>]}
 
@@ -292,11 +435,36 @@ Allowed action objects:
 7. {"action": "set_light_source", "clear": bool, "elements": ["Co"], "sites": ["Co_1"], "indices": [0], "use_selected": bool, "color": "#RRGGBB"|"auto", "power": 0.2..3.0, "halo": 0.0..2.5}
 8. {"action": "set_dof", "enabled": bool, "focus_selected": bool, "focus_elements": ["Co"], "focus_offset": -30.0..30.0, "blur": 0.05..2.0}
 9. {"action": "set_camera", "preset": "iso"|"side-oblique"|"a"|"b"|"c"|"a*"|"b*"|"c*", "orbit_deg": [yaw, pitch], "pan": [dx, dy], "zoom": float_factor, "fit": bool, "replicate": [nx, ny, nz], "crop_z": "none"|"auto"|"bot,top"}
-10. {"action": "set_render_settings", "style": "default"|"studio"|"matte"|"ball_and_stick", "resolution": "nature_1col"|"nature_2col"|"acs_1col"|"acs_2col"|"1400x1400"|"1920x1080", "samples": int, "view_transform": "AgX"|"Filmic", "look": str, "exposure": float}
-11. {"action": "load_sample", "sample": "cu_bulk"|"water_box"|"co_pt111"}
-12. {"action": "undo"} / {"action": "redo"} / {"action": "render_high_res"}
+10. {"action": "set_material", "roughness": float, "metallic": float, "specular": float, "coat_weight": float, "subsurface_weight": float, "ao_factor": float}
+11. {"action": "set_lighting", "sun_energy": float, "fill_energy": float, "rim_energy": float, "background_strength": float, "background_color": [r,g,b], "extra_lights": list}
+12. {"action": "set_render_settings", "style": "default"|"studio"|"matte"|"ball_and_stick", "resolution": "nature_1col"|"nature_2col"|"acs_1col"|"acs_2col"|"1400x1400"|"1920x1080", "samples": int, "view_transform": "AgX"|"Filmic", "look": str, "exposure": float}
+13. {"action": "step_trajectory", "frame": "first"|"last"|"next"|"prev"|int}
+14. {"action": "load_sample", "sample": "cu_bulk"|"water_box"|"co_pt111"}
+15. {"action": "undo"} / {"action": "redo"} / {"action": "copy_image"} / {"action": "render_high_res"} / {"action": "render_top_side"}"""
 
-Only include keys relevant to the user's request. If the user is only asking a question, return "actions": []."""
+
+def load_studio_agent_skill() -> str:
+    """Load the bundled Studio Agent SKILL.md manual (cached after first read)."""
+    global _SKILL_CACHE
+    if _SKILL_CACHE is not None:
+        return _SKILL_CACHE
+    candidates = [
+        Path(__file__).resolve().parent.parent / "skills" / "studio-agent" / "SKILL.md",
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.insert(0, Path(meipass) / "atomic_blender" / "skills" / "studio-agent" / "SKILL.md")
+    for p in candidates:
+        if p.is_file():
+            try:
+                txt = p.read_text(encoding="utf-8").strip()
+                if txt:
+                    _SKILL_CACHE = txt
+                    return txt
+            except Exception:
+                pass
+    _SKILL_CACHE = _FALLBACK_SKILL_TEXT
+    return _SKILL_CACHE
 
 
 def build_ai_prompt(
@@ -304,8 +472,8 @@ def build_ai_prompt(
     scene_context: dict[str, Any],
     history: list[tuple[str, str]] | None = None,
 ) -> str:
-    """Assemble prompt containing safe action schema, live scene context, and conversation history."""
-    parts: list[str] = [_ACTION_SCHEMA_TEXT, "", "CURRENT STUDIO STATE (JSON):", json.dumps(scene_context, ensure_ascii=False)]
+    """Assemble prompt containing the Studio Agent skill, live scene context, and conversation history."""
+    parts: list[str] = [load_studio_agent_skill(), "", "CURRENT STUDIO STATE (JSON):", json.dumps(scene_context, ensure_ascii=False)]
     if history:
         parts.append("")
         parts.append("RECENT CONVERSATION:")
@@ -318,23 +486,34 @@ def build_ai_prompt(
 
 
 def parse_ai_response(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
-    """Extract ``(reply, validated_actions)`` from fenced or plain JSON model output."""
+    """Extract ``(reply, validated_actions)`` from fenced, reasoning-tagged, or plain JSON model output."""
     text = str(raw_text or "").strip()
     if not text:
         return "No response received from AI provider.", []
 
+    # Strip <think>...</think> blocks emitted by reasoning models
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+    if not cleaned:
+        cleaned = text
+
     candidates: list[str] = []
-    for m in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.IGNORECASE):
+    for m in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE):
         candidates.append(m.group(1).strip())
 
-    # Balanced brace scan for top-level JSON object containing "reply" or "actions"
-    start_idx = text.find("{")
-    if start_idx >= 0:
+    # Balanced brace scan across all top-level JSON objects in cleaned text
+    balanced: list[str] = []
+    idx = 0
+    n_len = len(cleaned)
+    while idx < n_len:
+        start_idx = cleaned.find("{", idx)
+        if start_idx < 0:
+            break
         depth = 0
         in_str = False
         esc = False
-        for i in range(start_idx, len(text)):
-            ch = text[i]
+        found_end = -1
+        for i in range(start_idx, n_len):
+            ch = cleaned[i]
             if esc:
                 esc = False
                 continue
@@ -350,33 +529,50 @@ def parse_ai_response(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
                 elif ch == "}":
                     depth -= 1
                     if depth == 0:
-                        candidates.append(text[start_idx : i + 1])
+                        found_end = i
                         break
+        if found_end >= 0:
+            balanced.append(cleaned[start_idx : found_end + 1])
+            idx = found_end + 1
+        else:
+            break
 
-    for cand in candidates:
-        try:
-            obj = json.loads(cand)
-        except Exception:
+    # Prefer fenced matches first, then later balanced objects before earlier prose-braces
+    all_cands = candidates + list(reversed(balanced))
+    parsed_fallback: tuple[str, list[dict[str, Any]]] | None = None
+    for cand in all_cands:
+        obj: Any = None
+        for attempt in (cand, re.sub(r",\s*([}\]])", r"\1", cand)):
+            try:
+                obj = json.loads(attempt)
+                break
+            except Exception:
+                obj = None
+        if not isinstance(obj, dict):
             continue
-        if isinstance(obj, dict):
-            reply = str(obj.get("reply") or obj.get("message") or "").strip()
-            raw_actions = obj.get("actions", [])
-            actions: list[dict[str, Any]] = []
-            if isinstance(raw_actions, list):
-                for item in raw_actions:
-                    if not isinstance(item, dict):
-                        continue
-                    act_name = str(item.get("action") or item.get("type") or item.get("op") or "").strip()
-                    if not act_name:
-                        continue
-                    clean = dict(item)
-                    clean["action"] = act_name
-                    actions.append(clean)
-            if not reply and actions:
-                reply = f"Applied {len(actions)} action(s)."
-            return reply or text, actions
+        reply = str(obj.get("reply") or obj.get("message") or "").strip()
+        raw_actions = obj.get("actions", [])
+        actions: list[dict[str, Any]] = []
+        if isinstance(raw_actions, list):
+            for item in raw_actions:
+                if not isinstance(item, dict):
+                    continue
+                act_name = str(item.get("action") or item.get("type") or item.get("op") or "").strip()
+                if not act_name:
+                    continue
+                clean = dict(item)
+                clean["action"] = act_name
+                actions.append(clean)
+        if not reply and actions:
+            reply = f"Applied {len(actions)} action(s)."
+        if "reply" in obj or "actions" in obj or "message" in obj:
+            return reply or cleaned, actions
+        if parsed_fallback is None:
+            parsed_fallback = (reply or cleaned, actions)
 
-    return text, []
+    if parsed_fallback is not None:
+        return parsed_fallback
+    return cleaned, []
 
 
 def _looks_like_auth_error(text: str) -> bool:
@@ -402,36 +598,145 @@ def run_ai_copilot_turn(
     image_path: str | None = None,
     timeout_s: float = 90.0,
     cwd: str | None = None,
+    model: str | None = None,
 ) -> tuple[str, list[dict[str, Any]], str]:
-    """Execute one non-interactive AI turn via the user's subscription backend.
+    """Execute one non-interactive AI turn via a free-tier, local GPU, or subscription backend.
 
     Returns ``(reply_text, actions_list, error_message)``.
     """
     if not provider.installed:
         return "", [], provider.install_hint or f"{provider.label} is not installed."
 
+    eff_model = str(model or provider.default_model or "").strip()
     work_dir = cwd if (cwd and Path(cwd).is_dir()) else str(Path.home())
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
 
     try:
         if provider.id == "ollama":
-            model_name = provider.default_model or "llama3.2"
+            model_name = eff_model or "llama3.2"
             msg_payload: dict[str, Any] = {"role": "user", "content": prompt}
             if image_path and Path(image_path).is_file():
                 b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
                 msg_payload["images"] = [b64]
-            body = json.dumps({"model": model_name, "messages": [msg_payload], "stream": False}).encode("utf-8")
-            req = urllib.request.Request(
-                "http://127.0.0.1:11434/api/chat",
-                data=body,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            payload_dict: dict[str, Any] = {
+                "model": model_name,
+                "messages": [msg_payload],
+                "stream": False,
+                "think": False,
+                "format": "json",
+            }
+            for attempt in range(2):
+                body = json.dumps(payload_dict).encode("utf-8")
+                req = urllib.request.Request(
+                    "http://127.0.0.1:11434/api/chat",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    break
+                except urllib.error.HTTPError as exc:
+                    if attempt == 0 and exc.code == 400 and "think" in payload_dict:
+                        payload_dict.pop("think", None)
+                        continue
+                    raise
             raw_reply = str(((data.get("message") or {}).get("content")) or data.get("response") or "")
             reply, actions = parse_ai_response(raw_reply)
+            return reply, actions, ""
+
+        if provider.id == "groq":
+            api_key = _resolve_provider_api_key("groq")
+            if not api_key:
+                return "", [], "Click 'Free Key' to paste a free Groq key (console.groq.com/keys)."
+            model_name = eff_model or "llama-3.3-70b-versatile"
+            is_vision_model = any(tok in model_name.lower() for tok in ("scout", "maverick", "vision"))
+            user_content: Any = prompt
+            if is_vision_model and image_path and Path(image_path).is_file():
+                b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+                user_content = [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                ]
+            body = json.dumps(
+                {
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": user_content}],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.2,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/chat/completions",
+                data=body,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            except urllib.error.HTTPError as exc:
+                err_txt = exc.read().decode("utf-8", errors="replace")[:300]
+                if exc.code in (401, 403):
+                    return "", [], "Invalid Groq API key. Click 'Key' to update your free Groq key."
+                return "", [], f"Groq HTTP {exc.code}: {err_txt}"
+            choices = data.get("choices") or []
+            raw_reply = str((((choices[0] if choices else {}).get("message")) or {}).get("content") or "")
+            reply, actions = parse_ai_response(raw_reply)
+            return reply, actions, ""
+
+        if provider.id == "gemini":
+            api_key = _resolve_provider_api_key("gemini")
+            if api_key:
+                model_name = eff_model or "gemini-2.5-flash"
+                parts: list[dict[str, Any]] = [{"text": prompt}]
+                if image_path and Path(image_path).is_file():
+                    b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+                    parts.append({"inline_data": {"mime_type": "image/png", "data": b64}})
+                body = json.dumps(
+                    {
+                        "contents": [{"parts": parts}],
+                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+                    }
+                ).encode("utf-8")
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+                req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                except urllib.error.HTTPError as exc:
+                    err_txt = exc.read().decode("utf-8", errors="replace")[:300]
+                    if exc.code in (400, 401, 403) and "api key" in err_txt.lower():
+                        return "", [], "Invalid Google AI Studio key. Click 'Key' to update your free Gemini key."
+                    return "", [], f"Gemini HTTP {exc.code}: {err_txt}"
+                cands = data.get("candidates") or []
+                c_parts = (((cands[0] if cands else {}).get("content")) or {}).get("parts") or []
+                raw_reply = "".join(str(pt.get("text", "")) for pt in c_parts if isinstance(pt, dict))
+                reply, actions = parse_ai_response(raw_reply)
+                return reply, actions, ""
+
+            exe = provider.executable
+            if not exe:
+                return "", [], "Click 'Free Key' to paste a free Google AI Studio key (aistudio.google.com/apikey)."
+            proc = subprocess.run(
+                [exe, "-p", prompt],
+                cwd=work_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                env=env,
+                **_subprocess_no_window_kwargs(),
+            )
+            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            if _looks_like_auth_error(combined):
+                return "", [], "Not signed in to Gemini CLI. Click 'Free Key' or Sign In with Google."
+            if proc.returncode != 0 and not (proc.stdout or "").strip():
+                return "", [], combined or f"Gemini exited with status {proc.returncode}"
+            reply, actions = parse_ai_response(proc.stdout or combined)
             return reply, actions, ""
 
         exe = provider.executable
@@ -442,36 +747,52 @@ def run_ai_copilot_turn(
             with tempfile.NamedTemporaryFile(prefix="atomic_codex_", suffix=".txt", delete=False) as tf:
                 out_file = tf.name
             try:
-                cmd = [
-                    exe,
-                    "exec",
-                    "--skip-git-repo-check",
-                    "--ephemeral",
-                    "-s",
-                    "read-only",
-                    "-C",
-                    work_dir,
-                    "-o",
-                    out_file,
-                ]
-                if image_path and Path(image_path).is_file():
-                    cmd.extend(["-i", str(Path(image_path).resolve())])
-                cmd.append("-")
-                proc = subprocess.run(
-                    cmd,
-                    input=prompt,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_s,
-                    env=env,
-                    **_subprocess_no_window_kwargs(),
-                )
-                msg = ""
-                if Path(out_file).is_file():
-                    msg = Path(out_file).read_text(encoding="utf-8", errors="replace").strip()
+                def _run_codex(model_override: str) -> tuple[subprocess.CompletedProcess[str], str]:
+                    cmd = [
+                        exe,
+                        "exec",
+                        "--skip-git-repo-check",
+                        "--ephemeral",
+                        "-s",
+                        "read-only",
+                        "-C",
+                        work_dir,
+                        "-o",
+                        out_file,
+                    ]
+                    if model_override and model_override != "auto":
+                        cmd.extend(["-c", f'model="{model_override}"'])
+                    if image_path and Path(image_path).is_file():
+                        cmd.extend(["-i", str(Path(image_path).resolve())])
+                    cmd.append("-")
+                    p_res = subprocess.run(
+                        cmd,
+                        input=prompt,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout_s,
+                        env=env,
+                        **_subprocess_no_window_kwargs(),
+                    )
+                    m_txt = ""
+                    if Path(out_file).is_file():
+                        m_txt = Path(out_file).read_text(encoding="utf-8", errors="replace").strip()
+                    return p_res, m_txt
+
+                proc, msg = _run_codex(eff_model)
                 combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                low_comb = combined.lower()
+                if (
+                    proc.returncode != 0
+                    and not msg
+                    and eff_model in ("", "auto")
+                    and any(tok in low_comb for tok in ("not supported", "does not have access", "model"))
+                    and not _looks_like_auth_error(combined)
+                ):
+                    proc, msg = _run_codex("gpt-5-codex-mini")
+                    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
                 if proc.returncode != 0 and not msg:
                     if _looks_like_auth_error(combined):
                         return "", [], "Not signed in to Codex CLI. Click 'Sign In' to log in with your ChatGPT account."
@@ -489,8 +810,11 @@ def run_ai_copilot_turn(
                     pass
 
         if provider.id == "claude":
+            cmd = [exe, "-p"]
+            if eff_model and eff_model != "auto":
+                cmd.extend(["--model", eff_model])
             proc = subprocess.run(
-                [exe, "-p"],
+                cmd,
                 input=prompt,
                 cwd=work_dir,
                 capture_output=True,
@@ -503,16 +827,27 @@ def run_ai_copilot_turn(
             )
             combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
             if _looks_like_auth_error(combined):
-                return "", [], "Not signed in to Claude CLI. Click 'Sign In' to run 'claude login' with your Claude Pro subscription."
+                return "", [], "Not signed in to Claude CLI. Click 'Sign In' to run 'claude auth login' with your Claude Pro subscription."
             if proc.returncode != 0 and not (proc.stdout or "").strip():
                 return "", [], combined or f"Claude exited with status {proc.returncode}"
             reply, actions = parse_ai_response(proc.stdout or combined)
             return reply, actions, ""
 
         if provider.id == "copilot":
-            cmd = [exe, "-p", prompt]
-            if len(prompt) > 6500:
-                cmd = [exe, "-p", prompt[:6500]]
+            trimmed = prompt if len(prompt) <= 6500 else prompt[:6500]
+            cmd = [
+                exe,
+                "--disable-builtin-mcps",
+                "--no-custom-instructions",
+                "--no-ask-user",
+            ]
+            if eff_model and eff_model != "auto":
+                cmd.extend(["--model", eff_model])
+            else:
+                cmd.extend(["--model", "auto"])
+            if image_path and Path(image_path).is_file():
+                cmd.extend(["--attachment", str(Path(image_path).resolve())])
+            cmd.extend(["-p", trimmed])
             proc = subprocess.run(
                 cmd,
                 cwd=work_dir,
@@ -529,26 +864,6 @@ def run_ai_copilot_turn(
                 return "", [], "Not signed in to GitHub Copilot CLI. Click 'Sign In' to authenticate."
             if proc.returncode != 0 and not (proc.stdout or "").strip():
                 return "", [], combined or f"Copilot exited with status {proc.returncode}"
-            reply, actions = parse_ai_response(proc.stdout or combined)
-            return reply, actions, ""
-
-        if provider.id == "gemini":
-            proc = subprocess.run(
-                [exe, "-p", prompt],
-                cwd=work_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                env=env,
-                **_subprocess_no_window_kwargs(),
-            )
-            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-            if _looks_like_auth_error(combined):
-                return "", [], "Not signed in to Gemini CLI. Click 'Sign In' to authenticate with your Google account."
-            if proc.returncode != 0 and not (proc.stdout or "").strip():
-                return "", [], combined or f"Gemini exited with status {proc.returncode}"
             reply, actions = parse_ai_response(proc.stdout or combined)
             return reply, actions, ""
 
