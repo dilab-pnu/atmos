@@ -2467,7 +2467,7 @@ class AtomicStudioQtWindow(QMainWindow):
                     if "atom_style" in act and self._set_combo_case_insensitive(self.combo_atom_style, str(act["atom_style"])):
                         as_low = self.combo_atom_style.currentText().lower()
                         if "scale" not in act:
-                            sv = 135 if "van der waals" in as_low else (45 if "licorice" in as_low else 100)
+                            sv = 45 if "licorice" in as_low else 100
                             self.slider_scale.setValue(sv)
                             self.lbl_scale.setText(f"{sv / 100.0:.2f}×")
                         if "bonds" not in act:
@@ -2906,6 +2906,10 @@ class AtomicStudioQtWindow(QMainWindow):
             self.chk_show_cell.blockSignals(False)
 
         if is_explicit_style or isinstance(style_dict.get("polyhedra"), dict) or isinstance(style_dict.get("light_sources"), list):
+            explicit_rmode = str((style_dict.get("elements") or {}).get("radius_mode", "") or "").strip().lower()
+            self.combo_atom_style.blockSignals(True)
+            self.combo_atom_style.setCurrentText("Van der Waals" if explicit_rmode == "vdw" else "Ball and Stick")
+            self.combo_atom_style.blockSignals(False)
             bonds_cfg = style_dict.get("bonds", {}) if isinstance(style_dict.get("bonds"), dict) else {}
             b_enabled = bool(bonds_cfg.get("enabled", True)) and str(bonds_cfg.get("mode", "table")).lower() != "none"
             self.combo_bonds.blockSignals(True)
@@ -3308,6 +3312,9 @@ class AtomicStudioQtWindow(QMainWindow):
             return val
         return "transparent"
 
+    def _is_vdw_atom_style(self) -> bool:
+        return self.combo_atom_style.currentText().strip().lower() == "van der waals"
+
     def _is_dark_backdrop(self) -> bool:
         return self.backdrop_mode != "white"
 
@@ -3339,6 +3346,18 @@ class AtomicStudioQtWindow(QMainWindow):
                             mat[sub_key][k] = v
         if self._ai_style_overrides:
             _deep_merge_dict(data, self._ai_style_overrides)
+        ai_elems = self._ai_style_overrides.get("elements") if isinstance(self._ai_style_overrides.get("elements"), dict) else {}
+        if self._is_vdw_atom_style() and "radius_mode" not in ai_elems:
+            elems = data.setdefault("elements", {})
+            elems["radius_mode"] = "vdw"
+            if isinstance(ai_elems.get("radii"), dict):
+                vdw_ov = elems.setdefault("vdw_radii", {})
+                if isinstance(vdw_ov, dict):
+                    vdw_ov.update(ai_elems["radii"])
+            if isinstance(ai_elems.get("site_radii"), dict):
+                svdw_ov = elems.setdefault("site_vdw_radii", {})
+                if isinstance(svdw_ov, dict):
+                    svdw_ov.update(ai_elems["site_radii"])
         use_dark_cell = (self.backdrop_mode == "dark") if for_dark_bg is None else bool(for_dark_bg)
         if use_dark_cell:
             cell_cfg = data.setdefault("cell", {})
@@ -3526,8 +3545,8 @@ class AtomicStudioQtWindow(QMainWindow):
         self.slider_scale.blockSignals(True)
         self.combo_bonds.blockSignals(True)
         if style_text == "Van der Waals":
-            self.slider_scale.setValue(135)
-            self.lbl_scale.setText("1.35×")
+            self.slider_scale.setValue(100)
+            self.lbl_scale.setText("1.00×")
             self.combo_bonds.setCurrentText("none")
         elif style_text == "Licorice":
             self.slider_scale.setValue(45)
@@ -4159,7 +4178,8 @@ class AtomicStudioQtWindow(QMainWindow):
         eff_style_path = style_path
         fin_key = self.combo_texture.currentText().strip().lower()
         dark_cell = self.backdrop_mode == "dark"
-        if self._custom_element_colors or self._ai_style_overrides or fin_key != "studio" or dark_cell:
+        is_vdw = self._is_vdw_atom_style()
+        if self._custom_element_colors or self._ai_style_overrides or fin_key != "studio" or dark_cell or is_vdw:
             eff_style_path = tmp_root / f"preview_style_{slot}.json"
             st_tmp = tmp_root / f".tmp_style_{slot}.json"
             st_tmp.write_text(json.dumps(self._resolve_style_dict(for_dark_bg=dark_cell), indent=2), encoding="utf-8")
@@ -4184,6 +4204,7 @@ class AtomicStudioQtWindow(QMainWindow):
             str(style_path),
             style_mtime,
             sorted(self._custom_element_colors.items()),
+            self.combo_atom_style.currentText(),
             b_mode,
             b_col,
             round(r_scale, 4),
@@ -4288,7 +4309,7 @@ class AtomicStudioQtWindow(QMainWindow):
         eff_style = cfg.style
         fin_key = self.combo_texture.currentText().strip().lower()
         save_dark_cell = self.save_bg_mode == "dark"
-        if self._custom_element_colors or self._ai_style_overrides or fin_key != "studio" or save_dark_cell:
+        if self._custom_element_colors or self._ai_style_overrides or fin_key != "studio" or save_dark_cell or self._is_vdw_atom_style():
             tmp_fd, tmp_name = tempfile.mkstemp(prefix="atomic_qt_style_", suffix=".json")
             os.close(tmp_fd)
             sp = Path(tmp_name)
@@ -4657,7 +4678,7 @@ class AtomicStudioQtWindow(QMainWindow):
         eff_style = cfg.style
         fin_key = self.combo_texture.currentText().strip().lower()
         save_dark_cell = save_bg == "dark"
-        if self._custom_element_colors or self._ai_style_overrides or fin_key != "studio" or save_dark_cell:
+        if self._custom_element_colors or self._ai_style_overrides or fin_key != "studio" or save_dark_cell or self._is_vdw_atom_style():
             st_p = Path(self._preview_tmp_dir.name) / "batch_style.json"
             st_p.write_text(json.dumps(self._resolve_style_dict(for_dark_bg=save_dark_cell), indent=2), encoding="utf-8")
             eff_style = str(st_p)

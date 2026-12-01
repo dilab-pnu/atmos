@@ -67,6 +67,29 @@ COVALENT_RADII: dict[str, float] = {
     "Mt": 2.00,
 }
 
+# Van der Waals radii in Angstroms (Z = 1..109) matching ase.data.vdw_radii (Bondi / Alvarez)
+VDW_RADII: dict[str, float] = {
+    "H": 1.20, "He": 1.40, "Li": 1.82, "Be": 1.53, "B": 1.92, "C": 1.70,
+    "N": 1.55, "O": 1.52, "F": 1.47, "Ne": 1.54, "Na": 2.27, "Mg": 1.73,
+    "Al": 1.84, "Si": 2.10, "P": 1.80, "S": 1.80, "Cl": 1.75, "Ar": 1.88,
+    "K": 2.75, "Ca": 2.31, "Sc": 2.50, "Ti": 2.40, "V": 2.33, "Cr": 2.19,
+    "Mn": 2.19, "Fe": 2.12, "Co": 2.06, "Ni": 1.63, "Cu": 1.40, "Zn": 1.39,
+    "Ga": 1.87, "Ge": 2.11, "As": 1.85, "Se": 1.90, "Br": 1.85, "Kr": 2.02,
+    "Rb": 3.03, "Sr": 2.49, "Y": 2.70, "Zr": 2.55, "Nb": 2.44, "Mo": 2.34,
+    "Tc": 2.27, "Ru": 2.26, "Rh": 2.22, "Pd": 1.63, "Ag": 1.72, "Cd": 1.58,
+    "In": 1.93, "Sn": 2.17, "Sb": 2.06, "Te": 2.06, "I": 1.98, "Xe": 2.16,
+    "Cs": 3.43, "Ba": 2.49, "La": 2.87, "Ce": 2.84, "Pr": 2.83, "Nd": 2.81,
+    "Pm": 2.79, "Sm": 2.78, "Eu": 2.78, "Gd": 2.76, "Tb": 2.74, "Dy": 2.72,
+    "Ho": 2.72, "Er": 2.69, "Tm": 2.70, "Yb": 2.67, "Lu": 2.67, "Hf": 2.55,
+    "Ta": 2.50, "W": 2.42, "Re": 2.31, "Os": 2.24, "Ir": 2.21, "Pt": 1.75,
+    "Au": 1.66, "Hg": 1.55, "Tl": 1.96, "Pb": 2.02, "Bi": 2.07, "Po": 1.97,
+    "At": 2.02, "Rn": 2.20, "Fr": 3.48, "Ra": 2.83, "Ac": 2.95, "Th": 2.86,
+    "Pa": 2.80, "U": 1.86, "Np": 2.70, "Pu": 2.67, "Am": 2.60, "Cm": 2.49,
+    "Bk": 2.80, "Cf": 2.80, "Es": 2.80, "Fm": 2.80, "Md": 2.80, "No": 2.80,
+    "Lr": 2.80, "Rf": 2.80, "Db": 2.80, "Sg": 2.80, "Bh": 2.80, "Hs": 2.80,
+    "Mt": 2.80,
+}
+
 TRANSITION_METALS: frozenset[str] = frozenset({
     "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
     "Y", "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd",
@@ -102,8 +125,25 @@ def resolve_element_color(symbol: str, style: dict[str, Any], site_label: str | 
 
 
 def resolve_element_radius(symbol: str, style: dict[str, Any], site_label: str | None = None) -> float:
-    """Return display sphere radius (Angstrom) with optional ``site_radii`` priority."""
+    """Return display sphere radius (Angstrom), supporting ``radius_mode='vdw'`` or style/covalent radii."""
     elem_cfg = style.get("elements", {})
+    radius_mode = str(elem_cfg.get("radius_mode", "") or "").strip().lower()
+    if radius_mode == "vdw":
+        if site_label:
+            site_vdw = elem_cfg.get("site_vdw_radii", {})
+            if isinstance(site_vdw, dict) and site_label in site_vdw:
+                return float(site_vdw[site_label])
+        vdw_cfg = elem_cfg.get("vdw_radii", {})
+        if isinstance(vdw_cfg, dict) and symbol in vdw_cfg:
+            return float(vdw_cfg[symbol])
+        if symbol in VDW_RADII:
+            return float(VDW_RADII[symbol])
+        fb = elem_cfg.get("radius_fallback", {})
+        cov = COVALENT_RADII.get(symbol)
+        if cov is not None:
+            return max(1.20, cov + 0.80)
+        return float(fb.get("default", 1.80))
+
     if site_label:
         site_radii = elem_cfg.get("site_radii", {})
         if isinstance(site_radii, dict) and site_label in site_radii:

@@ -707,6 +707,88 @@ class TestQtGui(unittest.TestCase):
             win.close()
             self.app.processEvents()
 
+    def test_water_box_vdw_vs_ball_and_stick_and_explicit_style_radii(self) -> None:
+        import json
+        import tempfile
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+
+        win = AtomicStudioQtWindow(
+            prompt_missing_blender=False,
+            enable_welcome_cycles=False,
+        )
+        win._preview_worker.request = lambda _payload: None  # type: ignore[method-assign]
+        try:
+            # 1. Default startup uses Van der Waals with physical Bondi/ASE radii so O & H overlap cleanly
+            win.load_builtin_sample("water_box")
+            ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+            self.assertTrue(ok)
+            self.assertEqual(win.combo_atom_style.currentText(), "Van der Waals")
+            self.assertEqual(win.slider_scale.value(), 100)
+            vp = win._vp_scene
+            assert vp is not None
+            o_idx = next(i for i, s in enumerate(vp.symbols) if s == "O")
+            h_idx = next(i for i, s in enumerate(vp.symbols) if s == "H")
+            self.assertAlmostEqual(float(vp.radii[o_idx]), 1.52, places=3)
+            self.assertAlmostEqual(float(vp.radii[h_idx]), 1.20, places=3)
+            self.assertGreater(float(vp.radii[o_idx] + vp.radii[h_idx]), 0.97)
+
+            # 2. Switch to Ball and Stick -> compact covalent/style radii + bonds
+            win.combo_atom_style.setCurrentText("Ball and Stick")
+            self.app.processEvents()
+            vp_bs = win._vp_scene
+            assert vp_bs is not None
+            self.assertAlmostEqual(float(vp_bs.radii[o_idx]), 0.55, places=3)
+            self.assertAlmostEqual(float(vp_bs.radii[h_idx]), 0.30, places=3)
+            self.assertEqual(win.combo_bonds.currentText(), "style")
+
+            # 3. Switch back to Van der Waals -> 1.00x scale with VDW_RADII (not 1.35x tiny style radii)
+            win.combo_atom_style.setCurrentText("Van der Waals")
+            self.app.processEvents()
+            vp_vdw = win._vp_scene
+            assert vp_vdw is not None
+            self.assertEqual(win.slider_scale.value(), 100)
+            self.assertAlmostEqual(float(vp_vdw.radii[o_idx]), 1.52, places=3)
+            self.assertAlmostEqual(float(vp_vdw.radii[h_idx]), 1.20, places=3)
+
+            # 4. Loading an explicit companion .style.json switches atom_style cleanly & preserves site_radii
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                xyz_p = tmp_p / "site_test.xyz"
+                xyz_p.write_text(
+                    "2\nLattice=\"8 0 0 0 8 0 0 0 8\" Properties=species:S:1:pos:R:3:site_label:S:1\n"
+                    "Co 0.0 0.0 0.0 Co_cat\nN 1.85 0.0 0.0 N_coord\n",
+                    encoding="utf-8",
+                )
+                st_p = tmp_p / "site_test.style.json"
+                st_p.write_text(
+                    json.dumps(
+                        {
+                            "elements": {
+                                "radii": {"Co": 0.66, "N": 0.39},
+                                "site_radii": {"Co_cat": 0.72},
+                            },
+                            "bonds": {"enabled": True, "mode": "table", "cutoffs": {"Co-N": 2.2}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                win.open_path(str(xyz_p))
+                ok2 = _process_until(
+                    self.app,
+                    lambda: win._structure_cache is not None
+                    and win._structure_cache.get("symbols") == ["Co", "N"]
+                    and win._vp_scene is not None,
+                )
+                self.assertTrue(ok2)
+                self.assertEqual(win.combo_atom_style.currentText(), "Ball and Stick")
+                vp_st = win._vp_scene
+                assert vp_st is not None
+                self.assertAlmostEqual(float(vp_st.radii[0]), 0.72, places=3)
+                self.assertAlmostEqual(float(vp_st.radii[1]), 0.39, places=3)
+        finally:
+            win.close()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

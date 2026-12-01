@@ -956,6 +956,13 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
         add_data_entries.append(f"{pkg / 'assets'}{sep}atomic_blender/assets")
     if (pkg / "skills").is_dir():
         add_data_entries.append(f"{pkg / 'skills'}{sep}atomic_blender/skills")
+    for ex_dir in (pkg.parent / "examples", Path.cwd() / "examples"):
+        if ex_dir.is_dir():
+            for sample_name in ("fcc_cu_bulk.cif", "water_box.xyz", "co_on_pt111.vasp"):
+                sp = ex_dir / sample_name
+                if sp.is_file():
+                    add_data_entries.append(f"{sp}{sep}examples")
+            break
 
     with tempfile.TemporaryDirectory(prefix="atomic_pyinstaller_") as tmpdir:
         tmp_path = Path(tmpdir)
