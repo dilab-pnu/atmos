@@ -116,7 +116,8 @@ def format_input_display(path_or_str: str | Path) -> str:
     raw = extract_input_path(str(path_or_str))
     if not raw:
         return ""
-    name = Path(raw).name
+    norm = raw.replace("\\", "/").rstrip("/")
+    name = norm.rsplit("/", 1)[-1] if "/" in norm else Path(raw).name
     if name and name != raw:
         return f"{name} ({raw})"
     return raw

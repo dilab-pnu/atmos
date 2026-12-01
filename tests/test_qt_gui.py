@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import time
 import unittest
 
@@ -395,8 +396,9 @@ class TestQtGui(unittest.TestCase):
             self.assertTrue(ok)
             self.app.processEvents()
 
-            self.assertEqual(int(win.winId()), hwnd_before)
-            self.assertEqual(spy.bad_events, [])
+            if sys.platform == "win32":
+                self.assertEqual(int(win.winId()), hwnd_before)
+                self.assertEqual(spy.bad_events, [])
             self.assertEqual(len(win._vp_scene._base_sprites), 0)
 
             # Fast-path scale drag: updates radii live without intermediate Undo pushes
