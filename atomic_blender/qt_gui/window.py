@@ -2171,6 +2171,7 @@ class AtomicStudioQtWindow(QMainWindow):
         post_orbit: tuple[float, float] | None = None
         post_pan: tuple[float, float] | None = None
         post_zoom: float | None = None
+        post_center_target: np.ndarray | None = None
 
         widgets = (
             self.combo_style,
@@ -2495,6 +2496,18 @@ class AtomicStudioQtWindow(QMainWindow):
                         post_pan = (float(act["pan"][0]), float(act["pan"][1]))
                     if "zoom" in act:
                         post_zoom = float(act["zoom"])
+                    if act.get("center_selected") and self._selected_atoms and self._structure_cache is not None:
+                        pos = self._structure_cache.get("positions", [])
+                        pts = [pos[i] for i in sorted(self._selected_atoms) if 0 <= i < len(pos)]
+                        if pts:
+                            post_center_target = np.mean(np.asarray(pts, dtype=np.float64), axis=0)
+                    elif isinstance(act.get("center_elements"), list) and self._structure_cache is not None:
+                        el_set = {str(e).strip() for e in act["center_elements"]}
+                        syms = self._structure_cache.get("symbols", [])
+                        pos = self._structure_cache.get("positions", [])
+                        pts = [pos[i] for i, s in enumerate(syms) if str(s) in el_set and i < len(pos)]
+                        if pts:
+                            post_center_target = np.mean(np.asarray(pts, dtype=np.float64), axis=0)
                     if isinstance(act.get("replicate"), (list, tuple)) and len(act["replicate"]) == 3:
                         for sp, rv in zip((self.spin_rep_x, self.spin_rep_y, self.spin_rep_z), act["replicate"]):
                             sp.blockSignals(True)
@@ -2563,14 +2576,18 @@ class AtomicStudioQtWindow(QMainWindow):
         if self._structure_cache is not None:
             if need_rebuild or need_cam_reset:
                 self._rebuild_viewport(reset_camera=need_cam_reset, trigger_preview=False, record_undo=False)
-            if self._vp_scene is not None and (post_orbit is not None or post_pan is not None or post_zoom is not None):
+            if self._vp_scene is not None and (
+                post_orbit is not None or post_pan is not None or post_zoom is not None or post_center_target is not None
+            ):
                 self._use_interactive_cam = True
+                if post_center_target is not None:
+                    self._vp_scene.target = post_center_target.copy()
                 if post_orbit is not None:
                     self._vp_scene.orbit(post_orbit[0], post_orbit[1])
                 if post_pan is not None:
                     self._vp_scene.pan(post_pan[0], post_pan[1])
                 if post_zoom is not None and post_zoom > 0:
-                    self._vp_scene.zoom(post_zoom)
+                    self._vp_scene.zoom(1.0 / post_zoom)
                 self.viewport.mark_geometry_dirty()
                 self.viewport.update()
             if need_sync_lights:

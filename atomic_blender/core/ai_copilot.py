@@ -473,7 +473,8 @@ def build_ai_prompt(
     history: list[tuple[str, str]] | None = None,
 ) -> str:
     """Assemble prompt containing the Studio Agent skill, live scene context, and conversation history."""
-    parts: list[str] = [load_studio_agent_skill(), "", "CURRENT STUDIO STATE (JSON):", json.dumps(scene_context, ensure_ascii=False)]
+    skill_body = re.sub(r"\A---\r?\n[\s\S]*?\r?\n---\r?\n*", "", load_studio_agent_skill()).strip()
+    parts: list[str] = [skill_body, "", "CURRENT STUDIO STATE (JSON):", json.dumps(scene_context, ensure_ascii=False)]
     if history:
         parts.append("")
         parts.append("RECENT CONVERSATION:")
@@ -721,7 +722,8 @@ def run_ai_copilot_turn(
             if not exe:
                 return "", [], "Click 'Free Key' to paste a free Google AI Studio key (aistudio.google.com/apikey)."
             proc = subprocess.run(
-                [exe, "-p", prompt],
+                [exe],
+                input=prompt,
                 cwd=work_dir,
                 capture_output=True,
                 text=True,
@@ -834,22 +836,21 @@ def run_ai_copilot_turn(
             return reply, actions, ""
 
         if provider.id == "copilot":
-            trimmed = prompt if len(prompt) <= 6500 else prompt[:6500]
             cmd = [
                 exe,
                 "--disable-builtin-mcps",
                 "--no-custom-instructions",
                 "--no-ask-user",
+                "--available-tools",
+                "",
+                "--model",
+                eff_model if (eff_model and eff_model != "auto") else "auto",
             ]
-            if eff_model and eff_model != "auto":
-                cmd.extend(["--model", eff_model])
-            else:
-                cmd.extend(["--model", "auto"])
             if image_path and Path(image_path).is_file():
                 cmd.extend(["--attachment", str(Path(image_path).resolve())])
-            cmd.extend(["-p", trimmed])
             proc = subprocess.run(
                 cmd,
+                input=prompt,
                 cwd=work_dir,
                 capture_output=True,
                 text=True,

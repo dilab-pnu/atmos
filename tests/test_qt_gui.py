@@ -551,6 +551,7 @@ class TestQtGui(unittest.TestCase):
                 orig_poly = win.chk_polyhedra.isChecked()
                 orig_dof = win.chk_dof.isChecked()
                 orig_lights = set(win._light_atom_indices)
+                orig_ortho = float(win._vp_scene.ortho_scale)
 
                 win._ai_auth_probed_once = True
                 self.assertEqual(win.tabs.tabText(3), "Agent")
@@ -583,6 +584,7 @@ class TestQtGui(unittest.TestCase):
                     {"action": "set_dof", "enabled": True, "blur": 0.8},
                     {"action": "set_material", "roughness": 0.18, "coat_weight": 0.4},
                     {"action": "set_lighting", "sun_energy": 2.6, "background_strength": 0.75},
+                    {"action": "set_camera", "zoom": 1.5, "center_elements": ["Mn"]},
                 ]
                 with mock.patch(
                     "atomic_blender.qt_gui.window.run_ai_copilot_turn",
@@ -599,6 +601,7 @@ class TestQtGui(unittest.TestCase):
                 self.assertEqual(win._light_atom_indices, {1})
                 self.assertEqual(win._light_custom_color, "#245BFF")
                 self.assertTrue(win.chk_dof.isChecked())
+                self.assertLess(float(win._vp_scene.ortho_scale), orig_ortho)
                 self.assertAlmostEqual(win._ai_style_overrides["material"]["roughness"], 0.18)
                 self.assertAlmostEqual(win._ai_style_overrides["lighting"]["sun"]["energy"], 2.6)
                 self.assertEqual(str(win._vp_scene.colors[0]).upper(), "#1263D1")
@@ -611,6 +614,7 @@ class TestQtGui(unittest.TestCase):
                 self.assertEqual(win.chk_polyhedra.isChecked(), orig_poly)
                 self.assertEqual(win.chk_dof.isChecked(), orig_dof)
                 self.assertEqual(win._light_atom_indices, orig_lights)
+                self.assertAlmostEqual(float(win._vp_scene.ortho_scale), orig_ortho, places=3)
                 self.assertEqual(win._ai_style_overrides, {})
                 self.assertEqual(str(win._vp_scene.colors[0]).upper(), orig_li_color)
             finally:
