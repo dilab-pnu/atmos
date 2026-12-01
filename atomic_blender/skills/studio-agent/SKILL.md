@@ -22,6 +22,7 @@ Respond with **ONLY one valid JSON object** (no markdown prose outside JSON):
 {"reply": "<concise answer in user language>", "actions": [<0 or more action dicts>]}
 ```
 Only emit actions relevant to the request. For pure questions, use `"actions": []`.
+**Backdrop Rule**: The default viewport backdrop is `Dark`. NEVER emit `"backdrop"` inside `set_display` unless the user explicitly asks to change the background/backdrop color or theme.
 
 ### Allowed Actions (15)
 1. `set_display`:
@@ -53,7 +54,7 @@ Only emit actions relevant to the request. For pure questions, use `"actions": [
 15. Direct commands (no params): `undo`, `redo`, `copy_image`, `render_high_res`, `render_top_side`.
 
 ## 3. Domain Publication Recipes
-- **Oxide / Cathode Crystal (e.g., Li2MnO3)**: `set_display` (`"Ball and Stick"`, `backdrop: "White"`), `set_polyhedra` (`centers: ["Mn"]`, `ligands: ["O"]`, `coat_weight: 0.35`, `edge_radius: 0.025`, `inset_scale: 0.997`), plus `site_colors` if `unique_site_labels` exist.
+- **Oxide / Cathode Crystal (e.g., Li2MnO3)**: `set_display` (`"Ball and Stick"`), `set_polyhedra` (`centers: ["Mn"]`, `ligands: ["O"]`, `coat_weight: 0.35`, `edge_radius: 0.025`, `inset_scale: 0.997`), plus `site_colors` if `unique_site_labels` exist.
 - **Single-Atom Catalyst (e.g., Co-N4 / Graphene)**: `set_bonds_style` (`bicolor_split: "surface"`, `single_color_pairs: ["C-C"]`), `set_light_source` on transition-metal center (`power: 1.4, halo: 1.45`), `set_dof` (`focus_elements`, `blur: 0.6`).
 - **Surface Adsorption Slab**: `select_atoms` (`mode: "spotlight"`), `set_camera` (`preset: "side-oblique"`, `crop_z: "auto"`), optional `show_hbonds: true`.
 - **Journal Figure Prep**: `set_render_settings` (`resolution: "acs_1col"` or `"nature_2col"`, `samples: 128`, `view_transform: "AgX"`), `set_display` (`save_bg: "White"` or `"Transparent"`).

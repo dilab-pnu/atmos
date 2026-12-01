@@ -635,6 +635,8 @@ class TestQtGui(unittest.TestCase):
             win.show()
             win.switch_tab("agent")
             self.app.processEvents()
+            self.assertEqual(win.backdrop_mode, "dark")
+            self.assertEqual(win.viewport.backdrop_mode, "dark")
 
             # 1. Ctrl+C in Agent chat box copies selected text instead of overwriting with viewport image
             win.ai_chat_box.setPlainText("Line 1\nSelect Me Please\nLine 3")
@@ -666,6 +668,41 @@ class TestQtGui(unittest.TestCase):
             self.assertEqual(win.entry_ai_prompt.text(), "second command")
             QTest.keyClick(win.entry_ai_prompt, Qt.Key.Key_Down)
             self.assertEqual(win.entry_ai_prompt.text(), "typing draft...")
+
+            # 3. '/' slash command menu filters features and accepts template on Enter without submitting
+            sent_flag = []
+            win.entry_ai_prompt.returnPressed.connect(lambda: sent_flag.append(True))
+            win.entry_ai_prompt.setText("/bo")
+            self.app.processEvents()
+            pop = win.entry_ai_prompt._slash_popup
+            self.assertIsNotNone(pop)
+            assert pop is not None
+            self.assertTrue(pop.isVisible())
+            self.assertTrue(any("/bokeh" in pop.item(i).text() for i in range(pop.count())))
+            QTest.keyClick(win.entry_ai_prompt, Qt.Key.Key_Return)
+            self.app.processEvents()
+            self.assertFalse(pop.isVisible())
+            self.assertEqual(sent_flag, [])
+            self.assertIn("보케", win.entry_ai_prompt.text())
+
+            # 4. Ctrl+Z while focused inside entry_ai_prompt triggers Studio undo(), not text undo
+            win._preview_worker.request = lambda _payload: None  # type: ignore[method-assign]
+            win.load_builtin_sample("cu_bulk")
+            ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+            self.assertTrue(ok)
+            self.assertFalse(win.chk_labels.isChecked())
+            win.chk_labels.setChecked(True)
+            self.app.processEvents()
+            self.assertTrue(win.chk_labels.isChecked())
+
+            win.entry_ai_prompt.setFocus()
+            QTest.keyClicks(win.entry_ai_prompt, "temp")
+            win.entry_ai_prompt.setText("")
+            self.app.processEvents()
+            QTest.keyClick(win.entry_ai_prompt, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+            self.app.processEvents()
+            self.assertEqual(win.entry_ai_prompt.text(), "")
+            self.assertFalse(win.chk_labels.isChecked())
         finally:
             win.close()
             self.app.processEvents()
