@@ -22,6 +22,7 @@ from atomic_blender.cli import (
 from atomic_blender.convert import atoms_to_neutral_dict, convert_file, parse_type_map
 from atomic_blender.elements import (
     METAL_ELEMENTS,
+    VDW_RADII,
     classify_dropped_file,
     resolve_element_color,
     resolve_element_radius,
@@ -2221,6 +2222,28 @@ class TestAtomicBlender(unittest.TestCase):
                     check=True,
                 )
                 self.assertIn("SPECIMEN_BLENDER_OK", b_proc.stdout)
+
+    def test_vdw_radii_and_water_overlap(self) -> None:
+        self.assertAlmostEqual(VDW_RADII["H"], 1.20)
+        self.assertAlmostEqual(VDW_RADII["O"], 1.52)
+        self.assertAlmostEqual(VDW_RADII["C"], 1.70)
+        self.assertAlmostEqual(VDW_RADII["Cu"], 1.40)
+
+        default_style = json.loads(resolve_style_path("default").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(resolve_element_radius("O", default_style), 0.55)
+        self.assertAlmostEqual(resolve_element_radius("H", default_style), 0.30)
+
+        vdw_style = json.loads(json.dumps(default_style))
+        vdw_style["elements"]["radius_mode"] = "vdw"
+        r_o = resolve_element_radius("O", vdw_style)
+        r_h = resolve_element_radius("H", vdw_style)
+        self.assertAlmostEqual(r_o, 1.52)
+        self.assertAlmostEqual(r_h, 1.20)
+        # Water O-H bond ~0.97 A must strongly overlap in Van der Waals mode
+        self.assertGreater(r_o + r_h, 0.97)
+        # Custom site/element vdw override works too
+        vdw_style["elements"]["vdw_radii"] = {"H": 1.10}
+        self.assertAlmostEqual(resolve_element_radius("H", vdw_style), 1.10)
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ Only emit actions relevant to the request. For pure questions, use `"actions": [
 
 ### Allowed Actions (15)
 1. `set_display`:
-   `atom_style` (`"Van der Waals"|"Ball and Stick"|"Licorice"`), `texture` (`"Studio"|"Chalk"|"Flat"|"Metallic"`), `scale` (`0.3..2.0`), `bonds` (`"none"|"style"|"table"|"auto"`), `bond_color` (`"style"|"bicolor"|"single"`), `show_atoms`, `show_cell`, `show_axes`, `show_cell_vectors`, `show_polyhedra`, `show_scale_bar`, `show_hbonds`, `show_labels` (`bool`), `backdrop` (`"Dark"|"White"|"Transparent"`), `save_bg` (`"Transparent"|"Dark"|"White"|"#RRGGBB"`).
+   `atom_style` (`"Van der Waals"|"Ball and Stick"|"Licorice"` — `"Van der Waals"` uses physical Bondi/ASE Van der Waals space-filling radii with `scale: 1.0`, `bonds: "none"`; `"Ball and Stick"` uses style/covalent radii with `scale: 1.0`, `bonds: "style"`; `"Licorice"` uses `scale: 0.45`, `bonds: "table"`), `texture` (`"Studio"|"Chalk"|"Flat"|"Metallic"`), `scale` (`0.3..2.0`), `bonds` (`"none"|"style"|"table"|"auto"`), `bond_color` (`"style"|"bicolor"|"single"`), `show_atoms`, `show_cell`, `show_axes`, `show_cell_vectors`, `show_polyhedra`, `show_scale_bar`, `show_hbonds`, `show_labels` (`bool`), `backdrop` (`"Dark"|"White"|"Transparent"`), `save_bg` (`"Transparent"|"Dark"|"White"|"#RRGGBB"`).
 2. `set_element_colors`:
    `colors` (`{"El": "#RRGGBB"}`), `site_colors` (`{"SiteLabel": "#RRGGBB"}`), `radii` (`{"El": float}`), `site_radii` (`{"SiteLabel": float}`), `reset` (`bool`).
 3. `set_polyhedra`:
