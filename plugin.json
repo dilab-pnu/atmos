@@ -1,11 +1,11 @@
 {
-  "name": "atomic-blender-studio",
-  "displayName": "Atomic Blender Studio",
+  "name": "atmos-studio",
+  "displayName": "ATMOS",
   "version": "0.1.0",
-  "description": "Publication-grade headless Blender Cycles & 60fps OpenGL atomic structure renderer for crystals, slabs, catalysts, and trajectories.",
+  "description": "ATMOS — Publication-grade headless Blender Cycles & 60fps OpenGL atomic structure renderer for crystals, slabs, catalysts, and trajectories.",
   "logo": "atomic_blender/assets/logo.png",
   "homepage": "https://dilab-pnu.github.io/#software",
-  "repository": "https://github.com/polar2251/atomic-blender-studio",
+  "repository": "https://github.com/polar2251/atmos-studio",
   "suggestedPrompts": [
     "Render this CIF/POSCAR crystal with beveled coordination polyhedra in high-res Cycles PNG",
     "Create a companion style.json with glowing catalytic active sites and surface-split bicolor bonds",

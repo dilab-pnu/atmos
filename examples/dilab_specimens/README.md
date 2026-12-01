@@ -1,6 +1,6 @@
-# DI Lab @ PNU — Reproducible Atomic Blender Studio Specimen Packs
+# DI Lab @ PNU — Reproducible ATMOS Specimen Packs
 
-Every specimen card featured on the [Data Intelligence Lab homepage](https://dilab-pnu.github.io/) can be reproduced 100% identically in **Atomic Blender Studio** (`v0.1+` with Specimen Parity update).
+Every specimen card featured on the [Data Intelligence Lab homepage](https://dilab-pnu.github.io/) can be reproduced 100% identically in **ATMOS** (`atmos-studio`, `v0.1+`).
 
 | Pack | Structure | Style Features | Output Asset |
 |---|---|---|---|
@@ -9,8 +9,8 @@ Every specimen card featured on the [Data Intelligence Lab homepage](https://dil
 | `03_con4_graphene_sac` | `03_con4_graphene_sac.extxyz` | Co emitter glow halo, `bicolor_split: "surface"`, `pair_radii`, `MetalPinSpot` | `assets/home_sac.webp` |
 
 ## Reproduce Any Pack
-1. Install Atomic Blender Studio: `pip install git+https://github.com/polar2251/atomic-blender-studio.git`
-2. Open the Desktop GUI (`atomic-blender gui`) and drag any `.extxyz` file onto the window (companion `.style.json` & `.view.json` are detected automatically), **or** run headless CLI:
+1. Install ATMOS: `pip install "git+https://github.com/polar2251/atmos-studio.git#egg=atmos-studio[qt]"` (or from `https://github.com/dilab-pnu/atmos`)
+2. Open the Desktop GUI (`atmos gui`) and drag any `.extxyz` file onto the window (companion `.style.json` & `.view.json` are detected automatically), **or** run headless CLI:
    ```bash
-   atomic-blender render 01_li2mno3_c2m/01_li2mno3_c2m.extxyz --style 01_li2mno3_c2m/01_li2mno3_c2m.style.json --view 01_li2mno3_c2m/01_li2mno3_c2m.view.json --no-cell -o home_q3.png
+   atmos render 01_li2mno3_c2m/01_li2mno3_c2m.extxyz --style 01_li2mno3_c2m/01_li2mno3_c2m.style.json --view 01_li2mno3_c2m/01_li2mno3_c2m.view.json --no-cell -o home_q3.png
    ```

@@ -222,8 +222,11 @@ class TestCoreModules(unittest.TestCase):
             self.assertEqual(m_run.call_args.kwargs.get("input"), "Test\n---multiline")
 
     def test_translate_cli_to_actions_and_unified_response(self) -> None:
+        import atmos_studio
+
+        self.assertEqual(atmos_studio.__version__, "0.1.0")
         cli_actions = core.translate_cli_to_actions(
-            "atomic-blender render --atom-style ball-and-stick --radius-scale 1.35 "
+            "atmos render --atom-style ball-and-stick --radius-scale 1.35 "
             "--zoom 1.5 --orbit 15 -10 --focus-element O --dof-blur 0.75 "
             "--light-element O --light-power 1.4 --light-halo 1.25 --polyhedra auto"
         )

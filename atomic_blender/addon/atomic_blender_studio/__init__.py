@@ -7,7 +7,7 @@ to avoid any collision with Blender's built-in ``io_mesh_atomic`` ("Atomic Blend
 from __future__ import annotations
 
 bl_info = {
-    "name": "Atomic Blender Studio (Publication Renderer)",
+    "name": "ATMOS — Atomic Modeling Studio (Publication Renderer)",
     "author": "polar2251",
     "version": (0, 2, 0),
     "blender": (4, 0, 0),

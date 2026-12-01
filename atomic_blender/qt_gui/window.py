@@ -127,6 +127,21 @@ from atomic_blender.viewport3d import (
 
 N_WELCOME_FRAMES = 48
 
+ATMOS_CITATION_TEXT = (
+    "If you use ATMOS in a scientific publication, please cite:\n"
+    "Huiyeol Lee and Joonhee Kang, ATMOS: Atomic Modeling Studio, "
+    "Data Intelligence Lab, Pusan National University (2026)."
+)
+
+ATMOS_BIBTEX = """@software{lee2026atmos,
+  author       = {Lee, Huiyeol and Kang, Joonhee},
+  title        = {{ATMOS}: Atomic Modeling Studio for Publication-Grade Crystal and Atomistic Visualization},
+  year         = {2026},
+  organization = {Data Intelligence Lab, Pusan National University},
+  url          = {https://github.com/polar2251/atmos-studio},
+  note         = {Organization mirror: https://github.com/dilab-pnu/atmos}
+}"""
+
 
 def composite_export_background(pil_rgba: Any, save_bg_mode: str = "transparent") -> Any:
     """Apply user-selected export background (``transparent``, ``dark``, ``white``, or ``#RRGGBB``)."""
@@ -914,7 +929,7 @@ class _WelcomeScreen(QWidget):
         layout.setContentsMargins(24, 24, 24, 24)
         layout.addStretch(2)
 
-        self.lbl_brand = QLabel("Atomic Blender Studio")
+        self.lbl_brand = QLabel("ATMOS  ·  Atomic Modeling Studio")
         self.lbl_brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_brand.setStyleSheet("font-size: 13pt; font-weight: 300; color: #94A3B8;")
         layout.addWidget(self.lbl_brand)
@@ -952,6 +967,11 @@ class _WelcomeScreen(QWidget):
         pills_row.addStretch(1)
         layout.addLayout(pills_row)
 
+        self.lbl_cite = QLabel("Using ATMOS in a publication? Please cite Lee & Kang, Data Intelligence Lab @ PNU")
+        self.lbl_cite.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_cite.setStyleSheet("font-size: 8pt; color: #64748B; margin-top: 10px;")
+        layout.addWidget(self.lbl_cite)
+
         layout.addStretch(3)
 
         self._timer = QTimer(self)
@@ -976,11 +996,13 @@ class _WelcomeScreen(QWidget):
             self.lbl_title.setStyleSheet("font-size: 38pt; font-weight: 300; color: #E6EDF3; margin-bottom: 6px;")
             self.lbl_prompt.setStyleSheet("font-size: 10pt; color: #CBD5E1; margin-top: 4px;")
             self.lbl_formats.setStyleSheet("font-size: 8.5pt; color: #64748B; margin-bottom: 10px;")
+            self.lbl_cite.setStyleSheet("font-size: 8pt; color: #64748B; margin-top: 10px;")
         else:
             self.lbl_brand.setStyleSheet("font-size: 13pt; font-weight: 300; color: #475569;")
             self.lbl_title.setStyleSheet("font-size: 38pt; font-weight: 300; color: #0F172A; margin-bottom: 6px;")
             self.lbl_prompt.setStyleSheet("font-size: 10pt; color: #334155; margin-top: 4px;")
             self.lbl_formats.setStyleSheet("font-size: 8.5pt; color: #475569; margin-bottom: 10px;")
+            self.lbl_cite.setStyleSheet("font-size: 8pt; color: #475569; margin-top: 10px;")
         self.emblem_box.set_backdrop_mode(self.backdrop_mode)
         self.update()
 
@@ -998,7 +1020,7 @@ class _WelcomeScreen(QWidget):
 
 
 class AtomicStudioQtWindow(QMainWindow):
-    """PySide6 + OpenGL 3.3 commercial desktop studio for Atomic Blender."""
+    """PySide6 + OpenGL 3.3 commercial desktop studio for ATMOS."""
 
     def __init__(
         self,
@@ -1009,7 +1031,7 @@ class AtomicStudioQtWindow(QMainWindow):
         enable_welcome_cycles: bool | None = None,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("Atomic Blender Studio — Desktop Client")
+        self.setWindowTitle("ATMOS — Atomic Modeling Studio")
         self.setAcceptDrops(True)
 
         screen = QApplication.primaryScreen()
@@ -1267,8 +1289,12 @@ class AtomicStudioQtWindow(QMainWindow):
         self.btn_redo = QPushButton("Redo")
         self.btn_redo.setToolTip("Redo visual edit (Ctrl+Y)")
         self.btn_redo.clicked.connect(self.redo)
+        self.btn_cite = QPushButton("Cite")
+        self.btn_cite.setToolTip("How to cite ATMOS in publications (BibTeX)")
+        self.btn_cite.clicked.connect(self._show_citation_dialog)
         self.btn_shortcuts = QPushButton("?")
-        self.btn_shortcuts.setMaximumWidth(28)
+        self.btn_shortcuts.setProperty("iconbtn", "true")
+        self.btn_shortcuts.setFixedSize(28, 26)
         self.btn_shortcuts.setToolTip("Show keyboard & mouse shortcuts (F1)")
         self.btn_shortcuts.clicked.connect(self._show_shortcuts_dialog)
         self.btn_log = QPushButton("Log")
@@ -1279,7 +1305,7 @@ class AtomicStudioQtWindow(QMainWindow):
         for w_item in (self.btn_fit, self.btn_save_view, self.btn_copy, lbl_bd, self.combo_backdrop):
             tb_layout.addWidget(w_item)
         tb_layout.addStretch(1)
-        for w_item in (self.btn_undo, self.btn_redo, self.btn_shortcuts, self.btn_log):
+        for w_item in (self.btn_undo, self.btn_redo, self.btn_cite, self.btn_shortcuts, self.btn_log):
             tb_layout.addWidget(w_item)
         ws_layout.addWidget(tb)
 
@@ -4984,7 +5010,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self._task_start = time.monotonic()
         self._render_cancelled = False
         self._set_busy(True, "Running High-Res Cycles render...")
-        self._append_log(f"$ atomic-blender {' '.join(args)}")
+        self._append_log(f"$ atmos {' '.join(args)}")
 
         def worker() -> None:
             proc = self._popen_cli(args)
@@ -5531,6 +5557,38 @@ class AtomicStudioQtWindow(QMainWindow):
             "  • F1 or ?: Show this shortcuts dialog"
         )
         QMessageBox.information(self, "Keyboard & Mouse Shortcuts", msg)
+
+    def _show_citation_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Cite ATMOS")
+        dlg.resize(540, 290)
+        v = QVBoxLayout(dlg)
+        v.setSpacing(8)
+        lbl = QLabel(ATMOS_CITATION_TEXT)
+        lbl.setWordWrap(True)
+        v.addWidget(lbl)
+
+        box = QPlainTextEdit()
+        box.setReadOnly(True)
+        box.setPlainText(ATMOS_BIBTEX)
+        v.addWidget(box, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_copy = QPushButton("Copy BibTeX")
+        btn_copy.setProperty("primary", "true")
+        btn_copy.clicked.connect(
+            lambda: (
+                QApplication.clipboard().setText(ATMOS_BIBTEX),
+                self.lbl_status.setText("Copied ATMOS BibTeX citation to clipboard"),
+            )
+        )
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_copy)
+        btn_row.addWidget(btn_close)
+        v.addLayout(btn_row)
+        dlg.exec()
 
     def dragEnterEvent(self, event: Any) -> None:
         if event.mimeData().hasUrls():

@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "ATMOS: Atomic Modeling Studio for Publication-Grade Crystal and Atomistic Visualization"
+message: "If you use ATMOS (atmos-studio) in your research or publications, please cite this software using the metadata below."
+type: software
+authors:
+  - family-names: Lee
+    given-names: Huiyeol
+    affiliation: "Data Intelligence Lab, Department of Nanoenergy Engineering, Pusan National University"
+  - family-names: Kang
+    given-names: Joonhee
+    email: "j.kang@pusan.ac.kr"
+    affiliation: "Data Intelligence Lab, Department of Nanoenergy Engineering, Pusan National University"
+repository-code: "https://github.com/polar2251/atmos-studio"
+url: "https://github.com/dilab-pnu/atmos"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-01"
+keywords:
+  - atomic visualization
+  - crystal structure
+  - blender cycles
+  - computational materials science
+  - dft
+  - mlip

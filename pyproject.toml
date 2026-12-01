@@ -3,9 +3,9 @@ requires = ["setuptools>=61,<75", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "atomic-blender"
+name = "atmos-studio"
 version = "0.1.0"
-description = "Reusable publication-quality atomic structure renderer using ASE and Blender Cycles"
+description = "ATMOS — Publication-quality atomic & crystal structure studio using ASE, OpenGL, and Blender Cycles"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -22,14 +22,18 @@ qt = [
 ]
 
 [project.scripts]
+atmos = "atomic_blender.cli:main"
+atmos-studio = "atomic_blender.cli:main"
 atomic-blender = "atomic_blender.cli:main"
 
 [project.gui-scripts]
+atmos-gui = "atomic_blender.gui:main"
+AtmosStudio = "atomic_blender.gui:main"
 atomic-blender-gui = "atomic_blender.gui:main"
 AtomicBlenderStudio = "atomic_blender.gui:main"
 
 [tool.setuptools.packages.find]
-include = ["atomic_blender*"]
+include = ["atomic_blender*", "atmos_studio*"]
 
 [tool.setuptools.package-data]
 atomic_blender = ["styles/*.json", "addon/atomic_blender_studio/*.py", "assets/*", "skills/*/*.md", "skills/*/*/*.yaml"]

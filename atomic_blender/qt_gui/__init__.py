@@ -49,9 +49,9 @@ def launch_qt_gui(
     initial_style: str | None = None,
     initial_view: str | None = None,
 ) -> int:
-    """Launch the PySide6 + OpenGL Atomic Blender Studio desktop application."""
+    """Launch the PySide6 + OpenGL ATMOS desktop application."""
     if not HAS_PYSIDE6:
-        raise RuntimeError("PySide6 is not installed. Install with: pip install 'atomic-blender[qt]'")
+        raise RuntimeError("PySide6 is not installed. Install with: pip install 'atmos-studio[qt]'")
 
     from PySide6.QtCore import QCoreApplication, Qt
     from PySide6.QtGui import QIcon, QSurfaceFormat
@@ -77,8 +77,8 @@ def launch_qt_gui(
         )
         app = QApplication(sys.argv[:1])
 
-    app.setApplicationName("Atomic Blender Studio")
-    app.setOrganizationName("AtomicBlenderStudio")
+    app.setApplicationName("ATMOS")
+    app.setOrganizationName("DILabPNU")
     apply_studio_theme(app)
 
     try:

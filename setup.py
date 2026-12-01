@@ -1,10 +1,10 @@
 from setuptools import find_packages, setup
 
 setup(
-    name="atomic-blender",
+    name="atmos-studio",
     version="0.1.0",
     license="MIT",
-    packages=find_packages(include=["atomic_blender*"]),
+    packages=find_packages(include=["atomic_blender*", "atmos_studio*"]),
     install_requires=["ase>=3.22", "numpy>=1.22", "pillow>=9.0"],
     package_data={
         "atomic_blender": [
@@ -15,7 +15,10 @@ setup(
     include_package_data=True,
     entry_points={
         "console_scripts": [
+            "atmos=atomic_blender.cli:main",
+            "atmos-studio=atomic_blender.cli:main",
             "atomic-blender=atomic_blender.cli:main",
+            "atmos-gui=atomic_blender.gui:main",
             "atomic-blender-gui=atomic_blender.gui:main",
         ]
     },

@@ -1,4 +1,0 @@
-interface:
-  display_name: "Atomic Blender Studio"
-  short_description: "Headless publication atomic & crystal renderer (ASE + Blender Cycles)"
-  default_prompt: "Use $atomic-blender to render a publication-quality figure of this atomic structure."

@@ -127,8 +127,8 @@ class TestAtomicBlender(unittest.TestCase):
         self.assertEqual(pkg_addon.read_text(encoding="utf-8"), root_addon.read_text(encoding="utf-8"))
 
         for rel_skill in (
-            Path("atomic-blender") / "SKILL.md",
-            Path("atomic-blender") / "agents" / "openai.yaml",
+            Path("atmos") / "SKILL.md",
+            Path("atmos") / "agents" / "openai.yaml",
         ):
             pkg_sk = package_dir() / "skills" / rel_skill
             root_sk = repo_root / "skills" / rel_skill
@@ -1269,7 +1269,7 @@ class TestAtomicBlender(unittest.TestCase):
             self.assertFalse(parsed.no_desktop)
 
             if os.name == "nt":
-                fake_exe = tmp_path / "AtomicBlenderStudio.exe"
+                fake_exe = tmp_path / "AtmosStudio.exe"
                 fake_exe.write_text("stub", encoding="utf-8")
                 desk_dir = tmp_path / "Desktop"
                 start_dir = tmp_path / "StartMenu"
@@ -1283,7 +1283,7 @@ class TestAtomicBlender(unittest.TestCase):
                 self.assertEqual(len(links), 2)
                 for lnk in links:
                     self.assertTrue(lnk.is_file())
-                    self.assertEqual(lnk.name, "Atomic Blender Studio.lnk")
+                    self.assertEqual(lnk.name, "ATMOS.lnk")
                 import subprocess
 
                 desc_res = subprocess.run(
@@ -1301,7 +1301,7 @@ class TestAtomicBlender(unittest.TestCase):
                 )
                 desc_val = desc_res.stdout.strip()
                 self.assertNotIn("?", desc_val)
-                self.assertEqual(desc_val, "Atomic Blender Studio - Publication Atomic Structure Renderer")
+                self.assertEqual(desc_val, "ATMOS - Publication Atomic Structure Studio")
 
     def test_review_fixes_pbc_polyhedra_scalebar_batch_neb_and_spatial_contacts(self) -> None:
         import time
@@ -1533,14 +1533,14 @@ class TestAtomicBlender(unittest.TestCase):
             self.assertEqual(app.canvas.find_withtag("welcome_style_desc"), ())
             self.assertEqual(app.canvas.find_withtag("welcome_dots"), ())
             self.assertEqual(app.canvas.itemcget(title_ids[0], "text"), "Welcome")
-            self.assertEqual(app.canvas.itemcget(sub_ids[0], "text"), "Atomic Blender Studio")
+            self.assertEqual(app.canvas.itemcget(sub_ids[0], "text"), "ATMOS")
             title_font = app.canvas.itemcget(title_ids[0], "font")
             self.assertIn("64", title_font)
             self.assertIn("Light", title_font)
             self.assertIn("Drag & drop", app.canvas.itemcget(drag_ids[0], "text"))
             self.assertIn("CIF", app.canvas.itemcget(fmt_ids[0], "text"))
 
-            # Atomic Blender Studio sits directly above Welcome with tightened halved gap
+            # ATMOS sits directly above Welcome with tightened halved gap
             sub_bbox = app.canvas.bbox(sub_ids[0])
             title_bbox = app.canvas.bbox(title_ids[0])
             atom_bbox = app.canvas.bbox(atom_ids[0])
@@ -2295,26 +2295,26 @@ class TestAtomicBlender(unittest.TestCase):
             installed = install_agent_skills(target="all", home_dir=fake_home)
             self.assertGreaterEqual(len(installed), 6)
 
-            ag_dir = fake_home / ".gemini" / "config" / "plugins" / "atomic-blender-studio"
+            ag_dir = fake_home / ".gemini" / "config" / "plugins" / "atmos-studio"
             self.assertTrue((ag_dir / "plugin.json").is_file())
-            self.assertTrue((ag_dir / "skills" / "atomic-blender" / "SKILL.md").is_file())
+            self.assertTrue((ag_dir / "skills" / "atmos" / "SKILL.md").is_file())
             self.assertTrue((ag_dir / "assets" / "logo.png").is_file())
             plug_meta = json.loads((ag_dir / "plugin.json").read_text(encoding="utf-8"))
-            self.assertEqual(plug_meta["name"], "atomic-blender-studio")
+            self.assertEqual(plug_meta["name"], "atmos-studio")
             self.assertEqual(plug_meta["logo"], "assets/logo.png")
             self.assertEqual(len(plug_meta["suggestedPrompts"]), 3)
 
-            cl_md = fake_home / ".claude" / "skills" / "atomic-blender" / "SKILL.md"
+            cl_md = fake_home / ".claude" / "skills" / "atmos" / "SKILL.md"
             self.assertTrue(cl_md.is_file())
-            self.assertIn("atomic-blender render", cl_md.read_text(encoding="utf-8"))
+            self.assertIn("atmos render", cl_md.read_text(encoding="utf-8"))
 
-            cx_dir = fake_home / ".codex" / "skills" / "atomic-blender"
+            cx_dir = fake_home / ".codex" / "skills" / "atmos"
             self.assertTrue((cx_dir / "SKILL.md").is_file())
             self.assertTrue((cx_dir / "agents" / "openai.yaml").is_file())
 
             custom_dest = Path(tmp) / "custom_skills"
             dest_paths = install_agent_skills(dest_dir=custom_dest)
-            self.assertTrue((custom_dest / "atomic-blender" / "SKILL.md").is_file())
+            self.assertTrue((custom_dest / "atmos" / "SKILL.md").is_file())
             self.assertEqual(len(dest_paths), 2)
 
     def test_inspect_command_and_extended_render_cli_flags(self) -> None:
