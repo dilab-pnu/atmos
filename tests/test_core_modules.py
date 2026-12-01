@@ -156,12 +156,13 @@ class TestCoreModules(unittest.TestCase):
         self.assertFalse(prompt.startswith("---"))
 
         providers = core.discover_ai_providers(probe_ollama_http=False)
-        self.assertEqual([p.id for p in providers], ["copilot", "ollama", "codex", "gemini", "groq", "claude"])
+        self.assertEqual([p.id for p in providers], ["gemini", "groq", "ollama", "copilot", "codex", "claude"])
         free_map = {p.id: p.free_tier for p in providers}
         self.assertEqual(
             free_map,
-            {"copilot": True, "ollama": True, "codex": True, "gemini": True, "groq": True, "claude": False},
+            {"gemini": True, "groq": True, "ollama": True, "copilot": True, "codex": False, "claude": False},
         )
+        self.assertTrue(all(p.quota_hint for p in providers))
         claude_p = next(p for p in providers if p.id == "claude")
         self.assertEqual(claude_p.login_cmd[1:], ["auth", "login"])
 
@@ -218,8 +219,36 @@ class TestCoreModules(unittest.TestCase):
             self.assertEqual(err, "")
             cmd_used = m_run.call_args.args[0]
             self.assertNotIn("-p", cmd_used)
+            self.assertIn("--silent", cmd_used)
             self.assertIn("--available-tools", cmd_used)
             self.assertEqual(m_run.call_args.kwargs.get("input"), "Test\n---multiline")
+
+            # Unavailable model falls back automatically to --model auto
+            m_run.side_effect = [
+                SimpleNamespace(returncode=1, stdout="", stderr='Execution failed: Model "gpt-4.1" is not available.'),
+                SimpleNamespace(returncode=0, stdout='{"reply":"fallback ok","actions":[]}', stderr=""),
+            ]
+            rep2, acts2, err2 = core.run_ai_copilot_turn(cop_p, "Test fallback", model="gpt-4.1")
+            self.assertEqual(rep2, "fallback ok")
+            self.assertEqual(err2, "")
+            self.assertEqual(m_run.call_count, 3)
+            self.assertEqual(m_run.call_args.args[0][-1], "auto")
+
+        # Offline Ollama must report False even when executable is present, and filter sub-5B/embed models
+        ollama_p = core.AiProviderInfo(id="ollama", label="Ollama", executable="ollama.exe", installed=True)
+        with mock.patch("atomic_blender.core.ai_copilot._probe_ollama_models", return_value=(False, [])):
+            ok_off, det_off = core.check_provider_auth(ollama_p)
+            self.assertFalse(ok_off)
+            self.assertIn("offline", det_off.lower())
+        with mock.patch(
+            "atomic_blender.core.ai_copilot._probe_ollama_models",
+            return_value=(True, ["nomic-embed-text:latest", "llama3.2", "qwen3.5:9b"]),
+        ):
+            ok_on, det_on = core.check_provider_auth(ollama_p)
+            self.assertTrue(ok_on)
+            self.assertEqual(ollama_p.available_models, ["qwen3.5:9b"])
+            self.assertEqual(ollama_p.default_model, "qwen3.5:9b")
+            self.assertIn("1 local model", det_on)
 
     def test_translate_cli_to_actions_and_unified_response(self) -> None:
         import atmos_studio
@@ -277,6 +306,7 @@ class TestCoreModules(unittest.TestCase):
             (codex_dir / "models_cache.json").write_text(
                 json.dumps({
                     "models": [
+                        {"slug": "gpt-6-luna", "visibility": "list", "priority": 3},
                         {"slug": "gpt-6.1-sol", "visibility": "list", "priority": 2},
                         {"slug": "gpt-6.2-sol", "visibility": "list", "priority": 1},
                         {"slug": "hidden-model", "visibility": "hide", "priority": 0},
@@ -287,7 +317,7 @@ class TestCoreModules(unittest.TestCase):
             claude_dir = fake_home / ".claude"
             claude_dir.mkdir(parents=True)
             (claude_dir / "settings.json").write_text(
-                json.dumps({"model": "opus", "modelSettings": {"claude-sonnet-4-6": {}}}),
+                json.dumps({"model": "opus", "modelSettings": {"claude-sonnet-4-6": {}, "haiku": {}}}),
                 encoding="utf-8",
             )
             from atomic_blender.core import ai_copilot as ai_cop
@@ -299,10 +329,13 @@ class TestCoreModules(unittest.TestCase):
             self.assertEqual(codex_mods[0], "auto")
             self.assertIn("gpt-6.2-astra", codex_mods)
             self.assertIn("gpt-6.2-sol", codex_mods)
+            self.assertIn("gpt-6-luna", codex_mods)
+            self.assertNotIn("gpt-6.1-sol", codex_mods)
             self.assertNotIn("hidden-model", codex_mods)
             self.assertEqual(claude_mods[0], "auto")
             self.assertIn("opus", claude_mods)
             self.assertIn("claude-sonnet-4-6", claude_mods)
+            self.assertNotIn("haiku", claude_mods)
 
         per_atom_acts = core.translate_cli_to_actions(
             "atomic-blender render --texture glossy --atom-color 0=#22AAFF Pt=#CCCCCC "

@@ -2009,8 +2009,8 @@ class AtomicStudioQtWindow(QMainWindow):
         self.ai_chat_box.setReadOnly(True)
         self.ai_chat_box.setMinimumHeight(185)
         self.ai_chat_box.setPlainText(
-            "Studio Agent ($0 Free options: GitHub Copilot, Ollama, Gemini Key, Groq Key, or ChatGPT Codex).\n"
-            "• Armed with the built-in Studio Skill covering all tabs, materials, polyhedra, bonds, lighting & Bokeh.\n"
+            "Studio Agent — Free ($0): Gemini, Groq, Ollama (Unlimited), GitHub Copilot (50/mo) · Paid CLI: ChatGPT Plus/Pro, Claude Pro/Max.\n"
+            "• Armed with the built-in Studio Skill covering styles, per-atom appearance, polyhedra, bonds, lighting & Bokeh.\n"
             "• Press Ctrl+Z anytime to undo an entire Agent turn."
         )
         chl.addWidget(self.ai_chat_box, 1)
@@ -2044,12 +2044,18 @@ class AtomicStudioQtWindow(QMainWindow):
     @staticmethod
     def _format_ai_provider_item(prov: AiProviderInfo) -> str:
         if not prov.installed:
-            return f"{prov.label} (not found)"
+            return f"{prov.label} · Not installed"
         if prov.authenticated:
             return f"{prov.label} · Ready"
-        if prov.free_tier:
-            return f"{prov.label} · Free OK"
-        return prov.label
+        if prov.id == "ollama":
+            low = (prov.auth_detail or "").lower()
+            tag = "No model" if "model" in low else "Offline"
+            return f"{prov.label} · {tag}"
+        if prov.auth_kind in ("api_key", "hybrid") and not prov.executable:
+            return f"{prov.label} · Key needed"
+        if prov.auth_kind == "hybrid":
+            return f"{prov.label} · Key / Sign in"
+        return f"{prov.label} · Sign in"
 
     def _current_ai_provider(self) -> AiProviderInfo | None:
         idx = self.combo_ai_provider.currentIndex() if hasattr(self, "combo_ai_provider") else -1
@@ -2191,26 +2197,28 @@ class AtomicStudioQtWindow(QMainWindow):
             self.combo_ai_model.blockSignals(False)
 
         if prov is None:
+            self.combo_ai_provider.setToolTip("Select Studio Agent backend")
             self.lbl_ai_status.setStyleSheet("")
             self.lbl_ai_status.setText("No backend configured.")
             self.btn_ai_login.show()
             self.btn_ai_login.setEnabled(False)
             self.btn_ai_key.hide()
             return
+        self.combo_ai_provider.setToolTip(prov.quota_hint or "Select Studio Agent backend")
         if not prov.installed:
             self.btn_ai_key.hide()
             self.btn_ai_login.show()
             self.btn_ai_login.setEnabled(False)
             self.btn_ai_login.setText("Sign In")
             self.lbl_ai_status.setStyleSheet("")
-            self.lbl_ai_status.setText(prov.install_hint)
+            self.lbl_ai_status.setText(f"{prov.install_hint}\n{prov.quota_hint}".strip())
         elif prov.authenticated:
             self.btn_ai_login.hide()
             self.btn_ai_key.setVisible(prov.auth_kind in ("api_key", "hybrid"))
             detail = prov.auth_detail or "Ready"
             vision = " · Vision ON" if prov.supports_image else ""
             self.lbl_ai_status.setStyleSheet("color: #34D399; font-size: 8.5pt;")
-            self.lbl_ai_status.setText(f"● {detail}{vision}")
+            self.lbl_ai_status.setText(f"● {detail}{vision}\n{prov.quota_hint}".strip())
         else:
             self.btn_ai_key.hide()
             self.btn_ai_login.show()
@@ -2225,11 +2233,12 @@ class AtomicStudioQtWindow(QMainWindow):
                 self.btn_ai_login.setText("Sign In")
             self.lbl_ai_status.setStyleSheet("")
             if prov.id == "ollama":
-                self.lbl_ai_status.setText(prov.auth_detail or prov.install_hint)
+                self.lbl_ai_status.setText(f"{prov.auth_detail or prov.install_hint}\n{prov.quota_hint}".strip())
             elif prov.free_tier:
-                self.lbl_ai_status.setText("Free / subscription supported — click button above to connect.")
+                msg_top = prov.auth_detail or "Free / subscription supported — click button above to connect."
+                self.lbl_ai_status.setText(f"{msg_top}\n{prov.quota_hint}".strip())
             else:
-                self.lbl_ai_status.setText("Requires Claude Pro / Max CLI subscription.")
+                self.lbl_ai_status.setText((prov.quota_hint or prov.install_hint).strip())
 
     def _on_ai_model_changed(self, text: str) -> None:
         prov = self._current_ai_provider()
