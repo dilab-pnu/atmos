@@ -91,9 +91,17 @@ def _candidate_blender_paths() -> list[Path]:
             for match in sorted(glob.glob(pat), reverse=True):
                 candidates.append(Path(match))
     elif sys.platform == "darwin":
+        for pat in (
+            "/Applications/Blender*.app/Contents/MacOS/Blender",
+            str(Path.home() / "Applications/Blender*.app/Contents/MacOS/Blender"),
+        ):
+            for match in sorted(glob.glob(pat), reverse=True):
+                candidates.append(Path(match))
         candidates.extend([
             Path("/Applications/Blender.app/Contents/MacOS/Blender"),
             Path.home() / "Applications/Blender.app/Contents/MacOS/Blender",
+            Path("/opt/homebrew/bin/blender"),
+            Path("/usr/local/bin/blender"),
         ])
     else:
         candidates.extend([
@@ -1682,9 +1690,52 @@ def cmd_gui(args: argparse.Namespace) -> int:
             if backend == "qt":
                 raise
 
-    from atomic_blender.gui import launch_gui
+    try:
+        from atomic_blender.gui import launch_gui
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "Desktop GUI requires PySide6 (recommended) or Tkinter. "
+            "Install with: pip install --upgrade PySide6 PyOpenGL"
+        ) from exc
 
     return launch_gui(initial_input=initial)
+
+
+def gui_main(argv: list[str] | None = None) -> int:
+    """Entry point for GUI scripts (launches Qt OpenGL Studio without importing Tkinter upfront)."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if len(raw_argv) >= 2 and raw_argv[0] == "-m" and raw_argv[1] in ("atomic_blender.cli", "atmos_studio.cli"):
+        return main(raw_argv[2:])
+    parser = argparse.ArgumentParser(prog="atmos-gui", description="Launch ATMOS desktop GUI")
+    parser.add_argument("input", nargs="?", default=None, help="Optional structure file to prefill")
+    parser.add_argument("--style", default=None, help="Optional initial style name or style.json path")
+    parser.add_argument("--view", default=None, help="Optional initial view.json path")
+    parser.add_argument("--tk", action="store_true", help="Force legacy Tkinter desktop UI")
+    args = parser.parse_args(raw_argv)
+    if not args.tk:
+        try:
+            from atomic_blender.qt_gui import HAS_PYSIDE6, launch_qt_gui
+
+            if HAS_PYSIDE6:
+                return launch_qt_gui(
+                    initial_input=args.input,
+                    initial_style=args.style,
+                    initial_view=args.view,
+                )
+        except ImportError:
+            pass
+        except Exception:
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
+    try:
+        from atomic_blender.gui import launch_gui
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "Desktop GUI requires PySide6 (recommended) or Tkinter. "
+            "Install with: pip install --upgrade PySide6 PyOpenGL"
+        ) from exc
+    return launch_gui(initial_input=args.input)
 
 
 def build_parser() -> argparse.ArgumentParser:

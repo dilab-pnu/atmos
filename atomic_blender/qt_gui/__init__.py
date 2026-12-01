@@ -6,7 +6,8 @@ import os
 import sys
 import threading
 
-os.environ.setdefault("QT_OPENGL", "desktop")
+if sys.platform == "win32":
+    os.environ.setdefault("QT_OPENGL", "desktop")
 
 _GL_WARMUP_LOCK = threading.Lock()
 _GL_WARMED = False
@@ -62,7 +63,11 @@ def launch_qt_gui(
 
     fmt = QSurfaceFormat()
     fmt.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)
-    fmt.setVersion(3, 3)
+    if sys.platform == "darwin":
+        fmt.setVersion(4, 1)
+        fmt.setStencilBufferSize(8)
+    else:
+        fmt.setVersion(3, 3)
     fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
     fmt.setDepthBufferSize(24)
     QSurfaceFormat.setDefaultFormat(fmt)

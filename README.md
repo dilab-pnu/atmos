@@ -67,17 +67,19 @@ atmos render examples/dilab_specimens/03_con4_graphene_sac/03_con4_graphene_sac.
 
 ## Requirements
 
-- **Python** `>= 3.10` with `ase >= 3.22`, `numpy`, `pillow`, and for the desktop GUI: `PySide6 >= 6.6` and `PyOpenGL >= 3.1.7` (`pip install -e ".[qt]"` or `pip install ".[qt]"`).
-- **Blender** `4.x` or `5.x` (tested on Blender 4.x / 5.x LTS with Cycles OptiX/CUDA/CPU) — optional if you only need the 60fps OpenGL viewport, required for Cycles raytracing and `.blend` export.
+- **Python** `>= 3.10` (tested through Python 3.13/3.14 & `pip >= 25/26`) with `ase >= 3.22`, `numpy`, `pillow`, `PySide6 >= 6.6` (bundled by default), and `PyOpenGL >= 3.1.7`.
+- **Blender** `4.x` or `5.x` (tested on Blender 4.x / 5.x LTS with Cycles OptiX / CUDA / Apple Metal / CPU) — optional if you only need the 60fps OpenGL viewport, required for Cycles raytracing and `.blend` export.
 
 ## Installation
 
-Install with desktop GUI dependencies (`PySide6` + `PyOpenGL`):
+Install directly via `pip` (modern `pip >= 25/26` compatible; desktop GUI included by default):
 
 ```bash
-pip install "git+https://github.com/polar2251/atmos-studio.git#egg=atmos-studio[qt]"
+pip install git+https://github.com/polar2251/atmos-studio.git
 # or from the DI Lab organization mirror:
-pip install "git+https://github.com/dilab-pnu/atmos.git#egg=atmos-studio[qt]"
+pip install git+https://github.com/dilab-pnu/atmos.git
+# or PEP 508 explicit extra syntax:
+pip install "atmos-studio[qt] @ git+https://github.com/dilab-pnu/atmos.git"
 ```
 
 Or clone and install locally:
@@ -86,7 +88,7 @@ Or clone and install locally:
 git clone https://github.com/polar2251/atmos-studio.git
 # (or: git clone https://github.com/dilab-pnu/atmos.git)
 cd atmos-studio
-pip install ".[qt]"          # standard self-contained install
+pip install .                # standard self-contained install (includes Qt + OpenGL GUI)
 # or: pip install -e ".[qt]" # editable development install
 ```
 

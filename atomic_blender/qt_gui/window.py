@@ -1153,7 +1153,11 @@ class AtomicStudioQtWindow(QMainWindow):
                 self._apply_loaded_view_state(self._view_file_value)
             if self._enable_welcome_cycles:
                 blender_exe = self.entry_blender.text().strip()
-                if blender_exe and Path(blender_exe).is_file():
+                welcome_cache_ok = True
+                if sys.platform == "darwin":
+                    cache_dir = Path.home() / ".atomic_blender" / "cache" / "welcome_v2"
+                    welcome_cache_ok = all((cache_dir / f"final_{k:02d}.png").is_file() for k in range(N_WELCOME_FRAMES))
+                if welcome_cache_ok and blender_exe and Path(blender_exe).is_file():
                     QTimer.singleShot(250, lambda b=blender_exe: self._start_welcome_cycles_if_open(b))
         if self._prompt_missing_blender:
             QTimer.singleShot(150, self._probe_ai_auth_async)
@@ -4952,6 +4956,11 @@ class AtomicStudioQtWindow(QMainWindow):
                     proc.kill()
             except Exception:
                 pass
+        if hasattr(self._preview_worker, "cancel_active"):
+            try:
+                self._preview_worker.cancel_active()
+            except Exception:
+                pass
         self._append_log("Render cancelled by user.")
         self.lbl_status.setText("Cancelling render...")
 
@@ -4972,7 +4981,8 @@ class AtomicStudioQtWindow(QMainWindow):
             return None
 
     def _on_render(self) -> None:
-        if self._busy or self._ensure_blender_ready() is None:
+        blender_ready_exe = self._ensure_blender_ready()
+        if self._busy or blender_ready_exe is None:
             return
         try:
             cfg = self._collect_config()
@@ -5012,7 +5022,53 @@ class AtomicStudioQtWindow(QMainWindow):
         self._set_busy(True, "Running High-Res Cycles render...")
         self._append_log(f"$ atmos {' '.join(args)}")
 
+        use_warm = (
+            isinstance(self._preview_worker, BlenderPreviewWorker)
+            and hasattr(self._preview_worker, "render_final")
+            and not cli_cfg.save_blend
+            and Path(cli_cfg.input_path).suffix.lower() == ".json"
+            and tuple(cli_cfg.replicate) == (1, 1, 1)
+        )
+        warm_payload: dict[str, Any] | None = None
+        if use_warm:
+            try:
+                style_arg = str(resolve_style_path(cli_cfg.style))
+                view_arg = cli_cfg.view_file if cli_cfg.view_mode == "file" else cli_cfg.view_preset
+                crop_z_val = (
+                    "auto"
+                    if cli_cfg.crop_z_mode == "auto"
+                    else (cli_cfg.crop_z_custom if cli_cfg.crop_z_mode == "custom" else None)
+                )
+                self._preview_seq += 1
+                warm_payload = {
+                    "action": "render",
+                    "mode": "final",
+                    "seq": self._preview_seq,
+                    "blender_exe": blender_ready_exe,
+                    "structure": str(Path(cli_cfg.input_path).resolve()),
+                    "style": style_arg,
+                    "crop_z": crop_z_val,
+                    "resolution": [int(cli_cfg.resolution[0]), int(cli_cfg.resolution[1])],
+                    "samples": int(cli_cfg.samples),
+                    "bonds": None if cli_cfg.bonds == "style" else cli_cfg.bonds,
+                    "bond_color": None if cli_cfg.bond_color == "style" else cli_cfg.bond_color,
+                    "radius_scale": float(cli_cfg.radius_scale),
+                    "no_cell": not bool(cli_cfg.show_cell),
+                    "fit_view": bool(cli_cfg.fit_view),
+                    "view": view_arg,
+                    "out": str(out_png.resolve()),
+                }
+            except Exception:
+                warm_payload = None
+
         def worker() -> None:
+            if warm_payload is not None:
+                rc = self._preview_worker.render_final(
+                    warm_payload,
+                    on_log=lambda line: self._bridge.render_log.emit(line),
+                )
+                self._bridge.render_done.emit("render", int(rc), str(out_png))
+                return
             proc = self._popen_cli(args)
             self._active_render_proc = proc
             try:
