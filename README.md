@@ -10,6 +10,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/polar2251/atmos-studio/actions/workflows/ci.yml"><img src="https://github.com/polar2251/atmos-studio/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-1E7A56.svg" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Python-3.10%2B-356996.svg" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/Blender-4.x%20%7C%205.x-2B8C9E.svg" alt="Blender 4.x | 5.x">
+</p>
+
+<p align="center">
   <img src="examples/renders/fcc_cu_bulk.png" width="30%" alt="FCC Cu bulk">
   <img src="examples/renders/water_box.png" width="30%" alt="Periodic water box">
   <img src="examples/renders/co_on_pt111.png" width="30%" alt="CO on Pt(111) slab">
@@ -250,6 +257,30 @@ Built-in styles live in `styles/*.json` (`default`, `studio`, `matte`, `ball_and
   - [`01_li2mno3_c2m/`](examples/dilab_specimens/01_li2mno3_c2m/README.md) — Monoclinic Li₂MnO₃ (*Chem. Mater.* 2024)
   - [`02_lips_synthesis_md/`](examples/dilab_specimens/02_lips_synthesis_md/README.md) — Li₂S + PₓSᵧ MLIP synthesis snapshot (*Chem. Eng. J.* 2026)
   - [`03_con4_graphene_sac/`](examples/dilab_specimens/03_con4_graphene_sac/README.md) — Planar Co–N₄ graphene SAC (*Nanoscale* 2026)
+
+---
+
+## Comparison with Related Visualization Packages
+
+| Capability | **ATMOS** | **VESTA** | **OVITO** | **PyMOL** | **`batoms` (Beautiful Atoms)** | **MolecularNodes** |
+|---|---|---|---|---|---|---|
+| Standalone 60fps scientific viewport (no Blender UI required) | **Yes** (PySide6 + OpenGL 3.3) | Yes (native) | Yes (native) | Yes (native) | No (inside Blender) | No (inside Blender) |
+| Built-in persistent Cycles path-tracing daemon | **Yes** (`BlenderPreviewWorker`) | No | No (OSPRay / Tachyon) | Partial (raytracer) | Uses Blender directly | Uses Blender directly |
+| Coordination polyhedra & crystallographic axes/planes | **Yes** (automated + beveled) | Yes (native) | Partial (modifiers) | No | Yes | Biomolecular focus |
+| Declarative JSON separation (`.style.json` + `.view.json`) | **Yes** | Partial (`.vesta` XML) | Python/state scripts | `.pse` sessions | Python scripts | `.blend` / Geometry Nodes |
+| Headless CLI batch rendering (`POSCAR`/`CIF`/`XYZ`/LAMMPS) | **Yes** (`atmos render`) | GUI export | Python API (`ovitos`) | CLI / `-c` scripts | Blender `--python` | Blender `--python` |
+| Per-atom light emitters, optical halo & Bokeh DOF | **Yes** | No | No | No | Manual shader setup | Manual shader setup |
+| Unified natural-language Agent + CLI skill (`SKILL.md`) | **Yes** (Gemini / Codex / Claude) | No | No | No | No | No |
+
+---
+
+## Performance Benchmarks
+
+Measured via [`benchmarks/benchmark_atmos.py`](benchmarks/benchmark_atmos.py) (see [`benchmarks/README.md`](benchmarks/README.md) and [`benchmarks/results.json`](benchmarks/results.json)) on Windows 11 (`AMD64`, 16 cores, Python `3.10.0`, NumPy `2.2.6`, ASE `3.29.0`, Blender `5.2.3 LTS`):
+
+- **O(N) Scene Preparation**: Cubic FCC Cu supercells scale cleanly from **6.96 ms** (108 atoms, 450 bonds) to **57.4 ms** (864 atoms), **228.8 ms** (2,916 atoms), **578.7 ms** (6,912 atoms), and **1,156.3 ms** (13,500 atoms, 75,690 bonds).
+- **Coordination Polyhedra Detection (BaTiO₃)**: **6.05 ms** (40 atoms, 8 octahedra), **53.0 ms** (320 atoms, 64 octahedra), **221.1 ms** (1,080 atoms, 216 octahedra), and **735.3 ms** (2,560 atoms, 512 octahedra).
+- **Warm Cycles Daemon vs. Cold CLI** (108 Cu atoms, `480 × 360`, 8 samples): Cold headless CLI takes **2,445.9 ms** median; persistent daemon final-quality rendering drops to **538.3 ms** (**4.54× faster**), and cached-geometry camera rotation completes in **30.7 ms** (**79.73× faster**).
 
 ---
 

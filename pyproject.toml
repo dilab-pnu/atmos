@@ -9,6 +9,34 @@ description = "ATMOS — Publication-quality atomic & crystal structure studio u
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
+authors = [
+    { name = "Huiyeol Lee" },
+    { name = "Joonhee Kang", email = "j.kang@pusan.ac.kr" },
+]
+keywords = [
+    "atomic-visualization",
+    "crystal-structure",
+    "blender",
+    "cycles",
+    "materials-science",
+    "dft",
+    "mlip",
+    "ase",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
 dependencies = [
     "ase>=3.22",
     "numpy>=1.22",
@@ -16,6 +44,12 @@ dependencies = [
     "PySide6>=6.6; python_version < '3.16'",
     "PyOpenGL>=3.1.7",
 ]
+
+[project.urls]
+Homepage = "https://github.com/polar2251/atmos-studio"
+Repository = "https://github.com/polar2251/atmos-studio"
+Mirror = "https://github.com/dilab-pnu/atmos"
+Issues = "https://github.com/polar2251/atmos-studio/issues"
 
 [project.optional-dependencies]
 qt = [

@@ -131,6 +131,20 @@ QPushButton, QToolButton {{
     font-weight: 600;
 }}
 
+QFrame#ToolbarFrame QPushButton, QFrame#ToolbarFrame QToolButton {{
+    padding: 3px 5px;
+    font-size: 8pt;
+}}
+
+QFrame#ToolbarFrame QComboBox {{
+    padding: 2px 5px;
+    font-size: 8pt;
+}}
+
+QFrame#ToolbarFrame QLabel#MutedLabel {{
+    font-size: 8pt;
+}}
+
 QPushButton[iconbtn="true"], QToolButton[iconbtn="true"] {{
     padding: 0px;
 }}

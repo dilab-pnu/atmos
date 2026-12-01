@@ -1181,7 +1181,7 @@ class AtomicStudioQtWindow(QMainWindow):
         # ---- Left Sidebar ----
         self.sidebar = QFrame(self.splitter)
         self.sidebar.setObjectName("SidebarPanel")
-        self.sidebar.setMinimumWidth(308)
+        self.sidebar.setMinimumWidth(296)
         self.sidebar.setMaximumWidth(372)
         sb_layout = QVBoxLayout(self.sidebar)
         sb_layout.setContentsMargins(10, 10, 10, 10)
@@ -1267,8 +1267,8 @@ class AtomicStudioQtWindow(QMainWindow):
         tb = QFrame()
         tb.setObjectName("ToolbarFrame")
         tb_layout = QHBoxLayout(tb)
-        tb_layout.setContentsMargins(8, 5, 8, 5)
-        tb_layout.setSpacing(6)
+        tb_layout.setContentsMargins(4, 4, 4, 4)
+        tb_layout.setSpacing(3)
 
         self.btn_fit = QPushButton("Fit")
         self.btn_fit.setToolTip("Fit camera to structure (R or Home)")
@@ -1283,6 +1283,8 @@ class AtomicStudioQtWindow(QMainWindow):
         lbl_bd.setObjectName("MutedLabel")
         self.combo_backdrop = QComboBox()
         self.combo_backdrop.addItems(["Dark", "White", "Transparent"])
+        self.combo_backdrop.setMinimumContentsLength(6)
+        self.combo_backdrop.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_backdrop.setCurrentText("Dark")
         self.combo_backdrop.setToolTip("Viewport & welcome screen backdrop (Dark / White / Transparent mosaic)")
         self.combo_backdrop.currentTextChanged.connect(self._on_backdrop_changed)

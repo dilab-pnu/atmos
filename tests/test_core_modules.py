@@ -320,6 +320,25 @@ class TestCoreModules(unittest.TestCase):
             any(a["action"] == "set_display" and a.get("indices") == [0, 1] and a.get("atom_style") == "Ball and Stick" for a in per_atom_acts)
         )
 
+    def test_benchmark_script_quick_mode(self) -> None:
+        from benchmarks.benchmark_atmos import run_benchmarks
+
+        res = run_benchmarks(quick=True, include_blender=False)
+        self.assertEqual(res["mode"], "quick")
+        self.assertIsNone(res["blender_cycles"])
+        atomistic = res["atomistic_scaling"]
+        self.assertEqual([r["n_atoms"] for r in atomistic], [32, 256])
+        for row in atomistic:
+            self.assertGreater(row["n_bonds"], 0)
+            self.assertGreater(row["convert_ms"], 0.0)
+            self.assertGreater(row["bonds_ms"], 0.0)
+            self.assertGreater(row["viewport_scene_ms"], 0.0)
+        polyhedra = res["polyhedra_scaling"]
+        self.assertEqual(len(polyhedra), 1)
+        self.assertEqual(polyhedra[0]["n_atoms"], 40)
+        self.assertEqual(polyhedra[0]["n_polyhedra"], 8)
+        self.assertGreater(polyhedra[0]["polyhedra_ms"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
