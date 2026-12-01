@@ -153,6 +153,7 @@ class TestCoreModules(unittest.TestCase):
         self.assertIn("Li_4h", prompt)
         self.assertIn("USER: Hello", prompt)
         self.assertIn("Domain Publication Recipes", prompt)
+        self.assertFalse(prompt.startswith("---"))
 
         providers = core.discover_ai_providers(probe_ollama_http=False)
         self.assertEqual([p.id for p in providers], ["copilot", "ollama", "codex", "gemini", "groq", "claude"])
@@ -207,6 +208,18 @@ class TestCoreModules(unittest.TestCase):
             ok3, detail3 = core.check_provider_auth(claude_p)
             self.assertTrue(ok3)
             self.assertIn("claude.ai", detail3)
+
+        cop_p = core.AiProviderInfo(id="copilot", label="Copilot", executable="copilot.exe", installed=True)
+        with mock.patch("atomic_blender.core.ai_copilot.subprocess.run") as m_run:
+            m_run.return_value = SimpleNamespace(returncode=0, stdout='{"reply":"ok","actions":[]}', stderr="")
+            rep, acts, err = core.run_ai_copilot_turn(cop_p, "Test\n---multiline", model="gpt-4.1")
+            self.assertEqual(rep, "ok")
+            self.assertEqual(acts, [])
+            self.assertEqual(err, "")
+            cmd_used = m_run.call_args.args[0]
+            self.assertNotIn("-p", cmd_used)
+            self.assertIn("--available-tools", cmd_used)
+            self.assertEqual(m_run.call_args.kwargs.get("input"), "Test\n---multiline")
 
 
 if __name__ == "__main__":

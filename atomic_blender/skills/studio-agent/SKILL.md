@@ -41,7 +41,7 @@ Only emit actions relevant to the request. For pure questions, use `"actions": [
 8. `set_dof`:
    `enabled` (`bool`), `focus_selected` (`bool`), `focus_elements`, `focus_offset` (`-30.0..30.0`), `blur` (`0.05..2.0`).
 9. `set_camera`:
-   `preset` (`"iso"|"side-oblique"|"a"|"b"|"c"|"a*"|"b*"|"c*"`), `orbit_deg` (`[yaw, pitch]`), `pan` (`[dx, dy]`), `zoom` (`factor`), `fit` (`bool`), `replicate` (`[nx, ny, nz]`), `crop_z` (`"none"|"auto"|"bot,top"`).
+   `preset` (`"iso"|"side-oblique"|"a"|"b"|"c"|"a*"|"b*"|"c*"`), `orbit_deg` (`[yaw, pitch]`), `pan` (`[dx, dy]`), `zoom` (`magnification: >1.0 zooms IN, <1.0 zooms OUT, e.g. 1.5 = 1.5x closer`), `center_elements` (`["O"]`), `center_selected` (`bool`), `fit` (`bool`), `replicate` (`[nx, ny, nz]`), `crop_z` (`"none"|"auto"|"bot,top"`).
 10. `set_material`:
    `roughness` (`0.0..1.0`), `metallic` (`0.0..1.0`), `specular` (`0.0..1.0`), `coat_weight` (`0.0..1.0`), `subsurface_weight` (`0.0..1.0`), `ao_factor` (`0.0..0.5`), optional `metal`/`nonmetal` sub-dicts.
 11. `set_lighting`:
