@@ -1,3 +1,6 @@
 include LICENSE
+include plugin.json
 recursive-include atomic_blender/styles *.json
 recursive-include atomic_blender/addon *.py
+recursive-include atomic_blender/assets *
+recursive-include atomic_blender/skills *.md *.yaml

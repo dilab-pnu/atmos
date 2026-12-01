@@ -191,6 +191,27 @@ atomic-blender render structure.data --type-map "1:Al,2:C,3:H" --view side-obliq
 
 ---
 
+## External AI Agents & Third-Party Skill (`Antigravity` · `Claude Code` · `Codex`)
+
+Atomic Blender Studio ships **two dedicated AI skills** cleanly separated by runtime:
+
+- **Built-in Studio Agent (`atomic_blender/skills/studio-agent/SKILL.md`)**: Automatically injected when using the in-app **Agent** tab to emit live JSON GUI actions (`set_polyhedra`, `set_light_source`, `set_dof`, `set_camera`, etc.).
+- **External Headless CLI Skill (`skills/atomic-blender/SKILL.md`)**: Teaches external coding agents — **Google Antigravity**, **Claude Code**, and **OpenAI Codex** — how to run `atomic-blender render`, generate custom `.style.json` / `.view.json` presets (polyhedra, glow halos, surface-split bonds, Bokeh DOF), and render publication figures headlessly from your terminal or IDE.
+
+Install the third-party skill/plugin into all detected agent runtimes with one command:
+
+```bash
+# Install into Antigravity (~/.gemini/config/plugins/atomic-blender-studio),
+# Claude Code (~/.claude/skills/atomic-blender), and Codex (~/.codex/skills/atomic-blender)
+atomic-blender install-skill
+
+# Or install selectively (--target antigravity | claude | codex) or directly from GitHub:
+npx skills add polar2251/atomic-blender-studio
+# Codex: python ~/.codex/skills/.system/skill-installer/scripts/install-skill-from-github.py --repo polar2251/atomic-blender-studio --path skills/atomic-blender
+```
+
+---
+
 ## Customizing Styles
 
 Built-in styles live in `styles/*.json` (`default`, `studio`, `matte`, `ball_and_stick`) and mirror into `atomic_blender/styles/`:

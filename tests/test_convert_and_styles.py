@@ -126,6 +126,16 @@ class TestAtomicBlender(unittest.TestCase):
         self.assertTrue(root_addon.is_file())
         self.assertEqual(pkg_addon.read_text(encoding="utf-8"), root_addon.read_text(encoding="utf-8"))
 
+        for rel_skill in (
+            Path("atomic-blender") / "SKILL.md",
+            Path("atomic-blender") / "agents" / "openai.yaml",
+        ):
+            pkg_sk = package_dir() / "skills" / rel_skill
+            root_sk = repo_root / "skills" / rel_skill
+            self.assertTrue(pkg_sk.is_file(), f"Missing packaged skill asset {rel_skill}")
+            self.assertTrue(root_sk.is_file(), f"Missing root skill asset {rel_skill}")
+            self.assertEqual(pkg_sk.read_text(encoding="utf-8"), root_sk.read_text(encoding="utf-8"))
+
     def test_metal_classification(self) -> None:
         for sym in ("Al", "Pt", "Cu", "Fe", "Li", "Mg"):
             self.assertIn(sym, METAL_ELEMENTS)
@@ -2271,6 +2281,41 @@ class TestAtomicBlender(unittest.TestCase):
                 vp = ViewportScene.from_neutral_dict(neutral, style=style)
                 vp.apply_view_dict(view, aspect=1.0)
                 self.assertGreater(len(vp.positions), 10)
+
+    def test_install_skill_antigravity_claude_codex(self) -> None:
+        from atomic_blender.cli import install_agent_skills
+
+        parser = build_parser()
+        args = parser.parse_args(["install-skill", "--target", "codex"])
+        self.assertEqual(args.command, "install-skill")
+        self.assertEqual(args.target, "codex")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            installed = install_agent_skills(target="all", home_dir=fake_home)
+            self.assertGreaterEqual(len(installed), 6)
+
+            ag_dir = fake_home / ".gemini" / "config" / "plugins" / "atomic-blender-studio"
+            self.assertTrue((ag_dir / "plugin.json").is_file())
+            self.assertTrue((ag_dir / "skills" / "atomic-blender" / "SKILL.md").is_file())
+            self.assertTrue((ag_dir / "assets" / "logo.png").is_file())
+            plug_meta = json.loads((ag_dir / "plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(plug_meta["name"], "atomic-blender-studio")
+            self.assertEqual(plug_meta["logo"], "assets/logo.png")
+            self.assertEqual(len(plug_meta["suggestedPrompts"]), 3)
+
+            cl_md = fake_home / ".claude" / "skills" / "atomic-blender" / "SKILL.md"
+            self.assertTrue(cl_md.is_file())
+            self.assertIn("atomic-blender render", cl_md.read_text(encoding="utf-8"))
+
+            cx_dir = fake_home / ".codex" / "skills" / "atomic-blender"
+            self.assertTrue((cx_dir / "SKILL.md").is_file())
+            self.assertTrue((cx_dir / "agents" / "openai.yaml").is_file())
+
+            custom_dest = Path(tmp) / "custom_skills"
+            dest_paths = install_agent_skills(dest_dir=custom_dest)
+            self.assertTrue((custom_dest / "atomic-blender" / "SKILL.md").is_file())
+            self.assertEqual(len(dest_paths), 2)
 
 
 if __name__ == "__main__":
