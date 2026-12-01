@@ -201,10 +201,15 @@ def main() -> None:
     water_path = examples_dir / "water_box.xyz"
     ase.io.write(str(water_path), water_box, format="extxyz")
 
-    # 3. CO molecule adsorbed on a 4-layer Pt(111) slab (POSCAR/VASP)
-    slab = fcc111("Pt", size=(3, 3, 4), vacuum=10.0)
+    # 3. CO molecule adsorbed on a 4-layer 5x5 Pt(111) slab (POSCAR/VASP)
+    slab = fcc111("Pt", size=(5, 5, 4), vacuum=10.0)
+    pos = slab.get_positions()
+    top_pts = np.where(pos[:, 2] >= (float(pos[:, 2].max()) - 0.5))[0]
+    slab_center_xy = 0.5 * (slab.cell[0, :2] + slab.cell[1, :2])
+    center_idx = int(top_pts[np.argmin(np.linalg.norm(pos[top_pts, :2] - slab_center_xy, axis=1))])
+    center_xy = pos[center_idx, :2]
     co = Atoms("CO", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.15]])  # C down, O up
-    add_adsorbate(slab, co, height=1.85, position="ontop")
+    add_adsorbate(slab, co, height=1.85, position=(float(center_xy[0]), float(center_xy[1])))
     slab_path = examples_dir / "co_on_pt111.vasp"
     ase.io.write(str(slab_path), slab, format="vasp", direct=False, sort=False)
 

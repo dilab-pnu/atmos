@@ -489,7 +489,7 @@ class TestQtGui(unittest.TestCase):
                 self.assertTrue(win.chk_polyhedra.isChecked())
                 self.assertEqual(win._light_atom_indices, {0})
                 self.assertEqual(win.combo_backdrop.currentText(), "White")
-                self.assertEqual(win.combo_save_bg.currentText(), "White")
+                self.assertEqual(win.combo_save_bg.currentText(), "Transparent")
                 self.assertEqual(win.spin_samples.value(), 96)
                 self.assertEqual(win._view_file_value, str(view_p))
                 self.assertEqual(win._vp_scene.camera_type, "PERSP")
@@ -827,6 +827,58 @@ class TestQtGui(unittest.TestCase):
             self.app.processEvents()
             self.assertFalse(win.chk_dof.isChecked())
             self.assertAlmostEqual(float(win._vp_scene.ortho_scale), orig_ortho, places=3)
+        finally:
+            win.close()
+            self.app.processEvents()
+
+    def test_per_atom_appearance_custom_models_and_refresh_icon(self) -> None:
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+
+        win = AtomicStudioQtWindow(
+            prompt_missing_blender=False,
+            enable_welcome_cycles=False,
+        )
+        win._preview_worker.request = lambda _payload: None  # type: ignore[method-assign]
+        try:
+            self.assertEqual(win.btn_ai_refresh.text(), "")
+            self.assertFalse(win.btn_ai_refresh.icon().isNull())
+            self.assertEqual(win.combo_save_bg.currentText(), "Transparent")
+            tex_items = [win.combo_texture.itemText(i) for i in range(win.combo_texture.count())]
+            self.assertIn("Glossy", tex_items)
+            mod_items = [win.combo_ai_model.itemText(i) for i in range(win.combo_ai_model.count())]
+            self.assertIn("Custom model...", mod_items)
+
+            win.load_builtin_sample("co_pt111")
+            ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+            self.assertTrue(ok)
+            assert win._structure_cache is not None and win._vp_scene is not None
+            n = len(win._structure_cache["symbols"])
+            self.assertEqual(n, 102)
+            self.assertEqual(win._structure_cache["symbols"][100:], ["C", "O"])
+
+            # Select only C (100) and O (101) on a Van der Waals Pt(111) slab
+            win._selected_atoms = {100, 101}
+            win._selection_order = [100, 101]
+            win._sync_selection_and_alphas(trigger_blender=False, sync_list=True)
+
+            win.combo_sel_atom_style.setCurrentText("Ball and Stick")
+            win.combo_sel_atom_material.setCurrentText("Glossy")
+            win._custom_atom_colors[100] = "#22AAFF"
+            win._rebuild_viewport(reset_camera=False, trigger_preview=False, record_undo=True)
+            self.app.processEvents()
+
+            assert win._vp_scene is not None
+            self.assertEqual(win._vp_scene.colors[100], "#22AAFF")
+            self.assertLess(float(win._vp_scene.radii[100]), 0.8)
+            self.assertGreater(float(win._vp_scene.radii[0]), 1.4)
+            self.assertGreaterEqual(len(win._vp_scene.bond_i), 1)
+            self.assertLess(float(win._vp_scene.atom_roughnesses[100]), 0.15)
+            self.assertGreater(float(win._vp_scene.atom_roughnesses[0]), 0.25)
+
+            # Undo restores previous atom overrides cleanly
+            win.undo()
+            self.app.processEvents()
+            self.assertNotIn(100, win._custom_atom_colors)
         finally:
             win.close()
             self.app.processEvents()

@@ -88,6 +88,14 @@ MATERIAL_FINISH_PRESETS: dict[str, dict[str, float]] = {
         "coat_weight": 0.25,
         "ao_factor": 0.20,
     },
+    "glossy": {
+        "roughness": 0.08,
+        "specular": 0.90,
+        "metallic": 0.08,
+        "coat_weight": 0.70,
+        "coat_roughness": 0.05,
+        "ao_factor": 0.10,
+    },
 }
 
 

@@ -17,8 +17,12 @@ from atomic_blender.elements import (
     ALKALI_ALKALINE_METALS,
     COVALENT_RADII,
     METAL_ELEMENTS,
+    normalize_atom_style_name,
+    resolve_atom_material_kwargs,
+    resolve_atom_radius_for_style,
     resolve_element_color,
     resolve_element_radius,
+    resolve_per_atom_override,
     resolve_style_light_sources,
 )
 
@@ -644,6 +648,8 @@ class ViewportScene:
     pair_radii: dict[tuple[str, str], float] = field(default_factory=dict)
     single_color_pairs: set[tuple[str, str]] = field(default_factory=set)
     single_pair_colors: dict[tuple[str, str], str] = field(default_factory=dict)
+    atom_metallics: np.ndarray = None  # type: ignore[assignment]
+    atom_roughnesses: np.ndarray = None  # type: ignore[assignment]
     camera_type: str = "ORTHO"
     camera_location: np.ndarray | None = None
     camera_lens: float = 50.0
@@ -714,13 +720,23 @@ class ViewportScene:
         mat_cfg = style.get("material", {})
         has_rim = isinstance(style.get("lighting", {}).get("rim"), dict)
 
+        n_atoms = len(symbols)
         raw_colors = structure.get("colors")
-        use_custom_cols = isinstance(raw_colors, list) and len(raw_colors) == len(symbols)
+        use_custom_cols = isinstance(raw_colors, list) and len(raw_colors) == n_atoms
+        raw_atom_cols = structure.get("atom_colors")
+        raw_atom_mats = structure.get("atom_materials")
+        raw_atom_styles = structure.get("atom_styles")
+
         colors: list[str] = []
+        atom_mat_overrides: list[Any] = []
+        atom_style_overrides: list[str] = []
         base_elem_colors: dict[str, str] = {}
         for i, sym in enumerate(symbols):
             sl = site_labels[i]
-            if sl and sl in site_colors_cfg:
+            ov_col = resolve_per_atom_override(raw_atom_cols, i, n_atoms)
+            if ov_col:
+                colors.append(str(ov_col))
+            elif sl and sl in site_colors_cfg:
                 colors.append(str(site_colors_cfg[sl]))
             elif use_custom_cols and raw_colors[i]:
                 colors.append(str(raw_colors[i]))
@@ -728,6 +744,8 @@ class ViewportScene:
                 colors.append(resolve_element_color(sym, style, sl or None))
             if sym not in base_elem_colors:
                 base_elem_colors[sym] = resolve_element_color(sym, style)
+            atom_mat_overrides.append(resolve_per_atom_override(raw_atom_mats, i, n_atoms))
+            atom_style_overrides.append(normalize_atom_style_name(resolve_per_atom_override(raw_atom_styles, i, n_atoms)))
 
         base_sprites: dict[tuple[str, int], Any] = {}
         sprite_specs: dict[str, tuple[str, float, float, float, float, float, float, bool]] = {}
@@ -736,9 +754,17 @@ class ViewportScene:
         sprite_keys: list[str] = []
         built_keys: set[str] = set()
 
-        for sym, c in zip(symbols, colors):
-            is_default_col = (not use_custom_cols) and (c == base_elem_colors.get(sym))
-            s_key = sym if is_default_col else f"{sym}:{c}"
+        atom_mat_kwargs = [
+            resolve_atom_material_kwargs(sym, style, site_label=sl or None, atom_override=mat_ov or None)
+            for sym, sl, mat_ov in zip(symbols, site_labels, atom_mat_overrides)
+        ]
+        atom_metallics = np.asarray([kw["metallic"] for kw in atom_mat_kwargs], dtype=np.float64)
+        atom_roughnesses = np.asarray([kw["roughness"] for kw in atom_mat_kwargs], dtype=np.float64)
+
+        for sym, c, kw, mat_ov in zip(symbols, colors, atom_mat_kwargs, atom_mat_overrides):
+            is_default_col = (not use_custom_cols) and (not mat_ov) and (c == base_elem_colors.get(sym))
+            mat_tag = f"@{int(round(kw['roughness'] * 100))}_{int(round(kw['metallic'] * 100))}" if mat_ov else ""
+            s_key = sym if is_default_col else f"{sym}:{c}{mat_tag}"
             sprite_keys.append(s_key)
             if s_key in built_keys:
                 continue
@@ -749,34 +775,44 @@ class ViewportScene:
                 dark_outline_syms.add(s_key)
 
             if _HAS_PIL:
-                profile = mat_cfg.get("metal" if sym in METAL_ELEMENTS else "nonmetal", {})
-                if not isinstance(profile, dict):
-                    profile = {}
-                roughness = float(profile.get("roughness", mat_cfg.get("roughness", 0.35)))
-                specular = float(profile.get("specular", mat_cfg.get("specular", 0.4)))
-                metallic = float(profile.get("metallic", mat_cfg.get("metallic", 0.0)))
-                sss = float(profile.get("subsurface_weight", mat_cfg.get("subsurface_weight", 0.0)))
-                coat = float(profile.get("coat_weight", mat_cfg.get("coat_weight", 0.0)))
-                ao_factor = float(mat_cfg.get("ao_factor", 0.0))
-                sprite_specs[s_key] = (c, roughness, specular, metallic, sss, coat, ao_factor, has_rim)
+                sprite_specs[s_key] = (
+                    c,
+                    float(kw["roughness"]),
+                    float(kw["specular"]),
+                    float(kw["metallic"]),
+                    float(kw["subsurface_weight"]),
+                    float(kw["coat_weight"]),
+                    float(kw["ao_factor"]),
+                    has_rim,
+                )
 
         radii = np.array(
-            [resolve_element_radius(sym, style, sl or None) * eff_scale for sym, sl in zip(symbols, site_labels)],
+            [
+                resolve_atom_radius_for_style(sym, style, st_ov or None, sl or None) * eff_scale
+                for sym, sl, st_ov in zip(symbols, site_labels, atom_style_overrides)
+            ],
             dtype=np.float64,
         )
         raw_r_scales = structure.get("radius_scales")
-        if isinstance(raw_r_scales, list) and len(raw_r_scales) == len(symbols):
+        if isinstance(raw_r_scales, list) and len(raw_r_scales) == n_atoms:
             r_mult = np.clip(np.asarray(raw_r_scales, dtype=np.float64), 0.15, 3.0)
             radii = radii * r_mult
         outline_colors = [_shade_hex(c, 0.62) for c in colors]
         highlight_colors = [_shade_hex(c, 1.0, mix_white=0.42) for c in colors]
 
+        global_atom_style = "vdw" if str(elem_cfg.get("radius_mode", "") or "").strip().lower() == "vdw" else "ball_stick"
+        eff_atom_styles = [ov or global_atom_style for ov in atom_style_overrides]
+        has_non_vdw_override = any(ov in ("ball_stick", "licorice") for ov in atom_style_overrides)
+
         bond_cfg = dict(style.get("bonds", {}))
         if bonds_mode and bonds_mode != "style":
             bond_cfg["mode"] = bonds_mode
             bond_cfg["enabled"] = bonds_mode != "none"
+        if (not bond_cfg.get("enabled", True) or str(bond_cfg.get("mode", "")).strip().lower() == "none") and has_non_vdw_override:
+            bond_cfg["enabled"] = True
+            bond_cfg["mode"] = "auto"
         ghost_start = structure.get("ghost_start_index")
-        if precomputed_bonds is not None:
+        if precomputed_bonds is not None and not any(atom_style_overrides):
             bond_i, bond_j = precomputed_bonds
         else:
             bond_i, bond_j = _find_bonds(
@@ -785,6 +821,15 @@ class ViewportScene:
                 bond_cfg,
                 ghost_start_index=int(ghost_start) if ghost_start is not None else None,
             )
+            if len(bond_i) > 0 and any(st == "vdw" for st in eff_atom_styles):
+                keep = [k for k in range(len(bond_i)) if eff_atom_styles[int(bond_i[k])] != "vdw" and eff_atom_styles[int(bond_j[k])] != "vdw"]
+                if keep:
+                    keep_arr = np.asarray(keep, dtype=np.int64)
+                    bond_i = bond_i[keep_arr]
+                    bond_j = bond_j[keep_arr]
+                else:
+                    bond_i = np.empty(0, dtype=np.int64)
+                    bond_j = np.empty(0, dtype=np.int64)
         raw_dashed = structure.get("dashed_bonds", [])
         dashed_pairs = [
             (int(pair[0]), int(pair[1]))
@@ -913,6 +958,8 @@ class ViewportScene:
             pair_radii=pair_radii,
             single_color_pairs=single_color_pairs,
             single_pair_colors=single_pair_colors,
+            atom_metallics=atom_metallics,
+            atom_roughnesses=atom_roughnesses,
             camera_type=str(cam_cfg.get("type", "ORTHO")).upper(),
             dof_fstop=dof_fstop,
             _sprite_keys=sprite_keys,

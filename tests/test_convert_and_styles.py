@@ -2362,6 +2362,43 @@ class TestAtomicBlender(unittest.TestCase):
         self.assertTrue(str(info["companion_style"]).endswith("01_li2mno3_c2m.style.json"))
         self.assertTrue(str(info["companion_view"]).endswith("01_li2mno3_c2m.view.json"))
 
+    def test_per_atom_element_helpers_and_cli_override_flags(self) -> None:
+        from atomic_blender.elements import (
+            parse_atom_spec_assignments,
+            resolve_atom_material_kwargs,
+            resolve_atom_radius_for_style,
+        )
+
+        by_el, by_idx = parse_atom_spec_assignments(["Pt=#D0D0E0", "0,2-3=#FF5500"], num_atoms=5)
+        self.assertEqual(by_el, {"Pt": "#D0D0E0"})
+        self.assertEqual(by_idx, {0: "#FF5500", 2: "#FF5500", 3: "#FF5500"})
+
+        st = {"material": {"roughness": 0.35, "by_element": {"Pt": "metallic"}}}
+        pt_kw = resolve_atom_material_kwargs("Pt", st)
+        self.assertGreater(pt_kw["metallic"], 0.7)
+        ov_kw = resolve_atom_material_kwargs("Pt", st, atom_override="chalk")
+        self.assertAlmostEqual(ov_kw["roughness"], 0.88)
+        self.assertAlmostEqual(ov_kw["metallic"], 0.0)
+        gl_kw = resolve_atom_material_kwargs("C", st, atom_override="glossy")
+        self.assertAlmostEqual(gl_kw["roughness"], 0.08)
+        self.assertGreater(gl_kw["coat_weight"], 0.5)
+
+        r_vdw = resolve_atom_radius_for_style("O", {}, atom_style="vdw")
+        r_bs = resolve_atom_radius_for_style("O", {}, atom_style="ball_stick")
+        r_lic = resolve_atom_radius_for_style("O", {"bonds": {"radius": 0.14}}, atom_style="licorice")
+        self.assertGreater(r_vdw, r_bs * 2.0)
+        self.assertAlmostEqual(r_lic, 0.14)
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "render", "water.xyz", "--texture", "glossy",
+            "--atom-color", "0=#FF0000", "--atom-material", "0=glossy", "--atom-style-override", "0,1=ball-and-stick",
+        ])
+        self.assertEqual(args.texture, "glossy")
+        self.assertEqual(args.atom_color, ["0=#FF0000"])
+        self.assertEqual(args.atom_material, ["0=glossy"])
+        self.assertEqual(args.atom_style_override, ["0,1=ball-and-stick"])
+
 
 if __name__ == "__main__":
     unittest.main()

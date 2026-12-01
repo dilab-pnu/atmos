@@ -22,8 +22,12 @@ try:
         COVALENT_RADII,
         METAL_ELEMENTS,
         VIEW_PRESETS,
+        normalize_atom_style_name,
+        resolve_atom_material_kwargs,
+        resolve_atom_radius_for_style,
         resolve_element_color,
         resolve_element_radius,
+        resolve_per_atom_override,
         resolve_style_light_sources,
     )
 except ImportError:
@@ -32,8 +36,12 @@ except ImportError:
             COVALENT_RADII,
             METAL_ELEMENTS,
             VIEW_PRESETS,
+            normalize_atom_style_name,
+            resolve_atom_material_kwargs,
+            resolve_atom_radius_for_style,
             resolve_element_color,
             resolve_element_radius,
+            resolve_per_atom_override,
             resolve_style_light_sources,
         )
     else:
@@ -44,8 +52,12 @@ except ImportError:
             COVALENT_RADII,
             METAL_ELEMENTS,
             VIEW_PRESETS,
+            normalize_atom_style_name,
+            resolve_atom_material_kwargs,
+            resolve_atom_radius_for_style,
             resolve_element_color,
             resolve_element_radius,
+            resolve_per_atom_override,
             resolve_style_light_sources,
         )
 
@@ -183,39 +195,14 @@ def make_material(
     return mat
 
 
-def _element_material_kwargs(elem: str, style: dict[str, Any]) -> dict[str, float]:
-    """Resolve material shader parameters for an element (supporting metal/nonmetal profiles)."""
-    mat_cfg = style.get("material", {})
-    keys = (
-        "roughness",
-        "specular",
-        "metallic",
-        "subsurface_weight",
-        "subsurface_scale",
-        "coat_weight",
-        "coat_roughness",
-        "ao_factor",
-        "ao_distance",
-    )
-    defaults = {
-        "roughness": 0.35,
-        "specular": 0.4,
-        "metallic": 0.0,
-        "subsurface_weight": 0.0,
-        "subsurface_scale": 0.1,
-        "coat_weight": 0.0,
-        "coat_roughness": 0.1,
-        "ao_factor": 0.0,
-        "ao_distance": 2.5,
-    }
-    merged = {k: float(mat_cfg.get(k, defaults[k])) for k in keys}
-    profile_key = "metal" if elem in METAL_ELEMENTS else "nonmetal"
-    profile = mat_cfg.get(profile_key)
-    if isinstance(profile, dict):
-        for k in keys:
-            if k in profile:
-                merged[k] = float(profile[k])
-    return merged
+def _element_material_kwargs(
+    elem: str,
+    style: dict[str, Any],
+    site_label: str | None = None,
+    atom_override: Any = None,
+) -> dict[str, float]:
+    """Resolve material shader parameters for an element (supporting metal/nonmetal, site, and per-atom overrides)."""
+    return resolve_atom_material_kwargs(elem, style, site_label=site_label, atom_override=atom_override)
 
 
 def _purge_unused_scene_datablocks(
@@ -1136,43 +1123,82 @@ def build_scene(
     ring_count = int(mesh_cfg.get("ring_count", 12))
     smooth = bool(mesh_cfg.get("smooth", True))
 
+    n_atoms = len(symbols)
     raw_colors = structure.get("colors")
-    use_custom_cols = isinstance(raw_colors, list) and len(raw_colors) == len(symbols)
+    use_custom_cols = isinstance(raw_colors, list) and len(raw_colors) == n_atoms
+    raw_atom_cols = structure.get("atom_colors")
+    raw_atom_mats = structure.get("atom_materials")
+    raw_atom_styles = structure.get("atom_styles")
+
     atom_colors: list[str] = []
+    atom_mat_overrides: list[Any] = []
+    atom_style_overrides: list[str] = []
     for i, sym in enumerate(symbols):
         sl = site_labels[i]
-        if sl and sl in site_colors_cfg:
+        ov_col = resolve_per_atom_override(raw_atom_cols, i, n_atoms)
+        if ov_col:
+            atom_colors.append(str(ov_col))
+        elif sl and sl in site_colors_cfg:
             atom_colors.append(str(site_colors_cfg[sl]))
         elif use_custom_cols and raw_colors[i]:
             atom_colors.append(str(raw_colors[i]))
         else:
             atom_colors.append(resolve_element_color(sym, style, sl or None))
+        atom_mat_overrides.append(resolve_per_atom_override(raw_atom_mats, i, n_atoms))
+        atom_style_overrides.append(normalize_atom_style_name(resolve_per_atom_override(raw_atom_styles, i, n_atoms)))
 
     atom_radii: list[float] = [
-        resolve_element_radius(sym, style, sl or None) * eff_radius_scale * r_val
-        for sym, sl, r_val in zip(symbols, site_labels, r_scales)
+        resolve_atom_radius_for_style(sym, style, st_ov or None, sl or None) * eff_radius_scale * r_val
+        for sym, sl, st_ov, r_val in zip(symbols, site_labels, atom_style_overrides, r_scales)
     ]
 
-    proto_meshes: dict[tuple[str, float, float, str], bpy.types.Mesh] = {}
-    elem_materials: dict[tuple[str, float, str], bpy.types.Material] = {}
-    for elem, a_val, col_hex in sorted({(sym, round(a, 3), col_h) for sym, a, col_h in zip(symbols, alphas, atom_colors)}):
-        mat_kwargs = _element_material_kwargs(elem, style)
-        safe_col = col_hex.lstrip("#")
-        mat = make_material(
-            f"mat_{elem}_{safe_col}_{int(round(a_val * 1000))}",
-            col_hex,
-            alpha=a_val,
-            **mat_kwargs,
-        )
-        mat["atomic_element"] = elem
-        elem_materials[(elem, a_val, col_hex)] = mat
-    for elem, a_val, rad_val, col_hex in sorted(
-        {(sym, round(a, 3), round(rad, 4), col_h) for sym, a, rad, col_h in zip(symbols, alphas, atom_radii, atom_colors)}
-    ):
-        mat = elem_materials[(elem, a_val, col_hex)]
-        safe_col = col_hex.lstrip("#")
-        proto_meshes[(elem, a_val, rad_val, col_hex)] = _create_uv_sphere_mesh(
-            name=f"proto_{elem}_{safe_col}_{int(round(a_val * 1000))}_{int(round(rad_val * 10000))}",
+    atom_mat_kwargs_list: list[dict[str, float]] = [
+        _element_material_kwargs(sym, style, site_label=sl or None, atom_override=mat_ov or None)
+        for sym, sl, mat_ov in zip(symbols, site_labels, atom_mat_overrides)
+    ]
+    atom_mat_sigs: list[tuple[tuple[str, float], ...]] = [
+        tuple((k, round(kw[k], 4)) for k in sorted(kw)) for kw in atom_mat_kwargs_list
+    ]
+    has_any_mat_override = any(bool(m) for m in atom_mat_overrides)
+
+    proto_meshes: dict[tuple[str, float, float, str, tuple[tuple[str, float], ...]], bpy.types.Mesh] = {}
+    elem_materials: dict[tuple[str, float, str, tuple[tuple[str, float], ...]], bpy.types.Material] = {}
+    mat_variant_idx: dict[tuple[str, float, str], int] = {}
+    for sym, a_raw, col_h, mat_sig, kw in zip(symbols, alphas, atom_colors, atom_mat_sigs, atom_mat_kwargs_list):
+        a_val = round(a_raw, 3)
+        mkey = (sym, a_val, col_h, mat_sig)
+        if mkey not in elem_materials:
+            base_k = (sym, a_val, col_h)
+            v_idx = mat_variant_idx.get(base_k, 0)
+            mat_variant_idx[base_k] = v_idx + 1
+            safe_col = col_h.lstrip("#")
+            suffix = "" if v_idx == 0 else f"_v{v_idx}"
+            mat = make_material(
+                f"mat_{sym}_{safe_col}_{int(round(a_val * 1000))}{suffix}",
+                col_h,
+                alpha=a_val,
+                **kw,
+            )
+            mat["atomic_element"] = sym
+            if has_any_mat_override:
+                mat["atomic_has_override"] = 1
+            elem_materials[mkey] = mat
+
+    atom_mat_objs: list[bpy.types.Material] = [
+        elem_materials[(sym, round(a, 3), col_h, m_sig)]
+        for sym, a, col_h, m_sig in zip(symbols, alphas, atom_colors, atom_mat_sigs)
+    ]
+
+    for sym, a_raw, rad_raw, col_h, mat_sig in zip(symbols, alphas, atom_radii, atom_colors, atom_mat_sigs):
+        a_val = round(a_raw, 3)
+        rad_val = round(rad_raw, 4)
+        pkey = (sym, a_val, rad_val, col_h, mat_sig)
+        if pkey in proto_meshes:
+            continue
+        mat = elem_materials[(sym, a_val, col_h, mat_sig)]
+        safe_col = col_h.lstrip("#")
+        proto_meshes[pkey] = _create_uv_sphere_mesh(
+            name=f"proto_{sym}_{safe_col}_{int(round(a_val * 1000))}_{int(round(rad_val * 10000))}_{len(proto_meshes)}",
             radius=rad_val,
             segments=segments,
             ring_count=ring_count,
@@ -1180,9 +1206,11 @@ def build_scene(
             mat=mat,
         )
 
-    for idx, (elem, pos, a_val, rad_val, col_hex) in enumerate(zip(symbols, positions, alphas, atom_radii, atom_colors)):
+    for idx, (elem, pos, a_raw, rad_raw, col_h, m_sig) in enumerate(
+        zip(symbols, positions, alphas, atom_radii, atom_colors, atom_mat_sigs)
+    ):
         obj = bpy.data.objects.new(
-            f"atom_{idx}_{elem}", proto_meshes[(elem, round(a_val, 3), round(rad_val, 4), col_hex)]
+            f"atom_{idx}_{elem}", proto_meshes[(elem, round(a_raw, 3), round(rad_raw, 4), col_h, m_sig)]
         )
         obj.location = pos
         col.objects.link(obj)
@@ -1242,10 +1270,17 @@ def build_scene(
             col.objects.link(lobj)
 
     # Bonds (single-color or bicolor split cylinders, supporting bicolor_split='surface', pair_radii & single_color_pairs)
+    global_atom_style = "vdw" if str(elem_cfg.get("radius_mode", "") or "").strip().lower() == "vdw" else "ball_stick"
+    eff_atom_styles = [ov or global_atom_style for ov in atom_style_overrides]
+    has_non_vdw_override = any(ov in ("ball_stick", "licorice") for ov in atom_style_overrides)
+
     bond_cfg = dict(style.get("bonds", {}))
     if bonds_mode_override is not None and bonds_mode_override != "style":
         bond_cfg["mode"] = bonds_mode_override
         bond_cfg["enabled"] = bonds_mode_override != "none"
+    if (not bond_cfg.get("enabled", True) or str(bond_cfg.get("mode", "")).strip().lower() == "none") and has_non_vdw_override:
+        bond_cfg["enabled"] = True
+        bond_cfg["mode"] = "auto"
     ghost_start = structure.get("ghost_start_index")
     bond_pairs = _find_bonds_spatial(
         symbols,
@@ -1253,6 +1288,10 @@ def build_scene(
         bond_cfg,
         ghost_start_index=int(ghost_start) if ghost_start is not None else None,
     )
+    if any(st == "vdw" for st in eff_atom_styles):
+        bond_pairs = [
+            (i, j) for (i, j) in bond_pairs if eff_atom_styles[i] != "vdw" and eff_atom_styles[j] != "vdw"
+        ]
     b_rad = float(bond_cfg.get("radius", 0.12))
     b_seg = int(bond_cfg.get("segments", 14))
     b_smooth = bool(bond_cfg.get("smooth", True))
@@ -1327,8 +1366,8 @@ def build_scene(
                     explicit_hex = single_pair_colors.get((ei, ej))
                     if explicit_hex:
                         bmat = _get_single_mat(explicit_hex, round(min(alphas[i], alphas[j]), 3))
-                    elif ei == ej and atom_colors[i] == atom_colors[j]:
-                        bmat = elem_materials[(ei, round(alphas[i], 3), atom_colors[i])]
+                    elif ei == ej and atom_colors[i] == atom_colors[j] and atom_mat_sigs[i] == atom_mat_sigs[j]:
+                        bmat = atom_mat_objs[i]
                     else:
                         bmat = _get_single_mat(str(bond_cfg.get("color", "#9CA3AF")), round(min(alphas[i], alphas[j]), 3))
                     _create_cylinder_mesh(
@@ -1350,8 +1389,8 @@ def build_scene(
                     pm = pi * (1.0 - t_split) + pj * t_split
                 else:
                     pm = (pi + pj) * 0.5
-                mat_i = elem_materials[(ei, round(alphas[i], 3), atom_colors[i])]
-                mat_j = elem_materials[(ej, round(alphas[j], 3), atom_colors[j])]
+                mat_i = atom_mat_objs[i]
+                mat_j = atom_mat_objs[j]
                 _create_cylinder_mesh(
                     pi,
                     pm,
@@ -1703,9 +1742,12 @@ def _apply_fast_preview_cycles_settings(scene: bpy.types.Scene) -> None:
 
 def _update_scene_materials_in_place(scene: bpy.types.Scene, style: dict[str, Any]) -> bool:
     """Update Principled BSDF & world background in place; return False if full node rebuild is needed."""
+    mat_cfg = style.get("material", {})
+    if isinstance(mat_cfg, dict) and (mat_cfg.get("by_element") or mat_cfg.get("by_site")):
+        return False
     skip_prefixes = ("mat_bond_", "mat_cell", "mat_cellvec_", "mat_poly_", "mat_dashed_", "mat_arrow_")
     atom_mats = [m for m in bpy.data.materials if m.name.startswith("mat_") and not m.name.startswith(skip_prefixes)]
-    if not atom_mats:
+    if not atom_mats or any(m.get("atomic_has_override") for m in atom_mats):
         return False
 
     for mat in atom_mats:

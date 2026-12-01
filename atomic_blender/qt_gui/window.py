@@ -17,14 +17,16 @@ from typing import Any
 import webbrowser
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QIcon,
     QKeySequence,
     QPainter,
     QPen,
     QPixmap,
+    QPolygonF,
     QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -37,6 +39,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -98,7 +101,13 @@ from atomic_blender.core import (
     translate_cli_to_actions,
     validate_gui_config,
 )
-from atomic_blender.elements import classify_dropped_file, resolve_element_color, resolve_style_light_sources
+from atomic_blender.elements import (
+    ATOM_MATERIAL_PRESETS,
+    classify_dropped_file,
+    normalize_atom_style_name,
+    resolve_element_color,
+    resolve_style_light_sources,
+)
 from atomic_blender.qt_gui.gl_viewport import AtomicGLViewport, draw_checkerboard, pil_to_qpixmap
 from atomic_blender.viewport3d import (
     ViewportScene,
@@ -132,6 +141,56 @@ def _deep_merge_dict(dst: dict[str, Any], src: dict[str, Any]) -> dict[str, Any]
         else:
             dst[k] = copy.deepcopy(v)
     return dst
+
+
+def _make_circular_arrow_icon(size: int = 16, clockwise: bool = True, color_hex: str = "#CBD5E1") -> QIcon:
+    """Draw a crisp HiDPI circular refresh/reset arrow icon without font glyph clipping."""
+    dpr = 2.0
+    side = int(round(size * dpr))
+    pix = QPixmap(side, side)
+    pix.setDevicePixelRatio(dpr)
+    pix.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    col = QColor(color_hex)
+    pen = QPen(col, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+
+    pad = 3.2
+    rect = QRectF(pad, pad, float(size) - 2.0 * pad, float(size) - 2.0 * pad)
+    if clockwise:
+        start_deg = 40.0
+        span_deg = -275.0
+    else:
+        start_deg = 140.0
+        span_deg = 275.0
+    p.drawArc(rect, int(round(start_deg * 16.0)), int(round(span_deg * 16.0)))
+
+    # Arrowhead at the starting tip of the arc
+    cx, cy = size * 0.5, size * 0.5
+    rad = (float(size) - 2.0 * pad) * 0.5
+    tip_rad = math.radians(start_deg)
+    tx = cx + rad * math.cos(tip_rad)
+    ty = cy - rad * math.sin(tip_rad)
+    # Forward tangent direction (Qt angles increase CCW)
+    tan_angle = tip_rad - (math.pi * 0.5 if clockwise else -math.pi * 0.5)
+    # Offset tip slightly forward along tangent
+    tip_x = tx + 1.1 * math.cos(tan_angle)
+    tip_y = ty - 1.1 * math.sin(tan_angle)
+    back_a1 = tan_angle + math.pi * 0.78
+    back_a2 = tan_angle - math.pi * 0.78
+    arm = 3.6
+    poly = QPolygonF([
+        QPointF(tip_x, tip_y),
+        QPointF(tip_x + arm * math.cos(back_a1), tip_y - arm * math.sin(back_a1)),
+        QPointF(tip_x + arm * math.cos(back_a2), tip_y - arm * math.sin(back_a2)),
+    ])
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(col)
+    p.drawPolygon(poly)
+    p.end()
+    return QIcon(pix)
 
 
 def _welcome_logo_spec() -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -981,6 +1040,10 @@ class AtomicStudioQtWindow(QMainWindow):
         self._selected_atoms: set[int] = set()
         self._selection_order: list[int] = []
         self._custom_element_colors: dict[str, str] = {}
+        self._custom_atom_colors: dict[int, str] = {}
+        self._custom_atom_materials: dict[int, str] = {}
+        self._custom_atom_styles: dict[int, str] = {}
+        self._custom_ai_models: dict[str, str] = {}
         self._light_atom_indices: set[int] = set()
         self._light_custom_color: str = ""
         self._pending_style_path: str | None = str(initial_style).strip() if initial_style else None
@@ -1250,7 +1313,8 @@ class AtomicStudioQtWindow(QMainWindow):
         traj_l.setContentsMargins(10, 4, 10, 4)
         traj_l.setSpacing(6)
         self.btn_prev_frame = QPushButton("◀")
-        self.btn_prev_frame.setMaximumWidth(28)
+        self.btn_prev_frame.setProperty("iconbtn", "true")
+        self.btn_prev_frame.setFixedSize(28, 26)
         self.btn_prev_frame.clicked.connect(lambda: self._step_frame(-1))
         self.slider_frame = QSlider(Qt.Orientation.Horizontal)
         self.slider_frame.setMinimum(0)
@@ -1258,7 +1322,8 @@ class AtomicStudioQtWindow(QMainWindow):
         self.slider_frame.valueChanged.connect(self._on_frame_slider_changed)
         self.slider_frame.sliderReleased.connect(self._request_blender_preview)
         self.btn_next_frame = QPushButton("▶")
-        self.btn_next_frame.setMaximumWidth(28)
+        self.btn_next_frame.setProperty("iconbtn", "true")
+        self.btn_next_frame.setFixedSize(28, 26)
         self.btn_next_frame.clicked.connect(lambda: self._step_frame(1))
         self.lbl_frame = QLabel("Frame 1/1")
         self.lbl_frame.setObjectName("MutedLabel")
@@ -1385,7 +1450,7 @@ class AtomicStudioQtWindow(QMainWindow):
 
         al.addWidget(QLabel("Texture"), 0, 0)
         self.combo_texture = QComboBox()
-        self.combo_texture.addItems(["Studio", "Chalk", "Flat", "Metallic"])
+        self.combo_texture.addItems(["Studio", "Chalk", "Flat", "Metallic", "Glossy"])
         self.combo_texture.setToolTip("Surface material finish for Cycles render & GL preview")
         self.combo_texture.currentTextChanged.connect(self._on_display_control_changed)
         al.addWidget(self.combo_texture, 0, 1, 1, 2)
@@ -1485,6 +1550,62 @@ class AtomicStudioQtWindow(QMainWindow):
         self.lbl_measurement.setWordWrap(True)
         lay.addWidget(self.lbl_measurement)
 
+        app_atom_card = QFrame()
+        app_atom_card.setObjectName("CardGroup")
+        aal = QVBoxLayout(app_atom_card)
+        aal.setContentsMargins(8, 8, 8, 8)
+        aal.setSpacing(6)
+
+        aa_hdr_row = QHBoxLayout()
+        aa_hdr_row.setSpacing(4)
+        aa_hdr = QLabel("ATOM APPEARANCE")
+        aa_hdr.setObjectName("SectionHeader")
+        self.btn_clear_atom_app = QPushButton("Clear")
+        self.btn_clear_atom_app.setMaximumWidth(58)
+        self.btn_clear_atom_app.setToolTip("Clear per-atom Style/Material/Color overrides on selected atoms (or all)")
+        self.btn_clear_atom_app.clicked.connect(self._on_clear_atom_appearance)
+        aa_hdr_row.addWidget(aa_hdr)
+        aa_hdr_row.addStretch(1)
+        aa_hdr_row.addWidget(self.btn_clear_atom_app)
+        aal.addLayout(aa_hdr_row)
+
+        aa_grid = QGridLayout()
+        aa_grid.setSpacing(4)
+        aa_grid.addWidget(QLabel("Style"), 0, 0)
+        self.combo_sel_atom_style = QComboBox()
+        self.combo_sel_atom_style.addItems(["Default", "Van der Waals", "Ball and Stick", "Licorice"])
+        self.combo_sel_atom_style.setToolTip("Override display style for selected atom(s) only")
+        self.combo_sel_atom_style.currentTextChanged.connect(self._on_sel_atom_style_changed)
+        aa_grid.addWidget(self.combo_sel_atom_style, 0, 1, 1, 2)
+
+        aa_grid.addWidget(QLabel("Material"), 1, 0)
+        self.combo_sel_atom_material = QComboBox()
+        self.combo_sel_atom_material.addItems(["Default", "Studio", "Chalk", "Flat", "Metallic", "Glossy"])
+        self.combo_sel_atom_material.setToolTip("Override surface finish for selected atom(s) only")
+        self.combo_sel_atom_material.currentTextChanged.connect(self._on_sel_atom_material_changed)
+        aa_grid.addWidget(self.combo_sel_atom_material, 1, 1, 1, 2)
+
+        aa_grid.addWidget(QLabel("Color"), 2, 0)
+        self.btn_sel_atom_color = QPushButton("Element Default")
+        self.btn_sel_atom_color.setToolTip("Pick a custom RGB color for selected atom(s)")
+        self.btn_sel_atom_color.clicked.connect(self._on_pick_sel_atom_color)
+        self.btn_reset_atom_color = QPushButton("")
+        self.btn_reset_atom_color.setIcon(_make_circular_arrow_icon(15, clockwise=False))
+        self.btn_reset_atom_color.setIconSize(QSize(14, 14))
+        self.btn_reset_atom_color.setProperty("iconbtn", "true")
+        self.btn_reset_atom_color.setFixedSize(28, 26)
+        self.btn_reset_atom_color.setToolTip("Reset custom color on selected atom(s)")
+        self.btn_reset_atom_color.clicked.connect(self._on_reset_sel_atom_color)
+        aa_grid.addWidget(self.btn_sel_atom_color, 2, 1)
+        aa_grid.addWidget(self.btn_reset_atom_color, 2, 2)
+        aal.addLayout(aa_grid)
+
+        self.lbl_atom_appearance = QLabel("Overrides: None (select atoms to customize)")
+        self.lbl_atom_appearance.setObjectName("MutedLabel")
+        self.lbl_atom_appearance.setWordWrap(True)
+        aal.addWidget(self.lbl_atom_appearance)
+        lay.addWidget(app_atom_card)
+
         light_card = QFrame()
         light_card.setObjectName("CardGroup")
         ll = QVBoxLayout(light_card)
@@ -1518,8 +1639,11 @@ class AtomicStudioQtWindow(QMainWindow):
         self.btn_light_color = QPushButton("Color: Auto")
         self.btn_light_color.setToolTip("Pick a custom emission/light color (defaults to the emitter atom color)")
         self.btn_light_color.clicked.connect(self._on_pick_light_color)
-        self.btn_reset_light_color = QPushButton("↺")
-        self.btn_reset_light_color.setMaximumWidth(26)
+        self.btn_reset_light_color = QPushButton("")
+        self.btn_reset_light_color.setIcon(_make_circular_arrow_icon(15, clockwise=False))
+        self.btn_reset_light_color.setIconSize(QSize(14, 14))
+        self.btn_reset_light_color.setProperty("iconbtn", "true")
+        self.btn_reset_light_color.setFixedSize(28, 26)
         self.btn_reset_light_color.setToolTip("Reset light color to Auto (atom element color)")
         self.btn_reset_light_color.clicked.connect(self._on_reset_light_color)
         lcol_row.addWidget(self.btn_light_color, 1)
@@ -1718,7 +1842,8 @@ class AtomicStudioQtWindow(QMainWindow):
         self.entry_output = QLineEdit()
         self.entry_output.setPlaceholderText("Auto (<input>.png)")
         self.btn_browse_out = QPushButton("...")
-        self.btn_browse_out.setMaximumWidth(28)
+        self.btn_browse_out.setProperty("iconbtn", "true")
+        self.btn_browse_out.setFixedSize(28, 26)
         self.btn_browse_out.clicked.connect(self._browse_output)
         rg.addWidget(self.entry_output, 3, 1)
         rg.addWidget(self.btn_browse_out, 3, 2)
@@ -1728,7 +1853,8 @@ class AtomicStudioQtWindow(QMainWindow):
         self.entry_blender.setPlaceholderText("Auto-detect")
         self.entry_blender.textChanged.connect(lambda _t: setattr(self, "_blender_probe_failed", False))
         self.btn_browse_blender = QPushButton("...")
-        self.btn_browse_blender.setMaximumWidth(28)
+        self.btn_browse_blender.setProperty("iconbtn", "true")
+        self.btn_browse_blender.setFixedSize(28, 26)
         self.btn_browse_blender.clicked.connect(self._browse_blender)
         rg.addWidget(self.entry_blender, 4, 1)
         rg.addWidget(self.btn_browse_blender, 4, 2)
@@ -1761,9 +1887,12 @@ class AtomicStudioQtWindow(QMainWindow):
         self.combo_ai_provider.setMinimumContentsLength(8)
         self.combo_ai_provider.setToolTip("Free-tier ($0), local GPU Ollama, or subscription AI backend")
         self.combo_ai_provider.currentIndexChanged.connect(self._on_ai_provider_changed)
-        self.btn_ai_refresh = QPushButton("↻")
-        self.btn_ai_refresh.setMaximumWidth(28)
-        self.btn_ai_refresh.setToolTip("Re-check subscription status, free keys & local Ollama")
+        self.btn_ai_refresh = QPushButton("")
+        self.btn_ai_refresh.setIcon(_make_circular_arrow_icon(16, clockwise=True))
+        self.btn_ai_refresh.setIconSize(QSize(15, 15))
+        self.btn_ai_refresh.setProperty("iconbtn", "true")
+        self.btn_ai_refresh.setFixedSize(30, 28)
+        self.btn_ai_refresh.setToolTip("Re-check subscription status, models & local Ollama")
         self.btn_ai_refresh.clicked.connect(self._on_ai_refresh_clicked)
         self.btn_ai_login = QPushButton("Sign In")
         self.btn_ai_login.setToolTip("Sign in or enter a $0 free API key")
@@ -1780,7 +1909,8 @@ class AtomicStudioQtWindow(QMainWindow):
         self.combo_ai_model = QComboBox()
         self.combo_ai_model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_ai_model.setMinimumContentsLength(8)
-        self.combo_ai_model.setToolTip("Model to use for Studio Agent requests")
+        self.combo_ai_model.setToolTip("Model to use for Studio Agent requests (pick Custom model... to enter any model ID)")
+        self.combo_ai_model.currentTextChanged.connect(self._on_ai_model_changed)
         self.btn_ai_key = QPushButton("Key")
         self.btn_ai_key.setMaximumWidth(42)
         self.btn_ai_key.setToolTip("Set or update free API key")
@@ -2015,12 +2145,19 @@ class AtomicStudioQtWindow(QMainWindow):
             self.combo_ai_model.clear()
             if prov is not None:
                 models = list(prov.available_models) or ([prov.default_model] if prov.default_model else ["auto"])
+                custom_m = self._custom_ai_models.get(prov.id, "").strip()
+                if custom_m and custom_m not in models:
+                    models.append(custom_m)
                 for m in models:
                     self.combo_ai_model.addItem(m)
-                if prev_model and prev_model in models:
+                self.combo_ai_model.addItem("Custom model...")
+                if custom_m:
+                    self.combo_ai_model.setCurrentText(custom_m)
+                elif prev_model and prev_model in models:
                     self.combo_ai_model.setCurrentText(prev_model)
                 elif prov.default_model and prov.default_model in models:
                     self.combo_ai_model.setCurrentText(prov.default_model)
+                self._custom_ai_models.setdefault(f"_last:{prov.id}", self.combo_ai_model.currentText())
             self.combo_ai_model.blockSignals(False)
 
         if prov is None:
@@ -2041,10 +2178,9 @@ class AtomicStudioQtWindow(QMainWindow):
             self.btn_ai_login.hide()
             self.btn_ai_key.setVisible(prov.auth_kind in ("api_key", "hybrid"))
             detail = prov.auth_detail or "Ready"
-            badge = "Free / $0" if prov.free_tier else "Paid plan"
             vision = " · Vision ON" if prov.supports_image else ""
             self.lbl_ai_status.setStyleSheet("color: #34D399; font-size: 8.5pt;")
-            self.lbl_ai_status.setText(f"● {detail} ({badge}{vision})")
+            self.lbl_ai_status.setText(f"● {detail}{vision}")
         else:
             self.btn_ai_key.hide()
             self.btn_ai_login.show()
@@ -2061,9 +2197,40 @@ class AtomicStudioQtWindow(QMainWindow):
             if prov.id == "ollama":
                 self.lbl_ai_status.setText(prov.auth_detail or prov.install_hint)
             elif prov.free_tier:
-                self.lbl_ai_status.setText("Free account supported ($0) — click button above to connect.")
+                self.lbl_ai_status.setText("Free / subscription supported — click button above to connect.")
             else:
-                self.lbl_ai_status.setText("Requires paid Claude Pro / Max CLI subscription.")
+                self.lbl_ai_status.setText("Requires Claude Pro / Max CLI subscription.")
+
+    def _on_ai_model_changed(self, text: str) -> None:
+        prov = self._current_ai_provider()
+        if prov is None:
+            return
+        sel = str(text or "").strip()
+        if sel != "Custom model...":
+            if sel:
+                self._custom_ai_models[f"_last:{prov.id}"] = sel
+            return
+        prev_val = self._custom_ai_models.get(f"_last:{prov.id}") or prov.default_model or "auto"
+        entered, ok = QInputDialog.getText(
+            self,
+            f"Custom Model ({prov.id})",
+            "Enter exact model ID / alias (e.g. gpt-5.4, claude-opus-4-5, gemini-2.5-pro):",
+            text=self._custom_ai_models.get(prov.id, ""),
+        )
+        custom_id = str(entered or "").strip()
+        self.combo_ai_model.blockSignals(True)
+        if ok and custom_id:
+            self._custom_ai_models[prov.id] = custom_id
+            self._custom_ai_models[f"_last:{prov.id}"] = custom_id
+            if custom_id not in prov.available_models:
+                prov.available_models.append(custom_id)
+            if self.combo_ai_model.findText(custom_id) < 0:
+                insert_pos = max(0, self.combo_ai_model.count() - 1)
+                self.combo_ai_model.insertItem(insert_pos, custom_id)
+            self.combo_ai_model.setCurrentText(custom_id)
+        else:
+            self.combo_ai_model.setCurrentText(prev_val)
+        self.combo_ai_model.blockSignals(False)
 
     def _start_ai_login_watch(self, provider: AiProviderInfo) -> None:
         self._ai_login_watch_id += 1
@@ -2080,7 +2247,10 @@ class AtomicStudioQtWindow(QMainWindow):
                 if wid != self._ai_login_watch_id:
                     return
                 if ok:
-                    self._bridge.ai_auth_done.emit(self._ai_auth_seq or seq_snap, {provider.id: (True, detail)})
+                    self._bridge.ai_auth_done.emit(
+                        self._ai_auth_seq or seq_snap,
+                        {provider.id: (True, detail, list(provider.available_models), provider.default_model)},
+                    )
                     return
 
         threading.Thread(target=watcher, daemon=True).start()
@@ -2291,6 +2461,8 @@ class AtomicStudioQtWindow(QMainWindow):
         self.btn_ai_send.setEnabled(False)
         self.btn_ai_send.setText("...")
         chosen_model = self.combo_ai_model.currentText().strip() if hasattr(self, "combo_ai_model") else ""
+        if chosen_model == "Custom model...":
+            chosen_model = self._custom_ai_models.get(f"_last:{prov.id}", "").strip() or (prov.default_model or "")
         self.lbl_status.setText(f"Asking {prov.id} ({chosen_model or 'auto'})...")
 
         def worker() -> None:
@@ -2352,6 +2524,33 @@ class AtomicStudioQtWindow(QMainWindow):
                 combo.setCurrentIndex(idx)
                 return True
         return False
+
+    def _resolve_action_target_atoms(self, act: dict[str, Any]) -> tuple[bool, set[int]]:
+        """Return ``(has_explicit_target, matching_indices)`` for per-atom Studio Agent actions."""
+        has_target = any(k in act for k in ("indices", "elements", "sites", "use_selected"))
+        if not has_target or self._structure_cache is None:
+            return has_target, set()
+        syms = self._structure_cache.get("symbols", [])
+        sl_list = self._structure_cache.get("site_labels")
+        n = len(syms)
+        targets: set[int] = set()
+        if act.get("use_selected") and self._selected_atoms:
+            targets |= {int(i) for i in self._selected_atoms if 0 <= int(i) < n}
+        if isinstance(act.get("indices"), list):
+            for raw_i in act["indices"]:
+                try:
+                    idx_v = int(raw_i)
+                    if 0 <= idx_v < n:
+                        targets.add(idx_v)
+                except Exception:
+                    pass
+        if isinstance(act.get("elements"), list):
+            el_set = {str(e).strip() for e in act["elements"]}
+            targets |= {i for i, s in enumerate(syms) if str(s) in el_set}
+        if isinstance(act.get("sites"), list) and isinstance(sl_list, list):
+            s_set = {str(x).strip() for x in act["sites"]}
+            targets |= {i for i in range(min(n, len(sl_list))) if str(sl_list[i] or "").strip() in s_set}
+        return True, targets
 
     def apply_ai_actions(self, actions: list[dict[str, Any]]) -> int:
         """Apply validated AI studio action objects atomically as a single undoable step."""
@@ -2530,14 +2729,25 @@ class AtomicStudioQtWindow(QMainWindow):
                     continue
 
                 if kind == "set_display":
-                    if "atom_style" in act and self._set_combo_case_insensitive(self.combo_atom_style, str(act["atom_style"])):
-                        as_low = self.combo_atom_style.currentText().lower()
-                        if "scale" not in act:
-                            sv = 45 if "licorice" in as_low else 100
-                            self.slider_scale.setValue(sv)
-                            self.lbl_scale.setText(f"{sv / 100.0:.2f}×")
-                        if "bonds" not in act:
-                            self.combo_bonds.setCurrentText("none" if "van der waals" in as_low else ("table" if "licorice" in as_low else "style"))
+                    if act.get("reset_atom_styles"):
+                        self._custom_atom_styles.clear()
+                    has_st_target, st_targets = self._resolve_action_target_atoms(act)
+                    if "atom_style" in act:
+                        if has_st_target:
+                            norm_st = normalize_atom_style_name(act["atom_style"])
+                            for idx_t in st_targets:
+                                if norm_st:
+                                    self._custom_atom_styles[idx_t] = norm_st
+                                else:
+                                    self._custom_atom_styles.pop(idx_t, None)
+                        elif self._set_combo_case_insensitive(self.combo_atom_style, str(act["atom_style"])):
+                            as_low = self.combo_atom_style.currentText().lower()
+                            if "scale" not in act:
+                                sv = 45 if "licorice" in as_low else 100
+                                self.slider_scale.setValue(sv)
+                                self.lbl_scale.setText(f"{sv / 100.0:.2f}×")
+                            if "bonds" not in act:
+                                self.combo_bonds.setCurrentText("none" if "van der waals" in as_low else ("table" if "licorice" in as_low else "style"))
                     if "texture" in act:
                         self._set_combo_case_insensitive(self.combo_texture, str(act["texture"]))
                     if "scale" in act:
@@ -2575,12 +2785,34 @@ class AtomicStudioQtWindow(QMainWindow):
                 elif kind == "set_element_colors":
                     if act.get("reset"):
                         self._custom_element_colors.clear()
+                        self._custom_atom_colors.clear()
                         if isinstance(self._ai_style_overrides.get("elements"), dict):
                             self._ai_style_overrides["elements"].clear()
                     cols = act.get("colors")
                     if isinstance(cols, dict):
                         for el, hx in cols.items():
                             self._custom_element_colors[str(el)] = str(hx)
+                    raw_ac = act.get("atom_colors")
+                    if isinstance(raw_ac, dict):
+                        n_sc = len(self._structure_cache.get("symbols", [])) if self._structure_cache else None
+                        for k_i, hx in raw_ac.items():
+                            try:
+                                idx_k = int(k_i)
+                            except Exception:
+                                continue
+                            if n_sc is None or 0 <= idx_k < n_sc:
+                                if hx:
+                                    self._custom_atom_colors[idx_k] = str(hx)
+                                else:
+                                    self._custom_atom_colors.pop(idx_k, None)
+                    has_c_target, c_targets = self._resolve_action_target_atoms(act)
+                    if has_c_target and "color" in act:
+                        hx_t = str(act["color"] or "").strip()
+                        for idx_t in c_targets:
+                            if hx_t and hx_t.lower() != "default":
+                                self._custom_atom_colors[idx_t] = hx_t
+                            else:
+                                self._custom_atom_colors.pop(idx_t, None)
                     elem_ov = self._ai_style_overrides.setdefault("elements", {})
                     for sub_k in ("site_colors", "radii", "site_radii"):
                         if isinstance(act.get(sub_k), dict):
@@ -2794,10 +3026,40 @@ class AtomicStudioQtWindow(QMainWindow):
                     applied += 1
 
                 elif kind == "set_material":
+                    if act.get("reset_atom_materials"):
+                        self._custom_atom_materials.clear()
+                        need_rebuild = True
                     mat_ov = self._ai_style_overrides.setdefault("material", {})
-                    for mk in ("roughness", "metallic", "specular", "coat_weight", "subsurface_weight", "ao_factor", "metal", "nonmetal"):
+                    for mk in ("roughness", "metallic", "specular", "coat_weight", "subsurface_weight", "ao_factor", "metal", "nonmetal", "by_element", "by_site"):
                         if mk in act:
                             mat_ov[mk] = copy.deepcopy(act[mk])
+                            need_rebuild = True
+                    raw_am = act.get("atom_materials")
+                    if isinstance(raw_am, dict):
+                        n_sc = len(self._structure_cache.get("symbols", [])) if self._structure_cache else None
+                        for k_i, m_val in raw_am.items():
+                            try:
+                                idx_k = int(k_i)
+                            except Exception:
+                                continue
+                            if n_sc is None or 0 <= idx_k < n_sc:
+                                m_low = str(m_val or "").strip().lower()
+                                if m_low and m_low != "default":
+                                    self._custom_atom_materials[idx_k] = m_low
+                                else:
+                                    self._custom_atom_materials.pop(idx_k, None)
+                                need_rebuild = True
+                    has_m_target, m_targets = self._resolve_action_target_atoms(act)
+                    fin_spec = str(act.get("finish") or act.get("preset") or act.get("material") or "").strip().lower()
+                    if fin_spec:
+                        if has_m_target:
+                            for idx_t in m_targets:
+                                if fin_spec in ATOM_MATERIAL_PRESETS:
+                                    self._custom_atom_materials[idx_t] = fin_spec
+                                elif fin_spec in ("default", "reset", "clear"):
+                                    self._custom_atom_materials.pop(idx_t, None)
+                            need_rebuild = True
+                        elif self._set_combo_case_insensitive(self.combo_texture, fin_spec):
                             need_rebuild = True
                     applied += 1
 
@@ -3043,7 +3305,6 @@ class AtomicStudioQtWindow(QMainWindow):
             low = bg_val.lower()
             if low in ("white", "dark", "transparent"):
                 bd_lbl = low.capitalize()
-                sb_lbl = low.capitalize()
             elif bg_val.startswith("#") and len(bg_val) == 7:
                 try:
                     r_b, g_b, b_b = int(bg_val[1:3], 16), int(bg_val[3:5], 16), int(bg_val[5:7], 16)
@@ -3051,19 +3312,13 @@ class AtomicStudioQtWindow(QMainWindow):
                     bd_lbl = "White" if lum > 150.0 else "Dark"
                 except ValueError:
                     bd_lbl = "Dark"
-                sb_lbl = bg_val.upper()
             else:
-                bd_lbl, sb_lbl = "Dark", "Transparent"
+                bd_lbl = "Dark"
             self.combo_backdrop.blockSignals(True)
             self.combo_backdrop.setCurrentText(bd_lbl)
             self.combo_backdrop.blockSignals(False)
             self.welcome_widget.set_backdrop_mode(bd_lbl.lower())
             self.viewport.set_backdrop_mode(bd_lbl.lower())
-            self.combo_save_bg.blockSignals(True)
-            if self.combo_save_bg.findText(sb_lbl) < 0:
-                self.combo_save_bg.addItem(sb_lbl)
-            self.combo_save_bg.setCurrentText(sb_lbl)
-            self.combo_save_bg.blockSignals(False)
         elif is_explicit_style:
             self.combo_backdrop.blockSignals(True)
             self.combo_backdrop.setCurrentText("Dark")
@@ -3211,9 +3466,14 @@ class AtomicStudioQtWindow(QMainWindow):
                     "origin": [0.0, 0.0, 0.0],
                 },
                 "co_pt111": {
-                    "symbols": ["Pt", "Pt", "Pt", "C", "O"],
-                    "positions": [[0.0, 0.0, 0.0], [2.77, 0.0, 0.0], [1.385, 2.399, 0.0], [1.385, 0.8, 1.85], [1.385, 0.8, 3.00]],
-                    "cell": [[5.54, 0.0, 0.0], [0.0, 4.80, 0.0], [0.0, 0.0, 14.0]],
+                    "symbols": ["Pt"] * 9 + ["C", "O"],
+                    "positions": [
+                        [0.0, 0.0, 0.0], [2.77, 0.0, 0.0], [5.54, 0.0, 0.0],
+                        [1.385, 2.399, 0.0], [4.155, 2.399, 0.0], [6.925, 2.399, 0.0],
+                        [2.77, 4.798, 0.0], [5.54, 4.798, 0.0], [8.31, 4.798, 0.0],
+                        [4.155, 2.399, 1.85], [4.155, 2.399, 3.00],
+                    ],
+                    "cell": [[8.31, 0.0, 0.0], [4.155, 7.197, 0.0], [0.0, 0.0, 16.0]],
                     "pbc": [True, True, False],
                     "has_cell": True,
                     "origin": [0.0, 0.0, 0.0],
@@ -3350,6 +3610,10 @@ class AtomicStudioQtWindow(QMainWindow):
         self._style_light_entries = []
         self._light_custom_color = ""
         self._ai_style_overrides.clear()
+        self._custom_atom_colors.clear()
+        self._custom_atom_materials.clear()
+        self._custom_atom_styles.clear()
+        self._refresh_atom_appearance_ui()
         self._refresh_light_source_ui()
         self._dof_focus_atoms.clear()
         self._sync_dof_state(trigger_blender=False, clear_preview=False, redraw=False)
@@ -3570,6 +3834,20 @@ class AtomicStudioQtWindow(QMainWindow):
             else:
                 self._structure_cache.pop("light_sources", None)
             self._written_struct_version = -1
+
+        for cache_key, src_map in (
+            ("atom_colors", self._custom_atom_colors),
+            ("atom_materials", self._custom_atom_materials),
+            ("atom_styles", self._custom_atom_styles),
+        ):
+            clean_map = {str(k): str(v) for k, v in sorted(src_map.items()) if 0 <= int(k) < n and v}
+            if clean_map:
+                if self._structure_cache.get(cache_key) != clean_map:
+                    self._structure_cache[cache_key] = clean_map
+                    self._written_struct_version = -1
+            elif cache_key in self._structure_cache:
+                self._structure_cache.pop(cache_key, None)
+                self._written_struct_version = -1
         return precomputed_bonds
 
     def _rebuild_viewport(
@@ -3966,6 +4244,7 @@ class AtomicStudioQtWindow(QMainWindow):
         if sync_list:
             self._refresh_atom_list()
         self._update_measurement_label()
+        self._refresh_atom_appearance_ui()
         if trigger_blender:
             self._request_blender_preview()
 
@@ -4089,6 +4368,152 @@ class AtomicStudioQtWindow(QMainWindow):
         self._light_custom_color = ""
         self._sync_light_sources(trigger_blender=True)
         self._record_history_snapshot()
+
+    # ---- Per-Atom Appearance Overrides (Style / Material / Color) ----
+    def _refresh_atom_appearance_ui(self) -> None:
+        if not hasattr(self, "combo_sel_atom_style"):
+            return
+        sel = sorted(self._selected_atoms)
+        st_labels = {"": "Default", "vdw": "Van der Waals", "ball_stick": "Ball and Stick", "licorice": "Licorice"}
+        mat_labels = {
+            "": "Default",
+            "studio": "Studio",
+            "chalk": "Chalk",
+            "flat": "Flat",
+            "metallic": "Metallic",
+            "glossy": "Glossy",
+        }
+
+        cur_st_lbl = "Default"
+        cur_mat_lbl = "Default"
+        cur_col_lbl = "Element Default"
+        cur_col_ss = ""
+        if sel:
+            st_vals = {self._custom_atom_styles.get(i, "") for i in sel}
+            if len(st_vals) == 1:
+                cur_st_lbl = st_labels.get(next(iter(st_vals)), "Default")
+            mat_vals = {self._custom_atom_materials.get(i, "") for i in sel}
+            if len(mat_vals) == 1:
+                cur_mat_lbl = mat_labels.get(next(iter(mat_vals)), "Default")
+            col_vals = {self._custom_atom_colors.get(i, "") for i in sel}
+            if len(col_vals) == 1:
+                only_col = next(iter(col_vals))
+                if only_col:
+                    cur_col_lbl = only_col.upper()
+                    cur_col_ss = f"border-left: 6px solid {cur_col_lbl};"
+
+        for cb, txt in ((self.combo_sel_atom_style, cur_st_lbl), (self.combo_sel_atom_material, cur_mat_lbl)):
+            cb.blockSignals(True)
+            cb.setCurrentText(txt)
+            cb.blockSignals(False)
+        self.btn_sel_atom_color.setText(cur_col_lbl)
+        self.btn_sel_atom_color.setStyleSheet(cur_col_ss)
+
+        parts: list[str] = []
+        if self._custom_atom_styles:
+            parts.append(f"{len(self._custom_atom_styles)} style")
+        if self._custom_atom_materials:
+            parts.append(f"{len(self._custom_atom_materials)} material")
+        if self._custom_atom_colors:
+            parts.append(f"{len(self._custom_atom_colors)} color")
+        if parts:
+            self.lbl_atom_appearance.setText(f"Overrides: {', '.join(parts)}")
+        else:
+            self.lbl_atom_appearance.setText("Overrides: None (select atoms to customize)")
+
+    def _on_sel_atom_style_changed(self, text: str) -> None:
+        if self._restoring_history or self._structure_cache is None:
+            return
+        if not self._selected_atoms:
+            self.lbl_status.setText("Select atoms first to apply per-atom Style")
+            self._refresh_atom_appearance_ui()
+            return
+        norm = normalize_atom_style_name(text)
+        for idx in self._selected_atoms:
+            if norm:
+                self._custom_atom_styles[int(idx)] = norm
+            else:
+                self._custom_atom_styles.pop(int(idx), None)
+        self._refresh_atom_appearance_ui()
+        self._rebuild_viewport(reset_camera=False, trigger_preview=True, record_undo=True)
+        self.lbl_status.setText(f"Updated atom style ({text}) for {len(self._selected_atoms)} atom(s)")
+
+    def _on_sel_atom_material_changed(self, text: str) -> None:
+        if self._restoring_history or self._structure_cache is None:
+            return
+        if not self._selected_atoms:
+            self.lbl_status.setText("Select atoms first to apply per-atom Material")
+            self._refresh_atom_appearance_ui()
+            return
+        mat_low = str(text or "").strip().lower()
+        for idx in self._selected_atoms:
+            if mat_low in ATOM_MATERIAL_PRESETS:
+                self._custom_atom_materials[int(idx)] = mat_low
+            else:
+                self._custom_atom_materials.pop(int(idx), None)
+        self._refresh_atom_appearance_ui()
+        self._rebuild_viewport(reset_camera=False, trigger_preview=True, record_undo=True)
+        self.lbl_status.setText(f"Updated atom material ({text}) for {len(self._selected_atoms)} atom(s)")
+
+    def _on_pick_sel_atom_color(self) -> None:
+        if self._structure_cache is None or not self._selected_atoms:
+            self.lbl_status.setText("Select atoms first to pick a custom atom color")
+            return
+        first_idx = sorted(self._selected_atoms)[0]
+        syms = self._structure_cache.get("symbols", [])
+        sl_list = self._structure_cache.get("site_labels")
+        sl = sl_list[first_idx] if isinstance(sl_list, list) and first_idx < len(sl_list) else None
+        init_hex = self._custom_atom_colors.get(first_idx) or (
+            resolve_element_color(syms[first_idx], self._resolve_style_dict(), sl or None)
+            if first_idx < len(syms)
+            else "#38BDF8"
+        )
+        col = QColorDialog.getColor(QColor(init_hex), self, "Choose Selected Atom(s) Color")
+        if not col.isValid():
+            return
+        hx = col.name().upper()
+        for idx in self._selected_atoms:
+            self._custom_atom_colors[int(idx)] = hx
+        self._refresh_atom_appearance_ui()
+        self._rebuild_viewport(reset_camera=False, trigger_preview=True, record_undo=True)
+        self.lbl_status.setText(f"Set color {hx} for {len(self._selected_atoms)} atom(s)")
+
+    def _on_reset_sel_atom_color(self) -> None:
+        if not self._custom_atom_colors:
+            return
+        changed = False
+        if self._selected_atoms:
+            for idx in self._selected_atoms:
+                if int(idx) in self._custom_atom_colors:
+                    self._custom_atom_colors.pop(int(idx), None)
+                    changed = True
+        else:
+            self._custom_atom_colors.clear()
+            changed = True
+        if changed:
+            self._refresh_atom_appearance_ui()
+            self._rebuild_viewport(reset_camera=False, trigger_preview=True, record_undo=True)
+            self.lbl_status.setText("Reset custom atom color override(s)")
+
+    def _on_clear_atom_appearance(self) -> None:
+        changed = False
+        if self._selected_atoms:
+            for idx in self._selected_atoms:
+                k = int(idx)
+                for d in (self._custom_atom_styles, self._custom_atom_materials, self._custom_atom_colors):
+                    if k in d:
+                        d.pop(k, None)
+                        changed = True
+        else:
+            if self._custom_atom_styles or self._custom_atom_materials or self._custom_atom_colors:
+                self._custom_atom_styles.clear()
+                self._custom_atom_materials.clear()
+                self._custom_atom_colors.clear()
+                changed = True
+        if changed:
+            self._refresh_atom_appearance_ui()
+            self._rebuild_viewport(reset_camera=False, trigger_preview=True, record_undo=True)
+            self.lbl_status.setText("Cleared per-atom appearance overrides")
 
     def _on_light_power_changed(self, val: int) -> None:
         self.lbl_light_power.setText(f"{val / 100.0:.1f}×")
@@ -4310,6 +4735,9 @@ class AtomicStudioQtWindow(QMainWindow):
             str(style_path),
             style_mtime,
             sorted(self._custom_element_colors.items()),
+            sorted(self._custom_atom_colors.items()),
+            sorted(self._custom_atom_materials.items()),
+            sorted(self._custom_atom_styles.items()),
             self.combo_atom_style.currentText(),
             b_mode,
             b_col,
@@ -4925,6 +5353,7 @@ class AtomicStudioQtWindow(QMainWindow):
             "show_hbonds": bool(self.chk_hbonds.isChecked()),
             "show_labels": bool(self.chk_labels.isChecked()),
             "backdrop": self.combo_backdrop.currentText(),
+            "save_bg": self.combo_save_bg.currentText(),
             "selected_atoms": sorted(self._selected_atoms),
             "selection_order": list(self._selection_order),
             "opacity": int(self.slider_opacity.value()),
@@ -4940,6 +5369,9 @@ class AtomicStudioQtWindow(QMainWindow):
             "dof_blur_slider": int(self.slider_dof_blur.value()),
             "dof_focus_atoms": sorted(self._dof_focus_atoms),
             "custom_element_colors": dict(self._custom_element_colors),
+            "custom_atom_colors": {int(k): str(v) for k, v in self._custom_atom_colors.items()},
+            "custom_atom_materials": {int(k): str(v) for k, v in self._custom_atom_materials.items()},
+            "custom_atom_styles": {int(k): str(v) for k, v in self._custom_atom_styles.items()},
             "ai_style_overrides": copy.deepcopy(self._ai_style_overrides),
         }
         if self._vp_scene is not None:
@@ -4974,6 +5406,7 @@ class AtomicStudioQtWindow(QMainWindow):
                 self.chk_hbonds,
                 self.chk_labels,
                 self.combo_backdrop,
+                self.combo_save_bg,
                 self.slider_opacity,
                 self.chk_fade_selected,
                 self.chk_fade_unselected,
@@ -5006,6 +5439,12 @@ class AtomicStudioQtWindow(QMainWindow):
                 self.combo_backdrop.setCurrentText(bd_val)
             else:
                 self.combo_backdrop.setCurrentText("Dark" if snap.get("dark", True) else "White")
+            sb_val = snap.get("save_bg")
+            if isinstance(sb_val, str) and sb_val:
+                if self.combo_save_bg.findText(sb_val) < 0 and sb_val.startswith("#") and len(sb_val) == 7:
+                    self.combo_save_bg.addItem(sb_val.upper())
+                if self.combo_save_bg.findText(sb_val) >= 0:
+                    self.combo_save_bg.setCurrentText(sb_val)
             self.welcome_widget.set_backdrop_mode(self.backdrop_mode)
             self.viewport.set_backdrop_mode(self.backdrop_mode)
             self.slider_opacity.setValue(int(snap.get("opacity", 30)))
@@ -5030,8 +5469,12 @@ class AtomicStudioQtWindow(QMainWindow):
             self._light_custom_color = str(snap.get("light_color", ""))
             self._dof_focus_atoms = {int(i) for i in snap.get("dof_focus_atoms", [])}
             self._custom_element_colors = dict(snap.get("custom_element_colors", {}))
+            self._custom_atom_colors = {int(k): str(v) for k, v in (snap.get("custom_atom_colors") or {}).items()}
+            self._custom_atom_materials = {int(k): str(v) for k, v in (snap.get("custom_atom_materials") or {}).items()}
+            self._custom_atom_styles = {int(k): str(v) for k, v in (snap.get("custom_atom_styles") or {}).items()}
             raw_ai_ov = snap.get("ai_style_overrides")
             self._ai_style_overrides = copy.deepcopy(raw_ai_ov) if isinstance(raw_ai_ov, dict) else {}
+            self._refresh_atom_appearance_ui()
             self._refresh_light_source_ui()
             self._rebuild_viewport(reset_camera=False, trigger_preview=False, record_undo=False)
             cam = snap.get("camera")

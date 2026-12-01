@@ -297,6 +297,59 @@ def cmd_render(args: argparse.Namespace) -> int:
                 style_dirty = True
 
         payload_dirty = False
+        atom_color_specs = getattr(args, "atom_color", None)
+        atom_mat_specs = getattr(args, "atom_material", None)
+        atom_style_specs = getattr(args, "atom_style_override", None)
+        if atom_color_specs or atom_mat_specs or atom_style_specs:
+            from atomic_blender.elements import (
+                normalize_atom_style_name,
+                parse_atom_spec_assignments,
+            )
+
+            syms = list(payload.get("symbols", []))
+            n_at = len(syms)
+            if atom_color_specs:
+                by_el, by_idx = parse_atom_spec_assignments(atom_color_specs, num_atoms=n_at)
+                if by_el:
+                    elem_cols = style_dict.setdefault("elements", {}).setdefault("colors", {})
+                    elem_cols.update(by_el)
+                    style_dirty = True
+                if by_idx:
+                    cur_ac = list(payload.get("atom_colors") or [""] * n_at)
+                    if len(cur_ac) != n_at:
+                        cur_ac = [""] * n_at
+                    for idx_k, val_c in by_idx.items():
+                        cur_ac[idx_k] = val_c
+                    payload["atom_colors"] = cur_ac
+                    payload_dirty = True
+            if atom_mat_specs:
+                by_el, by_idx = parse_atom_spec_assignments(atom_mat_specs, num_atoms=n_at)
+                if by_el:
+                    by_el_mat = style_dict.setdefault("material", {}).setdefault("by_element", {})
+                    for el_k, val_m in by_el.items():
+                        by_el_mat[el_k] = val_m.lower()
+                    style_dirty = True
+                if by_idx:
+                    cur_am = list(payload.get("atom_materials") or [""] * n_at)
+                    if len(cur_am) != n_at:
+                        cur_am = [""] * n_at
+                    for idx_k, val_m in by_idx.items():
+                        cur_am[idx_k] = val_m.lower()
+                    payload["atom_materials"] = cur_am
+                    payload_dirty = True
+            if atom_style_specs:
+                by_el, by_idx = parse_atom_spec_assignments(atom_style_specs, num_atoms=n_at)
+                cur_as = list(payload.get("atom_styles") or [""] * n_at)
+                if len(cur_as) != n_at:
+                    cur_as = [""] * n_at
+                for i_at, sym_at in enumerate(syms):
+                    if sym_at in by_el:
+                        cur_as[i_at] = normalize_atom_style_name(by_el[sym_at])
+                for idx_k, val_s in by_idx.items():
+                    cur_as[idx_k] = normalize_atom_style_name(val_s)
+                payload["atom_styles"] = cur_as
+                payload_dirty = True
+
         light_els = getattr(args, "light_element", None)
         if light_els:
             from atomic_blender.elements import resolve_style_light_sources
@@ -1654,9 +1707,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument(
         "--texture",
         type=str.lower,
-        choices=["studio", "chalk", "flat", "metallic"],
+        choices=["studio", "chalk", "flat", "metallic", "glossy"],
         default=None,
         help="Surface material finish preset",
+    )
+    p_ren.add_argument(
+        "--atom-color",
+        nargs="+",
+        default=None,
+        metavar="SPEC",
+        help="Override colors per element or atom index, e.g. Pt=#D0D0E0 0,1=#FF5500",
+    )
+    p_ren.add_argument(
+        "--atom-material",
+        nargs="+",
+        default=None,
+        metavar="SPEC",
+        help="Override material finish per element or atom index (studio|chalk|flat|metallic|glossy), e.g. C=glossy 0=chalk",
+    )
+    p_ren.add_argument(
+        "--atom-style-override",
+        nargs="+",
+        default=None,
+        metavar="SPEC",
+        help="Override display style per element or atom index (vdw|ball-and-stick|licorice|default), e.g. 0,1=ball-and-stick",
     )
     p_ren.add_argument("--zoom", type=float, default=None, help="Camera zoom magnification (>1 zooms in, <1 zooms out)")
     p_ren.add_argument("--orbit", nargs=2, type=float, default=None, metavar=("YAW_DEG", "PITCH_DEG"), help="Relative camera orbit in degrees")
