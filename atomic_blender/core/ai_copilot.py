@@ -635,7 +635,7 @@ def launch_provider_login(provider: AiProviderInfo) -> bool:
     return True
 
 
-_FALLBACK_SKILL_TEXT = """You are the Studio Agent built inside Atomic Blender Studio.
+_FALLBACK_SKILL_TEXT = """You are the Studio Agent built inside ATMOS (Atomic Modeling Studio).
 Respond ONLY with a single JSON object (no extra text outside the JSON):
 {"reply": "<concise helpful explanation in the user's language>", "actions": [<0 or more action objects>]}
 
@@ -658,17 +658,19 @@ Allowed action objects:
 
 
 def load_studio_agent_skill() -> str:
-    """Load the bundled unified atomic-blender SKILL.md manual (cached after first read)."""
+    """Load the bundled unified ATMOS SKILL.md manual (cached after first read)."""
     global _SKILL_CACHE
     if _SKILL_CACHE is not None:
         return _SKILL_CACHE
     candidates = [
+        Path(__file__).resolve().parent.parent / "skills" / "atmos" / "SKILL.md",
+        Path(__file__).resolve().parent.parent.parent / "skills" / "atmos" / "SKILL.md",
         Path(__file__).resolve().parent.parent / "skills" / "atomic-blender" / "SKILL.md",
         Path(__file__).resolve().parent.parent.parent / "skills" / "atomic-blender" / "SKILL.md",
     ]
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        candidates.insert(0, Path(meipass) / "atomic_blender" / "skills" / "atomic-blender" / "SKILL.md")
+        candidates.insert(0, Path(meipass) / "atomic_blender" / "skills" / "atmos" / "SKILL.md")
     for p in candidates:
         if p.is_file():
             try:
@@ -686,15 +688,33 @@ def _strip_cli_prefix(tokens: list[str]) -> list[str]:
     if not tokens:
         return []
     first = Path(tokens[0]).name.lower()
-    if first in ("atomic-blender", "atomic-blender.exe", "atomic-blender-gui", "atomic-blender-gui.exe"):
+    if first in (
+        "atmos",
+        "atmos.exe",
+        "atmos-studio",
+        "atmos-studio.exe",
+        "atmos-gui",
+        "atmos-gui.exe",
+        "atmosstudio",
+        "atmosstudio.exe",
+        "atomic-blender",
+        "atomic-blender.exe",
+        "atomic-blender-gui",
+        "atomic-blender-gui.exe",
+    ):
         return tokens[1:]
-    if len(tokens) >= 3 and first.startswith("python") and tokens[1] == "-m" and tokens[2].startswith("atomic_blender"):
+    if (
+        len(tokens) >= 3
+        and first.startswith("python")
+        and tokens[1] == "-m"
+        and tokens[2].startswith(("atmos_studio", "atomic_blender"))
+    ):
         return tokens[3:]
     return tokens
 
 
 def translate_cli_to_actions(cmd: str | list[str]) -> list[dict[str, Any]]:
-    """Translate an ``atomic-blender ...`` CLI command into Studio GUI action dicts."""
+    """Translate an ``atmos ...`` or ``atomic-blender ...`` CLI command into Studio GUI action dicts."""
     if isinstance(cmd, (list, tuple)):
         tokens = [str(t) for t in cmd if str(t).strip()]
     else:
@@ -961,7 +981,7 @@ def build_ai_prompt(
     scene_context: dict[str, Any],
     history: list[tuple[str, str]] | None = None,
 ) -> str:
-    """Assemble prompt containing the unified atomic-blender skill, live scene state, and conversation history."""
+    """Assemble prompt containing the unified ATMOS skill, live scene state, and conversation history."""
     skill_body = re.sub(r"\A---\r?\n[\s\S]*?\r?\n---\r?\n*", "", load_studio_agent_skill()).strip()
     parts: list[str] = [skill_body, "", "CURRENT STUDIO STATE (JSON):", json.dumps(scene_context, ensure_ascii=False)]
     if history:
@@ -971,7 +991,7 @@ def build_ai_prompt(
             parts.append(f"{role.upper()}: {msg}")
     parts.append("")
     parts.append(f"USER REQUEST: {user_message}")
-    parts.append('Return valid JSON {"reply": ..., "cli": ["atomic-blender ..."], "actions": [...]} only:')
+    parts.append('Return valid JSON {"reply": ..., "cli": ["atmos ..."], "actions": [...]} only:')
     return "\n".join(parts)
 
 
@@ -1081,18 +1101,19 @@ def parse_ai_response(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
     if parsed_fallback is not None:
         return parsed_fallback
 
-    # Fallback: extract atomic-blender CLI commands from markdown bash blocks or bare lines
+    # Fallback: extract atmos / atomic-blender CLI commands from markdown bash blocks or bare lines
     cli_cmds: list[str] = []
+    prefixes = ("atmos ", "atmos.exe ", "atmos-studio ", "atomic-blender ", "atomic-blender.exe ")
     for m in re.finditer(r"```(?:bash|sh|shell|powershell)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE):
         blk = m.group(1).replace("\\\n", " ").replace("\\\r\n", " ")
         for line in blk.splitlines():
             s = line.strip()
-            if s.startswith(("atomic-blender ", "atomic-blender.exe ")):
+            if s.startswith(prefixes):
                 cli_cmds.append(s)
     if not cli_cmds:
         for line in cleaned.splitlines():
             s = line.strip()
-            if s.startswith(("atomic-blender ", "atomic-blender.exe ")):
+            if s.startswith(prefixes):
                 cli_cmds.append(s)
     if cli_cmds:
         return cleaned, _expand_cli_actions_list(cli_cmds)

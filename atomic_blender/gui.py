@@ -542,12 +542,12 @@ def _enable_hidpi() -> None:
 
 
 class AtomicBlenderApp(tk.Tk):
-    """Desktop GUI client for atomic-blender."""
+    """Desktop GUI client for ATMOS (atmos-studio)."""
 
     def __init__(self, initial_input: str | None = None, prompt_missing_blender: bool = False) -> None:
         _enable_hidpi()
         super().__init__()
-        self.title("Atomic Blender Studio — Desktop Client")
+        self.title("ATMOS — Atomic Modeling Studio")
         sw = max(800, int(self.winfo_screenwidth()))
         sh = max(600, int(self.winfo_screenheight()))
         min_w = min(1320, max(960, sw - 24))
@@ -2809,7 +2809,7 @@ class AtomicBlenderApp(tk.Tk):
                         blender_exe=cli_cfg.blender_exe,
                     )
                     args = build_render_cli_args(c, out_png=out_p)
-                    self._queue.put(("log", f"$ atomic-blender {' '.join(args)}"))
+                    self._queue.put(("log", f"$ atmos {' '.join(args)}"))
                     proc = self._popen_cli(args)
                     assert proc.stdout is not None
                     for raw_line in proc.stdout:
@@ -3000,7 +3000,7 @@ class AtomicBlenderApp(tk.Tk):
                     blender_exe=cfg.blender_exe,
                 )
                 args = build_render_cli_args(c, out_png=out_p)
-                self._queue.put(("log", f"[{idx}/{len(file_list)}] $ atomic-blender {' '.join(args)}"))
+                self._queue.put(("log", f"[{idx}/{len(file_list)}] $ atmos {' '.join(args)}"))
                 proc = self._popen_cli(args)
                 assert proc.stdout is not None
                 for raw_line in proc.stdout:
@@ -3276,7 +3276,7 @@ class AtomicBlenderApp(tk.Tk):
                     blender_exe=cfg.blender_exe,
                 )
                 args = build_render_cli_args(c, out_png=out_p)
-                self._queue.put(("log", f"$ atomic-blender {' '.join(args)}"))
+                self._queue.put(("log", f"$ atmos {' '.join(args)}"))
                 proc = self._popen_cli(args)
                 assert proc.stdout is not None
                 for raw_line in proc.stdout:
@@ -3300,7 +3300,7 @@ class AtomicBlenderApp(tk.Tk):
         try:
             created = install_desktop_shortcut(desktop=True, start_menu=True)
             names = "\n".join(str(p) for p in created)
-            self.var_status.set(f"Created {len(created)} shortcut(s) for Atomic Blender Studio")
+            self.var_status.set(f"Created {len(created)} shortcut(s) for ATMOS")
             messagebox.showinfo("Desktop Shortcut Created", f"Created shortcut(s):\n\n{names}", parent=self)
         except Exception as exc:
             messagebox.showerror("Desktop Shortcut Failed", str(exc), parent=self)
@@ -4060,7 +4060,7 @@ class AtomicBlenderApp(tk.Tk):
         self._task_start = time.monotonic()
         self._render_cancelled = False
         self._set_busy(True, f"Running {mode}...")
-        self._append_log(f"$ atomic-blender {' '.join(cli_args)}")
+        self._append_log(f"$ atmos {' '.join(cli_args)}")
 
         def worker() -> None:
             proc = self._popen_cli(cli_args)
@@ -4794,7 +4794,7 @@ class AtomicBlenderApp(tk.Tk):
 
         # Measure header heights first so the whole vertical stack is centered and never overlaps at any DPI
         tmp_sub = self.canvas.create_text(
-            cx, 0, text="Atomic Blender Studio", anchor=tk.N, font=("Segoe UI Light", 13), fill=hdr_fill
+            cx, 0, text="ATMOS", anchor=tk.N, font=("Segoe UI Light", 13), fill=hdr_fill
         )
         tmp_title = self.canvas.create_text(
             cx, 0, text="Welcome", anchor=tk.N, font=("Segoe UI Light", title_pt), fill=hdr_fill
@@ -4813,7 +4813,7 @@ class AtomicBlenderApp(tk.Tk):
         self.canvas.create_text(
             cx,
             y_sub_top,
-            text="Atomic Blender Studio",
+            text="ATMOS",
             anchor=tk.N,
             font=("Segoe UI Light", 13),
             fill=hdr_fill,
@@ -5774,11 +5774,11 @@ def launch_gui(initial_input: str | None = None) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if len(raw_argv) >= 2 and raw_argv[0] == "-m" and raw_argv[1] == "atomic_blender.cli":
+    if len(raw_argv) >= 2 and raw_argv[0] == "-m" and raw_argv[1] in ("atomic_blender.cli", "atmos_studio.cli"):
         from atomic_blender.cli import main as cli_main
 
         return cli_main(raw_argv[2:])
-    parser = argparse.ArgumentParser(prog="atomic-blender-gui", description="Launch Atomic Blender desktop GUI")
+    parser = argparse.ArgumentParser(prog="atmos-gui", description="Launch ATMOS desktop GUI")
     parser.add_argument("input", nargs="?", default=None, help="Optional structure file to prefill")
     parser.add_argument("--style", default=None, help="Optional initial style name or style.json path")
     parser.add_argument("--view", default=None, help="Optional initial view.json path")

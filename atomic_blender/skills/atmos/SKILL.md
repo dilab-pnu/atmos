@@ -1,27 +1,27 @@
 ---
-name: atomic-blender
+name: atmos
 description: >-
-  Use this skill for both external headless `atomic-blender` CLI workflows
+  Use this skill for both external headless `atmos` CLI workflows
   (Antigravity, Claude Code, Codex) and the embedded Studio Agent inside
-  Atomic Blender Studio: inspecting structures, writing `.style.json` / `.view.json`,
+  ATMOS (Atomic Modeling Studio): inspecting structures, writing `.style.json` / `.view.json`,
   adjusting viewport representation, polyhedra, lighting, Bokeh DOF, and rendering
   publication figures.
 ---
 
-# Atomic Blender Studio — Unified CLI & Studio Agent Skill
+# ATMOS — Unified CLI & Studio Agent Skill
 
-`atomic-blender` combines **ASE** (universal structure parsing, supercell replication, periodic wrapping) with **Blender Cycles** (`AgX` tone mapping, GPU/OptiX acceleration, coordination polyhedra, emissive glow halos, Bokeh DOF) and a **60fps PySide6 + OpenGL 3.3** interactive desktop studio.
+`atmos` (`atmos-studio`, legacy alias `atomic-blender`) combines **ASE** (universal structure parsing, supercell replication, periodic wrapping) with **Blender Cycles** (`AgX` tone mapping, GPU/OptiX acceleration, coordination polyhedra, emissive glow halos, Bokeh DOF) and a **60fps PySide6 + OpenGL 3.3** interactive desktop studio.
 
-**One CLI powers both worlds**: external terminal agents and the embedded Studio `Agent` tab both express scene operations with `atomic-blender` commands and `.style.json` / `.view.json` schemas.
+**One CLI powers both worlds**: external terminal agents and the embedded Studio `Agent` tab both express scene operations with `atmos` commands and `.style.json` / `.view.json` schemas.
 
 ---
 
-## 1. Unified `atomic-blender` CLI Reference
+## 1. Unified `atmos` CLI Reference
 
-### `atomic-blender inspect <input>`
+### `atmos inspect <input>`
 Inspects `.cif`, `POSCAR`/`CONTCAR`/`.vasp`, `.xyz`/`.extxyz`, LAMMPS `.data`, or `.json` and prints formula, element counts, `site_label` values, lattice lengths/angles, Z bounds, and companion `.style.json` / `.view.json` paths (`--json`, `--replicate NX NY NZ`, `--type-map`, `--index`).
 
-### `atomic-blender render [input] [flags]`
+### `atmos render [input] [flags]`
 | Flag | Values / Notes |
 |---|---|
 | `--style` | Built-in (`default`, `studio`, `matte`, `ball_and_stick`) or path to custom `.style.json`. |
@@ -50,11 +50,11 @@ Inspects `.cif`, `POSCAR`/`CONTCAR`/`.vasp`, `.xyz`/`.extxyz`, LAMMPS `.data`, o
 | `--out FILE.png` (`-o`) / `--save-blend FILE.blend` | Write Cycles PNG / `.blend` file. (Inside the Studio GUI, omitting `-o` updates the live 60fps OpenGL + Cycles preview without exporting a file.) |
 
 ### Other Subcommands
-- `atomic-blender convert <input> -o structure.json [--replicate NX NY NZ]`
-- `atomic-blender styles`
-- `atomic-blender gui [structure] [--style ...] [--view ...]` (auto-loads sibling `<stem>.style.json` & `<stem>.view.json`)
-- `atomic-blender install-skill [--target all|antigravity|claude|codex]`
-- `atomic-blender install-addon` | `atomic-blender install-desktop --build-exe`
+- `atmos convert <input> -o structure.json [--replicate NX NY NZ]`
+- `atmos styles`
+- `atmos gui [structure] [--style ...] [--view ...]` (auto-loads sibling `<stem>.style.json` & `<stem>.view.json`)
+- `atmos install-skill [--target all|antigravity|claude|codex]`
+- `atmos install-addon` | `atmos install-desktop --build-exe`
 
 ---
 
@@ -73,19 +73,19 @@ Inspects `.cif`, `POSCAR`/`CONTCAR`/`.vasp`, `.xyz`/`.extxyz`, LAMMPS `.data`, o
 ## 3. Execution Modes (External CLI vs In-App Studio Agent)
 
 ### A. External Agents (Antigravity, Claude Code, Codex)
-Run `atomic-blender inspect` and `atomic-blender render ...` directly in shell, writing `.style.json` / `.view.json` when fine-grained styling (`site_colors`, `polyhedra`, `bicolor_split: "surface"`, `extra_lights`) is needed.
+Run `atmos inspect` and `atmos render ...` directly in shell, writing `.style.json` / `.view.json` when fine-grained styling (`site_colors`, `polyhedra`, `bicolor_split: "surface"`, `extra_lights`) is needed.
 
 ### B. In-App Studio Agent (when `CURRENT STUDIO STATE (JSON)` is provided)
 Respond with **ONLY one valid JSON object** (no markdown prose outside JSON):
 ```json
 {
   "reply": "<concise answer in user language>",
-  "cli": ["atomic-blender render --radius-scale 1.3 --zoom 1.5 --focus-element O --dof-blur 0.7"],
+  "cli": ["atmos render --radius-scale 1.3 --zoom 1.5 --focus-element O --dof-blur 0.7"],
   "style": {},
   "actions": []
 }
 ```
-- **`"cli"`** (preferred for rendering/camera/DOF/lights/display): List of `atomic-blender render ...` or `gui ...` commands executed live against the active Studio scene as **1 undoable (`Ctrl+Z`) step**. Omit `-o` to update the live OpenGL 3D + Cycles preview; include `-o out.png` to also save a High-Res PNG.
+- **`"cli"`** (preferred for rendering/camera/DOF/lights/display): List of `atmos render ...` or `gui ...` commands executed live against the active Studio scene as **1 undoable (`Ctrl+Z`) step**. Omit `-o` to update the live OpenGL 3D + Cycles preview; include `-o out.png` to also save a High-Res PNG.
 - **`"style"`** (optional): Partial `.style.json` dict merged live into the active Studio style (same schema as Section 2 — e.g. `polyhedra`, `bonds.bicolor_split`, `bonds.single_color_pairs`, `elements.site_colors`, `material`, `lighting`, `render.view_transform`).
 - **`"actions"`** (optional UI-only helpers):
   - `select_atoms` (`mode: "all"|"clear"|"invert"|"spotlight"|"elements"|"sites"|"indices"|"z_range"`, `elements`, `sites`, `indices`, `z_min`, `z_max`, `additive`)
@@ -98,8 +98,8 @@ Respond with **ONLY one valid JSON object** (no markdown prose outside JSON):
 ---
 
 ## 4. Domain Publication Recipes
-- **Oxide / Cathode Crystal (e.g. Li2MnO3)**: `atomic-blender render struct.extxyz --atom-style ball-and-stick --polyhedra auto` + `"style": {"polyhedra": {"centers": ["Mn"], "ligands": ["O"], "coat_weight": 0.35, "edge_radius": 0.025, "inset_scale": 0.997}}` (+ `site_colors` if `unique_site_labels` exist).
-- **Single-Atom Catalyst (e.g. Co-N4 / Graphene)**: `atomic-blender render sac.extxyz --light-element Co --light-power 1.4 --light-halo 1.45 --focus-element Co --dof-blur 0.6` + `"style": {"bonds": {"bicolor_split": "surface", "single_color_pairs": ["C-C"]}}`.
-- **Surface Adsorption Slab**: `select_atoms` (`mode: "spotlight"`) + `atomic-blender render slab.vasp --view side-oblique --crop-z auto` (+ `--bonds table` or `show_hbonds: true`).
-- **Molecular Packing / Water (`H2O`)**: `atomic-blender render water.xyz --atom-style vdw` for true space-filling van der Waals overlap (`O=1.52 Å, H=1.20 Å`), or `--atom-style ball-and-stick` for stick bonds.
-- **Zoom & Bokeh on Target Element (e.g. Oxygen)**: `atomic-blender render --radius-scale 1.35 --zoom 1.6 --center-element O --focus-element O --dof-blur 0.7`.
+- **Oxide / Cathode Crystal (e.g. Li2MnO3)**: `atmos render struct.extxyz --atom-style ball-and-stick --polyhedra auto` + `"style": {"polyhedra": {"centers": ["Mn"], "ligands": ["O"], "coat_weight": 0.35, "edge_radius": 0.025, "inset_scale": 0.997}}` (+ `site_colors` if `unique_site_labels` exist).
+- **Single-Atom Catalyst (e.g. Co-N4 / Graphene)**: `atmos render sac.extxyz --light-element Co --light-power 1.4 --light-halo 1.45 --focus-element Co --dof-blur 0.6` + `"style": {"bonds": {"bicolor_split": "surface", "single_color_pairs": ["C-C"]}}`.
+- **Surface Adsorption Slab**: `select_atoms` (`mode: "spotlight"`) + `atmos render slab.vasp --view side-oblique --crop-z auto` (+ `--bonds table` or `show_hbonds: true`).
+- **Molecular Packing / Water (`H2O`)**: `atmos render water.xyz --atom-style vdw` for true space-filling van der Waals overlap (`O=1.52 Å, H=1.20 Å`), or `--atom-style ball-and-stick` for stick bonds.
+- **Zoom & Bokeh on Target Element (e.g. Oxygen)**: `atmos render --radius-scale 1.35 --zoom 1.6 --center-element O --focus-element O --dof-blur 0.7`.

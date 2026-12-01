@@ -1208,13 +1208,18 @@ def _resolve_gui_exe(target_exe: Path | None = None) -> Path:
         return Path(sys.executable).resolve()
 
     candidates = [
+        Path.cwd() / "dist" / "AtmosStudio" / "AtmosStudio.exe",
+        package_root() / "dist" / "AtmosStudio" / "AtmosStudio.exe",
+        Path.home() / ".atomic_blender" / "dist" / "AtmosStudio" / "AtmosStudio.exe",
+        Path(sys.executable).parent / "Scripts" / "AtmosStudio.exe",
+        Path(sys.executable).parent / "Scripts" / "atmos-gui.exe",
         Path.cwd() / "dist" / "AtomicBlenderStudio" / "AtomicBlenderStudio.exe",
         package_root() / "dist" / "AtomicBlenderStudio" / "AtomicBlenderStudio.exe",
         Path.home() / ".atomic_blender" / "dist" / "AtomicBlenderStudio" / "AtomicBlenderStudio.exe",
         Path(sys.executable).parent / "Scripts" / "AtomicBlenderStudio.exe",
         Path(sys.executable).parent / "Scripts" / "atomic-blender-gui.exe",
     ]
-    for name in ("AtomicBlenderStudio", "atomic-blender-gui"):
+    for name in ("AtmosStudio", "atmos-gui", "AtomicBlenderStudio", "atomic-blender-gui"):
         found = shutil.which(name)
         if found:
             candidates.append(Path(found))
@@ -1222,13 +1227,13 @@ def _resolve_gui_exe(target_exe: Path | None = None) -> Path:
         if cand.is_file():
             return cand.resolve()
     raise FileNotFoundError(
-        "Could not locate AtomicBlenderStudio.exe or atomic-blender-gui.exe. "
-        "Run 'atomic-blender install-desktop --build-exe' or 'pip install .'."
+        "Could not locate AtmosStudio.exe or atmos-gui.exe. "
+        "Run 'atmos install-desktop --build-exe' or 'pip install .'."
     )
 
 
 def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool = True) -> Path:
-    """Build a standalone windowless Windows ``AtomicBlenderStudio.exe`` bundle via PyInstaller."""
+    """Build a standalone windowless Windows ``AtmosStudio.exe`` bundle via PyInstaller."""
     if output_dir is not None:
         dist_root = Path(output_dir).expanduser().resolve()
     elif (Path.cwd() / "pyproject.toml").is_file():
@@ -1267,7 +1272,7 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
             "from pathlib import Path\n\n"
             "def _boot() -> int:\n"
             "    raw = sys.argv[1:]\n"
-            "    if len(raw) >= 2 and raw[0] == '-m' and raw[1] == 'atomic_blender.cli':\n"
+            "    if len(raw) >= 2 and raw[0] == '-m' and raw[1] in ('atomic_blender.cli', 'atmos_studio.cli'):\n"
             "        from atomic_blender.cli import main as cli_main\n"
             "        return cli_main(raw[2:])\n"
             "    if '--tk' in raw or os.environ.get('ATOMIC_BLENDER_BACKEND', '').strip().lower() == 'tk':\n"
@@ -1293,7 +1298,7 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
             "            log_p.parent.mkdir(parents=True, exist_ok=True)\n"
             "            log_p.write_text(tb, encoding='utf-8')\n"
             "            import ctypes\n"
-            "            ctypes.windll.user32.MessageBoxW(0, tb[-1800:], 'Atomic Blender Studio - Startup Error', 0x10)\n"
+            "            ctypes.windll.user32.MessageBoxW(0, tb[-1800:], 'ATMOS - Startup Error', 0x10)\n"
             "        except Exception:\n"
             "            pass\n"
             "        raise SystemExit(1)\n",
@@ -1328,7 +1333,7 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
             "--onedir",
             "--noconsole",
             "--name",
-            "AtomicBlenderStudio",
+            "AtmosStudio",
             "--icon",
             str(ico_path),
             "--distpath",
@@ -1337,6 +1342,12 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
             str(tmp_path / "build"),
             "--specpath",
             str(tmp_path),
+            "--hidden-import",
+            "atmos_studio",
+            "--hidden-import",
+            "atmos_studio.cli",
+            "--hidden-import",
+            "atmos_studio.gui",
             "--hidden-import",
             "atomic_blender.cli",
             "--hidden-import",
@@ -1409,8 +1420,8 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
         cmd.append(str(entry_py))
 
         subprocess.run(cmd, check=True)
-        built_dir = tmp_path / "dist" / "AtomicBlenderStudio"
-        target_dir = dist_root / "AtomicBlenderStudio"
+        built_dir = tmp_path / "dist" / "AtmosStudio"
+        target_dir = dist_root / "AtmosStudio"
         target_dir.mkdir(parents=True, exist_ok=True)
         for child in list(target_dir.iterdir()):
             if child.is_dir():
@@ -1419,7 +1430,7 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
                 child.unlink()
         shutil.copytree(built_dir, target_dir, dirs_exist_ok=True)
 
-    exe_path = dist_root / "AtomicBlenderStudio" / "AtomicBlenderStudio.exe"
+    exe_path = dist_root / "AtmosStudio" / "AtmosStudio.exe"
     if not exe_path.is_file():
         raise FileNotFoundError(f"PyInstaller build did not produce {exe_path}")
     if install_shortcuts:
@@ -1434,7 +1445,7 @@ def install_desktop_shortcut(
     desktop_dir: Path | None = None,
     start_menu_dir: Path | None = None,
 ) -> list[Path]:
-    """Create Desktop and Start Menu shortcuts (``.lnk`` on Windows) for Atomic Blender Studio."""
+    """Create Desktop and Start Menu shortcuts (``.lnk`` on Windows) for ATMOS."""
     if not (sys.platform.startswith("win") or os.name == "nt"):
         raise RuntimeError("Desktop .exe shortcut creation is currently supported on Windows.")
 
@@ -1448,24 +1459,28 @@ $created = @()
 if ($env:AB_DO_DESKTOP -eq '1') {
     $dir = if ($env:AB_DESKTOP_DIR) { $env:AB_DESKTOP_DIR } else { [Environment]::GetFolderPath('Desktop') }
     if (!(Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $lnkPath = Join-Path $dir 'Atomic Blender Studio.lnk'
+    $oldLnk = Join-Path $dir 'Atomic Blender Studio.lnk'
+    if (Test-Path $oldLnk) { Remove-Item -Force $oldLnk -ErrorAction SilentlyContinue }
+    $lnkPath = Join-Path $dir 'ATMOS.lnk'
     $s = $WshShell.CreateShortcut($lnkPath)
     $s.TargetPath = $env:AB_TARGET_EXE
     $s.WorkingDirectory = $env:AB_WORK_DIR
     $s.IconLocation = "$($env:AB_ICON_PATH),0"
-    $s.Description = 'Atomic Blender Studio - Publication Atomic Structure Renderer'
+    $s.Description = 'ATMOS - Publication Atomic Structure Studio'
     $s.Save()
     $created += $lnkPath
 }
 if ($env:AB_DO_START -eq '1') {
     $dir = if ($env:AB_START_DIR) { $env:AB_START_DIR } else { [Environment]::GetFolderPath('Programs') }
     if (!(Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $lnkPath = Join-Path $dir 'Atomic Blender Studio.lnk'
+    $oldLnk = Join-Path $dir 'Atomic Blender Studio.lnk'
+    if (Test-Path $oldLnk) { Remove-Item -Force $oldLnk -ErrorAction SilentlyContinue }
+    $lnkPath = Join-Path $dir 'ATMOS.lnk'
     $s = $WshShell.CreateShortcut($lnkPath)
     $s.TargetPath = $env:AB_TARGET_EXE
     $s.WorkingDirectory = $env:AB_WORK_DIR
     $s.IconLocation = "$($env:AB_ICON_PATH),0"
-    $s.Description = 'Atomic Blender Studio - Publication Atomic Structure Renderer'
+    $s.Description = 'ATMOS - Publication Atomic Structure Studio'
     $s.Save()
     $created += $lnkPath
 }
@@ -1495,8 +1510,11 @@ $created | ForEach-Object { Write-Output $_ }
 
 
 def _find_skill_source_dir() -> Path:
-    """Locate the packaged or repo ``skills/atomic-blender`` directory."""
+    """Locate the packaged or repo ``skills/atmos`` directory."""
     candidates = [
+        package_dir() / "skills" / "atmos",
+        package_root() / "skills" / "atmos",
+        Path.cwd() / "skills" / "atmos",
         package_dir() / "skills" / "atomic-blender",
         package_root() / "skills" / "atomic-blender",
         Path.cwd() / "skills" / "atomic-blender",
@@ -1504,7 +1522,7 @@ def _find_skill_source_dir() -> Path:
     for cand in candidates:
         if (cand / "SKILL.md").is_file():
             return cand.resolve()
-    raise FileNotFoundError("Could not locate atomic-blender/SKILL.md.")
+    raise FileNotFoundError("Could not locate atmos/SKILL.md.")
 
 
 def install_agent_skills(
@@ -1520,7 +1538,7 @@ def install_agent_skills(
 
     installed: list[Path] = []
     if dest_dir is not None:
-        out_dir = Path(dest_dir).expanduser().resolve() / "atomic-blender"
+        out_dir = Path(dest_dir).expanduser().resolve() / "atmos"
         out_dir.mkdir(parents=True, exist_ok=True)
         dst_md = out_dir / "SKILL.md"
         shutil.copy2(src_skill_md, dst_md)
@@ -1538,9 +1556,12 @@ def install_agent_skills(
 
     for tgt in targets:
         if tgt == "antigravity":
-            plug_dir = base_home / ".gemini" / "config" / "plugins" / "atomic-blender-studio"
-            (plug_dir / "skills" / "atomic-blender").mkdir(parents=True, exist_ok=True)
-            dst_md = plug_dir / "skills" / "atomic-blender" / "SKILL.md"
+            old_plug = base_home / ".gemini" / "config" / "plugins" / "atomic-blender-studio"
+            if old_plug.is_dir():
+                shutil.rmtree(old_plug, ignore_errors=True)
+            plug_dir = base_home / ".gemini" / "config" / "plugins" / "atmos-studio"
+            (plug_dir / "skills" / "atmos").mkdir(parents=True, exist_ok=True)
+            dst_md = plug_dir / "skills" / "atmos" / "SKILL.md"
             shutil.copy2(src_skill_md, dst_md)
             installed.append(dst_md)
 
@@ -1555,15 +1576,15 @@ def install_agent_skills(
                     except Exception:
                         pass
             manifest = {
-                "name": str(root_manifest.get("name") or "atomic-blender-studio"),
-                "displayName": str(root_manifest.get("displayName") or "Atomic Blender Studio"),
+                "name": str(root_manifest.get("name") or "atmos-studio"),
+                "displayName": str(root_manifest.get("displayName") or "ATMOS"),
                 "version": str(root_manifest.get("version") or "0.1.0"),
                 "description": str(
                     root_manifest.get("description")
-                    or "Publication-grade headless Blender Cycles & 60fps OpenGL atomic structure renderer for crystals, slabs, catalysts, and trajectories."
+                    or "ATMOS — Publication-grade headless Blender Cycles & 60fps OpenGL atomic structure renderer for crystals, slabs, catalysts, and trajectories."
                 ),
                 "homepage": str(root_manifest.get("homepage") or "https://dilab-pnu.github.io/#software"),
-                "repository": str(root_manifest.get("repository") or "https://github.com/polar2251/atomic-blender-studio"),
+                "repository": str(root_manifest.get("repository") or "https://github.com/polar2251/atmos-studio"),
                 "suggestedPrompts": list(
                     root_manifest.get("suggestedPrompts")
                     or [
@@ -1583,19 +1604,25 @@ def install_agent_skills(
             installed.append(plug_json)
             plug_readme = plug_dir / "README.md"
             plug_readme.write_text(
-                "# Atomic Blender Studio Plugin\n\n"
-                "Provides the `atomic-blender` headless publication rendering skill for crystals, slabs, catalysts, and trajectories.\n",
+                "# ATMOS (`atmos-studio`) Plugin\n\n"
+                "Provides the `atmos` headless publication rendering skill for crystals, slabs, catalysts, and trajectories.\n",
                 encoding="utf-8",
             )
             installed.append(plug_readme)
         elif tgt == "claude":
-            c_dir = base_home / ".claude" / "skills" / "atomic-blender"
+            old_c = base_home / ".claude" / "skills" / "atomic-blender"
+            if old_c.is_dir():
+                shutil.rmtree(old_c, ignore_errors=True)
+            c_dir = base_home / ".claude" / "skills" / "atmos"
             c_dir.mkdir(parents=True, exist_ok=True)
             dst_md = c_dir / "SKILL.md"
             shutil.copy2(src_skill_md, dst_md)
             installed.append(dst_md)
         elif tgt == "codex":
-            x_dir = base_home / ".codex" / "skills" / "atomic-blender"
+            old_x = base_home / ".codex" / "skills" / "atomic-blender"
+            if old_x.is_dir():
+                shutil.rmtree(old_x, ignore_errors=True)
+            x_dir = base_home / ".codex" / "skills" / "atmos"
             x_dir.mkdir(parents=True, exist_ok=True)
             dst_md = x_dir / "SKILL.md"
             shutil.copy2(src_skill_md, dst_md)
@@ -1611,7 +1638,7 @@ def install_agent_skills(
 
 
 def cmd_install_skill(args: argparse.Namespace) -> int:
-    """Install Atomic Blender external agent skills for Antigravity, Claude Code, and Codex."""
+    """Install ATMOS external agent skills for Antigravity, Claude Code, and Codex."""
     paths = install_agent_skills(
         target=getattr(args, "target", "all"),
         dest_dir=getattr(args, "dest", None),
@@ -1661,7 +1688,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="atomic-blender", description="Publication atomic renderer CLI")
+    parser = argparse.ArgumentParser(prog="atmos", description="ATMOS — Publication atomic & crystal structure studio CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ren = sub.add_parser("render", help="Convert structure and render headlessly in Blender")
@@ -1789,7 +1816,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gui.set_defaults(func=cmd_gui)
 
     p_desk = sub.add_parser("install-desktop", help="Install Desktop and Start Menu shortcuts (and optional standalone .exe)")
-    p_desk.add_argument("--build-exe", action="store_true", help="Build standalone AtomicBlenderStudio.exe bundle via PyInstaller")
+    p_desk.add_argument("--build-exe", action="store_true", help="Build standalone AtmosStudio.exe bundle via PyInstaller")
     p_desk.add_argument("--target-exe", type=Path, default=None, help="Explicit executable path for shortcut target")
     p_desk.add_argument("--no-desktop", action="store_true", help="Skip creating the Desktop shortcut")
     p_desk.add_argument("--no-start-menu", action="store_true", help="Skip creating the Start Menu shortcut")
@@ -1802,7 +1829,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
         help="Target agent runtime (default: all)",
     )
-    p_skill.add_argument("--dest", type=Path, default=None, help="Override destination directory (copies atomic-blender skill folder)")
+    p_skill.add_argument("--dest", type=Path, default=None, help="Override destination directory (copies atmos skill folder)")
     p_skill.set_defaults(func=cmd_install_skill)
 
     return parser
