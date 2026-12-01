@@ -32,4 +32,4 @@ AtomicBlenderStudio = "atomic_blender.gui:main"
 include = ["atomic_blender*"]
 
 [tool.setuptools.package-data]
-atomic_blender = ["styles/*.json", "addon/atomic_blender_studio/*.py", "assets/*"]
+atomic_blender = ["styles/*.json", "addon/atomic_blender_studio/*.py", "assets/*", "skills/*/*.md"]

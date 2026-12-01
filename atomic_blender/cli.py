@@ -954,6 +954,8 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
     ]
     if (pkg / "assets").is_dir():
         add_data_entries.append(f"{pkg / 'assets'}{sep}atomic_blender/assets")
+    if (pkg / "skills").is_dir():
+        add_data_entries.append(f"{pkg / 'skills'}{sep}atomic_blender/skills")
 
     with tempfile.TemporaryDirectory(prefix="atomic_pyinstaller_") as tmpdir:
         tmp_path = Path(tmpdir)
