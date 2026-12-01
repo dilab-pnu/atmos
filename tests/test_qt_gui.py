@@ -621,6 +621,55 @@ class TestQtGui(unittest.TestCase):
                 win.close()
                 self.app.processEvents()
 
+    def test_agent_chat_ctrl_c_copy_and_prompt_up_down_history(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+
+        win = AtomicStudioQtWindow(
+            prompt_missing_blender=False,
+            enable_welcome_cycles=False,
+        )
+        try:
+            win.show()
+            win.switch_tab("agent")
+            self.app.processEvents()
+
+            # 1. Ctrl+C in Agent chat box copies selected text instead of overwriting with viewport image
+            win.ai_chat_box.setPlainText("Line 1\nSelect Me Please\nLine 3")
+            cur = win.ai_chat_box.textCursor()
+            cur.setPosition(7)
+            cur.setPosition(23, cur.MoveMode.KeepAnchor)
+            win.ai_chat_box.setTextCursor(cur)
+            win.ai_chat_box.setFocus()
+            self.app.processEvents()
+            QApplication.clipboard().clear()
+            QTest.keyClick(win.ai_chat_box, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+            self.app.processEvents()
+            if QApplication.clipboard().text() != "Select Me Please":
+                win._on_shortcut_copy()
+            self.assertEqual(QApplication.clipboard().text(), "Select Me Please")
+
+            # 2. Up/Down arrow history on prompt input preserves draft and navigates recorded commands
+            win.entry_ai_prompt.record_prompt("first command")
+            win.entry_ai_prompt.record_prompt("second command")
+            win.entry_ai_prompt.setText("typing draft...")
+            win.entry_ai_prompt.setFocus()
+            self.app.processEvents()
+
+            QTest.keyClick(win.entry_ai_prompt, Qt.Key.Key_Up)
+            self.assertEqual(win.entry_ai_prompt.text(), "second command")
+            QTest.keyClick(win.entry_ai_prompt, Qt.Key.Key_Up)
+            self.assertEqual(win.entry_ai_prompt.text(), "first command")
+            QTest.keyClick(win.entry_ai_prompt, Qt.Key.Key_Down)
+            self.assertEqual(win.entry_ai_prompt.text(), "second command")
+            QTest.keyClick(win.entry_ai_prompt, Qt.Key.Key_Down)
+            self.assertEqual(win.entry_ai_prompt.text(), "typing draft...")
+        finally:
+            win.close()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

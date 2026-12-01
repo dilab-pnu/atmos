@@ -577,6 +577,59 @@ class _CyclesEmblemCanvas(QWidget):
         painter.drawPixmap(QRectF(x, y, side, side), pm, QRectF(0, 0, pm.width(), pm.height()))
 
 
+class _PromptHistoryLineEdit(QLineEdit):
+    """Single-line prompt input with terminal-style Up/Down command history."""
+
+    def __init__(self, parent: QWidget | None = None, max_history: int = 100) -> None:
+        super().__init__(parent)
+        self._max_history = max(1, int(max_history))
+        self._history: list[str] = []
+        self._hist_idx: int = 0
+        self._draft: str = ""
+
+    def load_history(self, items: list[str]) -> None:
+        cleaned = [str(x).strip() for x in items if str(x or "").strip()][-self._max_history :]
+        self._history = cleaned
+        self._hist_idx = len(self._history)
+        self._draft = ""
+
+    def record_prompt(self, text: str) -> None:
+        val = str(text or "").strip()
+        if not val:
+            return
+        if not self._history or self._history[-1] != val:
+            self._history.append(val)
+            if len(self._history) > self._max_history:
+                self._history = self._history[-self._max_history :]
+        self._hist_idx = len(self._history)
+        self._draft = ""
+
+    def keyPressEvent(self, event: Any) -> None:
+        mods = event.modifiers()
+        plain_mods = mods in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)
+        key = event.key()
+        if plain_mods and key == Qt.Key.Key_Up and self._history:
+            if self._hist_idx == len(self._history):
+                self._draft = self.text()
+            if self._hist_idx > 0:
+                self._hist_idx -= 1
+                self.setText(self._history[self._hist_idx])
+                self.end(False)
+            event.accept()
+            return
+        if plain_mods and key == Qt.Key.Key_Down and self._history:
+            if self._hist_idx < len(self._history):
+                self._hist_idx += 1
+                if self._hist_idx == len(self._history):
+                    self.setText(self._draft)
+                else:
+                    self.setText(self._history[self._hist_idx])
+                self.end(False)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class _WelcomeEmblemWidget(QStackedWidget):
     """Hybrid Welcome 3D emblem: immediate 60fps OpenGL 3D, upgraded seamlessly to live Cycles RGBA."""
 
@@ -1673,9 +1726,19 @@ class AtomicStudioQtWindow(QMainWindow):
 
         in_row = QHBoxLayout()
         in_row.setSpacing(4)
-        self.entry_ai_prompt = QLineEdit()
-        self.entry_ai_prompt.setPlaceholderText("Ask or control studio...")
+        self.entry_ai_prompt = _PromptHistoryLineEdit()
+        self.entry_ai_prompt.setPlaceholderText("Ask or control studio... (↑/↓ history)")
+        self.entry_ai_prompt.setToolTip("Type a studio instruction and press Enter (↑/↓ for previous commands)")
         self.entry_ai_prompt.returnPressed.connect(self._on_ai_send_clicked)
+        if self._prompt_missing_blender:
+            hist_p = Path.home() / ".atomic_blender" / "agent_history.json"
+            if hist_p.is_file():
+                try:
+                    raw_h = json.loads(hist_p.read_text(encoding="utf-8"))
+                    if isinstance(raw_h, list):
+                        self.entry_ai_prompt.load_history([str(x) for x in raw_h])
+                except Exception:
+                    pass
         self.btn_ai_send = QPushButton("Send")
         self.btn_ai_send.setObjectName("PrimaryButton")
         self.btn_ai_send.clicked.connect(self._on_ai_send_clicked)
@@ -2067,6 +2130,14 @@ class AtomicStudioQtWindow(QMainWindow):
             return
         if self.entry_ai_prompt.text().strip() == msg:
             self.entry_ai_prompt.clear()
+        self.entry_ai_prompt.record_prompt(msg)
+        if self._prompt_missing_blender:
+            try:
+                hist_p = Path.home() / ".atomic_blender" / "agent_history.json"
+                hist_p.parent.mkdir(parents=True, exist_ok=True)
+                hist_p.write_text(json.dumps(self.entry_ai_prompt._history[-50:], ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
         self.ai_chat_box.appendPlainText(f"\nYou: {msg}")
 
         img_path: str | None = None
@@ -2613,7 +2684,7 @@ class AtomicStudioQtWindow(QMainWindow):
         QShortcut(QKeySequence.StandardKey.Redo, self, self.redo)
         QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self.redo)
         QShortcut(QKeySequence("Ctrl+R"), self, self._on_render)
-        QShortcut(QKeySequence("Ctrl+C"), self, self._on_copy_image)
+        QShortcut(QKeySequence("Ctrl+C"), self, self._on_shortcut_copy)
         QShortcut(QKeySequence(Qt.Key.Key_F1), self, self._show_shortcuts_dialog)
         QShortcut(QKeySequence("?"), self, self._show_shortcuts_dialog)
         QShortcut(QKeySequence("R"), self, self._on_fit_view)
@@ -3450,6 +3521,25 @@ class AtomicStudioQtWindow(QMainWindow):
         Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
         self._view_file_value = path
         self.lbl_status.setText(f"Saved view -> {Path(path).name}")
+
+    def _on_shortcut_copy(self) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QPlainTextEdit):
+            if fw.textCursor().hasSelection():
+                fw.copy()
+                self.lbl_status.setText("Copied selected text to clipboard")
+            return
+        if isinstance(fw, QLineEdit):
+            if fw.hasSelectedText():
+                fw.copy()
+                self.lbl_status.setText("Copied selected text to clipboard")
+            return
+        for box in (getattr(self, "ai_chat_box", None), getattr(self, "log_box", None)):
+            if box is not None and box.isVisible() and box.textCursor().hasSelection():
+                box.copy()
+                self.lbl_status.setText("Copied selected text to clipboard")
+                return
+        self._on_copy_image()
 
     def _on_copy_image(self) -> None:
         img = self.viewport.render_snapshot_pil() if self._vp_scene is not None else None
