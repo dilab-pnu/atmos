@@ -552,8 +552,27 @@ class TestQtGui(unittest.TestCase):
                 orig_dof = win.chk_dof.isChecked()
                 orig_lights = set(win._light_atom_indices)
 
+                win._ai_auth_probed_once = True
+                self.assertEqual(win.tabs.tabText(3), "Agent")
                 win.switch_tab("ai")
                 self.assertEqual(win.tabs.currentIndex(), 3)
+                win.switch_tab("view")
+                win.switch_tab("agent")
+                self.assertEqual(win.tabs.currentIndex(), 3)
+
+                prov_idx = win.combo_ai_provider.currentIndex()
+                prov = win._ai_providers[prov_idx]
+                prov.installed = True
+                prov.authenticated = False
+                prov.auth_detail = "Not signed in"
+                win._on_ai_provider_changed()
+                self.app.processEvents()
+                self.assertFalse(win.btn_ai_login.isHidden())
+
+                win._on_ai_auth_probed(win._ai_auth_seq, {prov.id: (True, "Logged in using ChatGPT")})
+                self.app.processEvents()
+                self.assertTrue(win.btn_ai_login.isHidden())
+                self.assertIn("Logged in using ChatGPT", win.lbl_ai_status.text())
 
                 mock_actions = [
                     {"action": "set_display", "backdrop": "White"},
@@ -566,8 +585,6 @@ class TestQtGui(unittest.TestCase):
                     "atomic_blender.qt_gui.window.run_ai_copilot_turn",
                     return_value=("Applied Li_4h color, MnO6 polyhedra, glow, and Bokeh.", mock_actions, ""),
                 ):
-                    if win._current_ai_provider() is not None:
-                        win._ai_providers[win.combo_ai_provider.currentIndex()].installed = True
                     win.entry_ai_prompt.setText("Style crystal with Mn glow and white background")
                     win._on_ai_send_clicked()
                     done = _process_until(self.app, lambda: (not win._ai_busy) and win.backdrop_mode == "white")

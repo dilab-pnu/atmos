@@ -141,6 +141,36 @@ class TestCoreModules(unittest.TestCase):
 
         providers = core.discover_ai_providers(probe_ollama_http=False)
         self.assertEqual([p.id for p in providers], ["codex", "claude", "copilot", "gemini", "ollama"])
+        claude_p = next(p for p in providers if p.id == "claude")
+        self.assertEqual(claude_p.login_cmd[1:], ["auth", "login"])
+
+    def test_ai_provider_auth_status_checks(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        codex_p = core.AiProviderInfo(id="codex", label="Codex", executable="codex", installed=True)
+        with mock.patch("atomic_blender.core.ai_copilot.subprocess.run") as m_run:
+            m_run.return_value = SimpleNamespace(returncode=0, stdout="Logged in using ChatGPT\n", stderr="")
+            ok, detail = core.check_provider_auth(codex_p)
+            self.assertTrue(ok)
+            self.assertEqual(detail, "Logged in using ChatGPT")
+
+            m_run.return_value = SimpleNamespace(returncode=1, stdout="", stderr="Not logged in\n")
+            with mock.patch("pathlib.Path.is_file", return_value=False):
+                ok2, detail2 = core.check_provider_auth(codex_p)
+                self.assertFalse(ok2)
+                self.assertEqual(detail2, "Not signed in")
+
+        claude_p = core.AiProviderInfo(id="claude", label="Claude", executable="claude", installed=True)
+        with mock.patch("atomic_blender.core.ai_copilot.subprocess.run") as m_run:
+            m_run.return_value = SimpleNamespace(
+                returncode=0,
+                stdout='{"loggedIn": true, "authMethod": "claude.ai"}',
+                stderr="",
+            )
+            ok3, detail3 = core.check_provider_auth(claude_p)
+            self.assertTrue(ok3)
+            self.assertIn("claude.ai", detail3)
 
 
 if __name__ == "__main__":
