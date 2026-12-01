@@ -17,7 +17,7 @@ from typing import Any
 import webbrowser
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -577,8 +577,28 @@ class _CyclesEmblemCanvas(QWidget):
         painter.drawPixmap(QRectF(x, y, side, side), pm, QRectF(0, 0, pm.width(), pm.height()))
 
 
+AGENT_SLASH_COMMANDS: tuple[tuple[str, str, str], ...] = (
+    ("/polyhedra", "배위 다면체 켜기/꾸미기", "배위 다면체를 켜고 반투명 유리 질감과 모서리를 강조해줘"),
+    ("/glow", "특정 원자 발광·헤일로", "중심 금속(또는 선택한) 원자를 발광시키고 부드러운 빛 번짐을 추가해줘"),
+    ("/bokeh", "초점·심도(Bokeh) 처리", "선택한(또는 특정) 원소에 초점을 맞추고 배경을 보케 블러 처리해줘"),
+    ("/zoom", "확대·카메라 구도 조정", "주요 원소 중심으로 1.6배 확대하고 입체적인 구도로 맞춰줘"),
+    ("/studio", "출판용 스튜디오 스타일", "깔끔한 Ball and Stick과 이색 결합, 은은한 광택의 스튜디오 스타일로 맞춰줘"),
+    ("/bonds", "결합 모드·표면 분할", "표면 기준 이색 결합(surface split)과 적정 결합 굵기로 설정해줘"),
+    ("/colors", "원소/사이트 색상·크기 변경", "원소 또는 사이트 라벨별로 구분되는 색상과 원자 반지름으로 변경해줘"),
+    ("/spotlight", "흡착물·관심 원자 강조", "중심 반응 부위/흡착 분자만 강조하고 나머지 배경 원자를 반투명하게 줄여줘"),
+    ("/slab", "표면 슬랩 Z-크롭 측면 뷰", "표면 슬랩을 측면 사선 뷰로 맞추고 위아래 진공 여백을 자동으로 크롭해줘"),
+    ("/supercell", "슈퍼셀 확장", "결정을 2x2x1 슈퍼셀로 확장해서 보여줘"),
+    ("/backdrop", "배경(Dark / White / 투명) 변경", "뷰포트와 저장 배경을 Dark / White / Transparent 중 원하는 것으로 바꿔줘"),
+    ("/journal", "저널 규격(DPI·AgX) 설정", "Nature/ACS 1-Col 저널 해상도(600 DPI)와 AgX 톤매핑, 고샘플로 설정해줘"),
+    ("/render", "Blender Cycles 고해상도 렌더", "현재 화면 구도 그대로 Blender Cycles 고해상도 PNG를 렌더링해줘"),
+    ("/topside", "Top + Side 2면 패널 렌더", "Top 뷰와 Side 뷰를 나란히 합친 Dual-View 패널 PNG를 생성해줘"),
+    ("/undo", "방금 AI 작업 되돌리기", "방금 적용한 변경 사항을 되돌려줘"),
+    ("/help", "사용 가능한 기능 안내", "현재 불러온 구조 기준으로 지금 바로 쓸 수 있는 스튜디오 기능들을 설명해줘"),
+)
+
+
 class _PromptHistoryLineEdit(QLineEdit):
-    """Single-line prompt input with terminal-style Up/Down command history."""
+    """Single-line prompt input with Up/Down command history, Ctrl+Z pass-through, and '/' slash menu."""
 
     def __init__(self, parent: QWidget | None = None, max_history: int = 100) -> None:
         super().__init__(parent)
@@ -586,6 +606,8 @@ class _PromptHistoryLineEdit(QLineEdit):
         self._history: list[str] = []
         self._hist_idx: int = 0
         self._draft: str = ""
+        self._slash_popup: QListWidget | None = None
+        self.textChanged.connect(self._on_text_changed_for_slash)
 
     def load_history(self, items: list[str]) -> None:
         cleaned = [str(x).strip() for x in items if str(x or "").strip()][-self._max_history :]
@@ -604,10 +626,118 @@ class _PromptHistoryLineEdit(QLineEdit):
         self._hist_idx = len(self._history)
         self._draft = ""
 
+    def _ensure_slash_popup(self) -> QListWidget:
+        if self._slash_popup is None:
+            root = self.window() or self.parentWidget() or self
+            pop = QListWidget(root)
+            pop.setObjectName("AgentSlashPopup")
+            pop.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            pop.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            pop.setStyleSheet(
+                "QListWidget#AgentSlashPopup {"
+                "  background-color: #161B22; color: #E6EDF3;"
+                "  border: 1px solid #30363D; border-radius: 6px; padding: 2px; font-size: 8.5pt;"
+                "}"
+                "QListWidget#AgentSlashPopup::item { padding: 4px 6px; border-radius: 4px; }"
+                "QListWidget#AgentSlashPopup::item:selected { background-color: #14B8A6; color: #0F172A; font-weight: 600; }"
+            )
+            pop.hide()
+            pop.itemClicked.connect(self._accept_slash_item)
+            self._slash_popup = pop
+        return self._slash_popup
+
+    def _hide_slash_popup(self) -> None:
+        if self._slash_popup is not None:
+            self._slash_popup.hide()
+
+    def _accept_slash_item(self, item: QListWidgetItem | None) -> None:
+        if item is None:
+            return
+        tpl = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        self._hide_slash_popup()
+        if tpl:
+            self.setText(tpl)
+            self.end(False)
+            self.setFocus()
+
+    def _on_text_changed_for_slash(self, text: str) -> None:
+        raw = str(text or "")
+        if not raw.startswith("/") or " " in raw:
+            self._hide_slash_popup()
+            return
+        query = raw[1:].strip().lower()
+        matches = [
+            (cmd, desc, tpl)
+            for cmd, desc, tpl in AGENT_SLASH_COMMANDS
+            if not query or query in cmd.lower() or query in desc.lower() or query in tpl.lower()
+        ]
+        if not matches:
+            self._hide_slash_popup()
+            return
+        pop = self._ensure_slash_popup()
+        pop.clear()
+        for cmd, desc, tpl in matches:
+            it = QListWidgetItem(f"{cmd}  —  {desc}")
+            it.setData(Qt.ItemDataRole.UserRole, tpl)
+            it.setToolTip(tpl)
+            pop.addItem(it)
+        pop.setCurrentRow(0)
+
+        root = pop.parentWidget()
+        if root is not None:
+            pos = self.mapTo(root, QPoint(0, 0))
+            w = max(270, min(self.width() + 48, max(270, root.width() - 16)))
+            h = min(220, max(36, len(matches) * 26 + 8))
+            x = max(8, min(pos.x(), max(8, root.width() - w - 8)))
+            y = max(8, pos.y() - h - 4)
+            pop.setGeometry(x, y, w, h)
+        pop.show()
+        pop.raise_()
+
+    def event(self, ev: Any) -> bool:
+        if ev.type() == QEvent.Type.ShortcutOverride:
+            if ev.key() == Qt.Key.Key_Escape and self._slash_popup is not None and self._slash_popup.isVisible():
+                ev.accept()
+                return True
+            if (
+                ev.matches(QKeySequence.StandardKey.Undo)
+                or ev.matches(QKeySequence.StandardKey.Redo)
+                or (bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier) and ev.key() in (Qt.Key.Key_Z, Qt.Key.Key_Y))
+            ):
+                ev.ignore()
+                return False
+        return super().event(ev)
+
+    def focusOutEvent(self, event: Any) -> None:
+        self._hide_slash_popup()
+        super().focusOutEvent(event)
+
     def keyPressEvent(self, event: Any) -> None:
         mods = event.modifiers()
         plain_mods = mods in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)
         key = event.key()
+        if bool(mods & Qt.KeyboardModifier.ControlModifier) and key in (Qt.Key.Key_Z, Qt.Key.Key_Y):
+            event.ignore()
+            return
+
+        if self._slash_popup is not None and self._slash_popup.isVisible():
+            if plain_mods and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                cnt = self._slash_popup.count()
+                if cnt > 0:
+                    cur = self._slash_popup.currentRow()
+                    nxt = (cur - 1) % cnt if key == Qt.Key.Key_Up else (cur + 1) % cnt
+                    self._slash_popup.setCurrentRow(nxt)
+                event.accept()
+                return
+            if plain_mods and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+                self._accept_slash_item(self._slash_popup.currentItem())
+                event.accept()
+                return
+            if plain_mods and key == Qt.Key.Key_Escape:
+                self._hide_slash_popup()
+                event.accept()
+                return
+
         if plain_mods and key == Qt.Key.Key_Up and self._history:
             if self._hist_idx == len(self._history):
                 self._draft = self.text()
@@ -1727,8 +1857,8 @@ class AtomicStudioQtWindow(QMainWindow):
         in_row = QHBoxLayout()
         in_row.setSpacing(4)
         self.entry_ai_prompt = _PromptHistoryLineEdit()
-        self.entry_ai_prompt.setPlaceholderText("Ask or control studio... (↑/↓ history)")
-        self.entry_ai_prompt.setToolTip("Type a studio instruction and press Enter (↑/↓ for previous commands)")
+        self.entry_ai_prompt.setPlaceholderText("Type / for features, or ask... (↑/↓ history)")
+        self.entry_ai_prompt.setToolTip("Type / to browse features, Enter to send, ↑/↓ for command history")
         self.entry_ai_prompt.returnPressed.connect(self._on_ai_send_clicked)
         if self._prompt_missing_blender:
             hist_p = Path.home() / ".atomic_blender" / "agent_history.json"
@@ -2129,7 +2259,7 @@ class AtomicStudioQtWindow(QMainWindow):
         if prov is None:
             return
         if self.entry_ai_prompt.text().strip() == msg:
-            self.entry_ai_prompt.clear()
+            self.entry_ai_prompt.setText("")
         self.entry_ai_prompt.record_prompt(msg)
         if self._prompt_missing_blender:
             try:
@@ -2824,6 +2954,12 @@ class AtomicStudioQtWindow(QMainWindow):
                 self.combo_save_bg.addItem(sb_lbl)
             self.combo_save_bg.setCurrentText(sb_lbl)
             self.combo_save_bg.blockSignals(False)
+        elif is_explicit_style:
+            self.combo_backdrop.blockSignals(True)
+            self.combo_backdrop.setCurrentText("Dark")
+            self.combo_backdrop.blockSignals(False)
+            self.welcome_widget.set_backdrop_mode("dark")
+            self.viewport.set_backdrop_mode("dark")
 
         ov_cfg = style_dict.get("overlays")
         if isinstance(ov_cfg, dict):
@@ -4743,6 +4879,8 @@ class AtomicStudioQtWindow(QMainWindow):
                 self.combo_backdrop.setCurrentText(bd_val)
             else:
                 self.combo_backdrop.setCurrentText("Dark" if snap.get("dark", True) else "White")
+            self.welcome_widget.set_backdrop_mode(self.backdrop_mode)
+            self.viewport.set_backdrop_mode(self.backdrop_mode)
             self.slider_opacity.setValue(int(snap.get("opacity", 30)))
             self.lbl_opacity.setText(f"{self.slider_opacity.value()}%")
             self.chk_fade_selected.setChecked(bool(snap.get("fade_selected", False)))
