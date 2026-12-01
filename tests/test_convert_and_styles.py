@@ -2245,6 +2245,33 @@ class TestAtomicBlender(unittest.TestCase):
         vdw_style["elements"]["vdw_radii"] = {"H": 1.10}
         self.assertAlmostEqual(resolve_element_radius("H", vdw_style), 1.10)
 
+    def test_dilab_homepage_specimen_packs_parse_and_build_viewport(self) -> None:
+        from atomic_blender.viewport3d import ViewportScene
+
+        spec_root = Path(__file__).resolve().parent.parent / "examples" / "dilab_specimens"
+        packs = (
+            ("01_li2mno3_c2m", "01_li2mno3_c2m.extxyz", "01_li2mno3_c2m.style.json", "01_li2mno3_c2m.view.json"),
+            ("02_lips_synthesis_md", "02_lips_synthesis_md.extxyz", "02_lips_synthesis_md.style.json", "02_lips_synthesis_md.view.json"),
+            ("03_con4_graphene_sac", "03_con4_graphene_sac.extxyz", "03_con4_graphene_sac.style.json", "03_con4_graphene_sac.view.json"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            for folder, ext_name, style_name, view_name in packs:
+                p_dir = spec_root / folder
+                ext_p = p_dir / ext_name
+                st_p = p_dir / style_name
+                vw_p = p_dir / view_name
+                self.assertTrue(ext_p.is_file(), f"Missing specimen file: {ext_p}")
+                self.assertTrue(st_p.is_file(), f"Missing specimen style: {st_p}")
+                self.assertTrue(vw_p.is_file(), f"Missing specimen view: {vw_p}")
+
+                neutral = convert_file(ext_p, tmp_p / f"{folder}.json")
+                style = json.loads(st_p.read_text(encoding="utf-8"))
+                view = json.loads(vw_p.read_text(encoding="utf-8"))
+                vp = ViewportScene.from_neutral_dict(neutral, style=style)
+                vp.apply_view_dict(view, aspect=1.0)
+                self.assertGreater(len(vp.positions), 10)
+
 
 if __name__ == "__main__":
     unittest.main()
