@@ -106,7 +106,9 @@ def extract_input_path(raw_val: str) -> str:
         idx = s.rfind(" (")
         label = s[:idx].strip()
         candidate = s[idx + 2 : -1].strip()
-        if candidate and Path(candidate).name == label:
+        norm = candidate.replace("\\", "/").rstrip("/")
+        cand_name = norm.rsplit("/", 1)[-1] if "/" in norm else Path(candidate).name
+        if candidate and cand_name == label:
             return candidate
     return s
 
@@ -116,7 +118,8 @@ def format_input_display(path_or_str: str | Path) -> str:
     raw = extract_input_path(str(path_or_str))
     if not raw:
         return ""
-    name = Path(raw).name
+    norm = raw.replace("\\", "/").rstrip("/")
+    name = norm.rsplit("/", 1)[-1] if "/" in norm else Path(raw).name
     if name and name != raw:
         return f"{name} ({raw})"
     return raw

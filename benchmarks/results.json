@@ -1,0 +1,114 @@
+{
+  "mode": "full",
+  "environment": {
+    "platform": "Windows-10-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD",
+    "cpu_count": 16,
+    "python": "3.10.0",
+    "numpy": "2.2.6",
+    "ase": "3.29.0",
+    "blender_executable": "C:\\Program Files\\Blender Foundation\\Blender 5.2\\blender.exe",
+    "blender_version": "Blender 5.2.3 LTS"
+  },
+  "atomistic_scaling": [
+    {
+      "supercell": "3x3x3",
+      "n_atoms": 108,
+      "n_bonds": 450,
+      "convert_ms": 0.124,
+      "bonds_ms": 5.505,
+      "viewport_scene_ms": 6.958
+    },
+    {
+      "supercell": "6x6x6",
+      "n_atoms": 864,
+      "n_bonds": 4356,
+      "convert_ms": 0.622,
+      "bonds_ms": 52.967,
+      "viewport_scene_ms": 57.431
+    },
+    {
+      "supercell": "9x9x9",
+      "n_atoms": 2916,
+      "n_bonds": 15606,
+      "convert_ms": 1.886,
+      "bonds_ms": 193.479,
+      "viewport_scene_ms": 228.777
+    },
+    {
+      "supercell": "12x12x12",
+      "n_atoms": 6912,
+      "n_bonds": 38088,
+      "convert_ms": 7.497,
+      "bonds_ms": 508.118,
+      "viewport_scene_ms": 578.725
+    },
+    {
+      "supercell": "15x15x15",
+      "n_atoms": 13500,
+      "n_bonds": 75690,
+      "convert_ms": 8.524,
+      "bonds_ms": 1057.132,
+      "viewport_scene_ms": 1156.256
+    }
+  ],
+  "polyhedra_scaling": [
+    {
+      "repeat": "1x1x1",
+      "n_atoms": 40,
+      "n_polyhedra": 8,
+      "polyhedra_ms": 6.054
+    },
+    {
+      "repeat": "2x2x2",
+      "n_atoms": 320,
+      "n_polyhedra": 64,
+      "polyhedra_ms": 52.977
+    },
+    {
+      "repeat": "3x3x3",
+      "n_atoms": 1080,
+      "n_polyhedra": 216,
+      "polyhedra_ms": 221.107
+    },
+    {
+      "repeat": "4x4x4",
+      "n_atoms": 2560,
+      "n_polyhedra": 512,
+      "polyhedra_ms": 735.317
+    }
+  ],
+  "blender_cycles": {
+    "structure": "examples/fcc_cu_bulk.cif",
+    "n_atoms": 108,
+    "resolution": [
+      480,
+      360
+    ],
+    "samples": 8,
+    "cold_cli_runs_ms": [
+      2408.98,
+      2688.12,
+      2445.9
+    ],
+    "cold_cli_median_ms": 2445.9,
+    "warm_final_runs_ms": [
+      538.25,
+      610.85,
+      395.56
+    ],
+    "warm_final_median_ms": 538.25,
+    "warm_final_speedup": 4.54,
+    "warm_preview_first_build_ms": 2084.75,
+    "warm_preview_orbit_runs_ms": [
+      32.21,
+      30.8,
+      29.7,
+      30.68,
+      30.58
+    ],
+    "warm_preview_orbit_median_ms": 30.68,
+    "warm_preview_orbit_speedup": 79.73
+  }
+}

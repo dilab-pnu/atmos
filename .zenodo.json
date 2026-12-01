@@ -1,0 +1,24 @@
+{
+  "title": "ATMOS: Atomic Modeling Studio for Publication-Grade Crystal and Atomistic Visualization",
+  "upload_type": "software",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Lee, Huiyeol",
+      "affiliation": "Data Intelligence Lab, Department of Nanoenergy Engineering, Pusan National University"
+    },
+    {
+      "name": "Kang, Joonhee",
+      "affiliation": "Data Intelligence Lab, Department of Nanoenergy Engineering, Pusan National University"
+    }
+  ],
+  "keywords": [
+    "atomic visualization",
+    "crystal structure",
+    "blender cycles",
+    "computational materials science",
+    "dft",
+    "mlip"
+  ],
+  "description": "Publication-grade atomic and crystal structure visualization studio combining a 60fps PySide6 + OpenGL 3.3 interactive viewport, a persistent headless Blender Cycles raytracing worker, declarative JSON style/camera pipelines, and unified CLI and AI-agent automation."
+}

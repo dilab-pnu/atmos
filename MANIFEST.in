@@ -1,5 +1,6 @@
 include LICENSE
 include CITATION.cff
+include .zenodo.json
 include plugin.json
 recursive-include atomic_blender/styles *.json
 recursive-include atomic_blender/addon *.py
