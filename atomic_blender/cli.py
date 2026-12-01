@@ -1199,6 +1199,133 @@ $created | ForEach-Object { Write-Output $_ }
     return [Path(line.strip()) for line in res.stdout.splitlines() if line.strip()]
 
 
+def _find_skill_source_dir() -> Path:
+    """Locate the packaged or repo ``skills/atomic-blender`` directory."""
+    candidates = [
+        package_dir() / "skills" / "atomic-blender",
+        package_root() / "skills" / "atomic-blender",
+        Path.cwd() / "skills" / "atomic-blender",
+    ]
+    for cand in candidates:
+        if (cand / "SKILL.md").is_file():
+            return cand.resolve()
+    raise FileNotFoundError("Could not locate atomic-blender/SKILL.md.")
+
+
+def install_agent_skills(
+    target: str = "all",
+    home_dir: Path | None = None,
+    dest_dir: Path | None = None,
+) -> list[Path]:
+    """Install third-party agent skills/plugin for Antigravity, Claude Code, and OpenAI Codex."""
+    src_skill_dir = _find_skill_source_dir()
+    src_skill_md = src_skill_dir / "SKILL.md"
+    src_openai_yaml = src_skill_dir / "agents" / "openai.yaml"
+    logo_src = package_dir() / "assets" / "logo.png"
+
+    installed: list[Path] = []
+    if dest_dir is not None:
+        out_dir = Path(dest_dir).expanduser().resolve() / "atomic-blender"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dst_md = out_dir / "SKILL.md"
+        shutil.copy2(src_skill_md, dst_md)
+        installed.append(dst_md)
+        if src_openai_yaml.is_file():
+            (out_dir / "agents").mkdir(parents=True, exist_ok=True)
+            dst_yaml = out_dir / "agents" / "openai.yaml"
+            shutil.copy2(src_openai_yaml, dst_yaml)
+            installed.append(dst_yaml)
+        return installed
+
+    base_home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
+    norm = str(target or "all").strip().lower()
+    targets = ("antigravity", "claude", "codex") if norm == "all" else (norm,)
+
+    for tgt in targets:
+        if tgt == "antigravity":
+            plug_dir = base_home / ".gemini" / "config" / "plugins" / "atomic-blender-studio"
+            (plug_dir / "skills" / "atomic-blender").mkdir(parents=True, exist_ok=True)
+            dst_md = plug_dir / "skills" / "atomic-blender" / "SKILL.md"
+            shutil.copy2(src_skill_md, dst_md)
+            installed.append(dst_md)
+
+            root_manifest: dict[str, object] = {}
+            for cand_manifest in (package_root() / "plugin.json", Path.cwd() / "plugin.json"):
+                if cand_manifest.is_file():
+                    try:
+                        loaded = json.loads(cand_manifest.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            root_manifest = loaded
+                            break
+                    except Exception:
+                        pass
+            manifest = {
+                "name": str(root_manifest.get("name") or "atomic-blender-studio"),
+                "displayName": str(root_manifest.get("displayName") or "Atomic Blender Studio"),
+                "version": str(root_manifest.get("version") or "0.1.0"),
+                "description": str(
+                    root_manifest.get("description")
+                    or "Publication-grade headless Blender Cycles & 60fps OpenGL atomic structure renderer for crystals, slabs, catalysts, and trajectories."
+                ),
+                "homepage": str(root_manifest.get("homepage") or "https://dilab-pnu.github.io/#software"),
+                "repository": str(root_manifest.get("repository") or "https://github.com/polar2251/atomic-blender-studio"),
+                "suggestedPrompts": list(
+                    root_manifest.get("suggestedPrompts")
+                    or [
+                        "Render this CIF/POSCAR crystal with beveled coordination polyhedra in high-res Cycles PNG",
+                        "Create a companion style.json with glowing catalytic active sites and surface-split bicolor bonds",
+                        "Render a side-oblique slab figure with automatic Z-crop and transparent background",
+                    ]
+                ),
+            }
+            if logo_src.is_file():
+                (plug_dir / "assets").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(logo_src, plug_dir / "assets" / "logo.png")
+                manifest["logo"] = "assets/logo.png"
+                installed.append(plug_dir / "assets" / "logo.png")
+            plug_json = plug_dir / "plugin.json"
+            plug_json.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            installed.append(plug_json)
+            plug_readme = plug_dir / "README.md"
+            plug_readme.write_text(
+                "# Atomic Blender Studio Plugin\n\n"
+                "Provides the `atomic-blender` headless publication rendering skill for crystals, slabs, catalysts, and trajectories.\n",
+                encoding="utf-8",
+            )
+            installed.append(plug_readme)
+        elif tgt == "claude":
+            c_dir = base_home / ".claude" / "skills" / "atomic-blender"
+            c_dir.mkdir(parents=True, exist_ok=True)
+            dst_md = c_dir / "SKILL.md"
+            shutil.copy2(src_skill_md, dst_md)
+            installed.append(dst_md)
+        elif tgt == "codex":
+            x_dir = base_home / ".codex" / "skills" / "atomic-blender"
+            x_dir.mkdir(parents=True, exist_ok=True)
+            dst_md = x_dir / "SKILL.md"
+            shutil.copy2(src_skill_md, dst_md)
+            installed.append(dst_md)
+            if src_openai_yaml.is_file():
+                (x_dir / "agents").mkdir(parents=True, exist_ok=True)
+                dst_yaml = x_dir / "agents" / "openai.yaml"
+                shutil.copy2(src_openai_yaml, dst_yaml)
+                installed.append(dst_yaml)
+        else:
+            raise ValueError(f"Unsupported skill target: {target!r}")
+    return installed
+
+
+def cmd_install_skill(args: argparse.Namespace) -> int:
+    """Install Atomic Blender external agent skills for Antigravity, Claude Code, and Codex."""
+    paths = install_agent_skills(
+        target=getattr(args, "target", "all"),
+        dest_dir=getattr(args, "dest", None),
+    )
+    for p in paths:
+        print(f"Installed -> {p}")
+    return 0
+
+
 def cmd_install_desktop(args: argparse.Namespace) -> int:
     """Build standalone .exe (optional) and create Desktop / Start Menu shortcuts."""
     target = args.target_exe
@@ -1316,6 +1443,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_desk.add_argument("--no-desktop", action="store_true", help="Skip creating the Desktop shortcut")
     p_desk.add_argument("--no-start-menu", action="store_true", help="Skip creating the Start Menu shortcut")
     p_desk.set_defaults(func=cmd_install_desktop)
+
+    p_skill = sub.add_parser("install-skill", help="Install external agent skill for Antigravity, Claude Code, and Codex")
+    p_skill.add_argument(
+        "--target",
+        choices=["all", "antigravity", "claude", "codex"],
+        default="all",
+        help="Target agent runtime (default: all)",
+    )
+    p_skill.add_argument("--dest", type=Path, default=None, help="Override destination directory (copies atomic-blender skill folder)")
+    p_skill.set_defaults(func=cmd_install_skill)
 
     return parser
 
