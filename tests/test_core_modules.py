@@ -261,6 +261,61 @@ class TestCoreModules(unittest.TestCase):
         self.assertTrue(any(a["action"] == "set_dof" and a.get("focus_elements") == ["O"] for a in bash_acts))
         self.assertIn("atomic-blender render", bash_rep)
 
+    def test_dynamic_ai_model_discovery_and_per_atom_cli_translation(self) -> None:
+        import json
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            codex_dir = fake_home / ".codex"
+            codex_dir.mkdir(parents=True)
+            (codex_dir / "config.toml").write_text('model = "gpt-6.2-astra"\n', encoding="utf-8")
+            (codex_dir / "models_cache.json").write_text(
+                json.dumps({
+                    "models": [
+                        {"slug": "gpt-6.1-sol", "visibility": "list", "priority": 2},
+                        {"slug": "gpt-6.2-sol", "visibility": "list", "priority": 1},
+                        {"slug": "hidden-model", "visibility": "hide", "priority": 0},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            claude_dir = fake_home / ".claude"
+            claude_dir.mkdir(parents=True)
+            (claude_dir / "settings.json").write_text(
+                json.dumps({"model": "opus", "modelSettings": {"claude-sonnet-4-6": {}}}),
+                encoding="utf-8",
+            )
+            from atomic_blender.core import ai_copilot as ai_cop
+
+            with mock.patch("pathlib.Path.home", return_value=fake_home):
+                codex_mods = ai_cop._discover_codex_models()
+                claude_mods = ai_cop._discover_claude_models()
+
+            self.assertEqual(codex_mods[0], "auto")
+            self.assertIn("gpt-6.2-astra", codex_mods)
+            self.assertIn("gpt-6.2-sol", codex_mods)
+            self.assertNotIn("hidden-model", codex_mods)
+            self.assertEqual(claude_mods[0], "auto")
+            self.assertIn("opus", claude_mods)
+            self.assertIn("claude-sonnet-4-6", claude_mods)
+
+        per_atom_acts = core.translate_cli_to_actions(
+            "atomic-blender render --texture glossy --atom-color 0=#22AAFF Pt=#CCCCCC "
+            "--atom-material 0=glossy C=chalk --atom-style-override 0,1=ball-and-stick"
+        )
+        self.assertTrue(any(a["action"] == "set_display" and a.get("texture") == "Glossy" for a in per_atom_acts))
+        self.assertTrue(
+            any(a["action"] == "set_element_colors" and a.get("atom_colors", {}).get("0") == "#22AAFF" for a in per_atom_acts)
+        )
+        self.assertTrue(
+            any(a["action"] == "set_material" and a.get("atom_materials", {}).get("0") == "glossy" for a in per_atom_acts)
+        )
+        self.assertTrue(
+            any(a["action"] == "set_display" and a.get("indices") == [0, 1] and a.get("atom_style") == "Ball and Stick" for a in per_atom_acts)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

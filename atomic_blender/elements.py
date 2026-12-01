@@ -234,3 +234,209 @@ def classify_dropped_file(path: Path) -> str:
                 if any(k in data for k in ("elements", "material", "lighting", "render", "polyhedra", "bonds", "light_sources")):
                     return "style"
     return "structure"
+
+
+ATOM_MATERIAL_PRESETS: dict[str, dict[str, float]] = {
+    "studio": {
+        "roughness": 0.35,
+        "specular": 0.4,
+        "metallic": 0.0,
+        "subsurface_weight": 0.0,
+        "coat_weight": 0.0,
+        "ao_factor": 0.0,
+    },
+    "chalk": {
+        "roughness": 0.88,
+        "specular": 0.12,
+        "metallic": 0.0,
+        "subsurface_weight": 0.0,
+        "coat_weight": 0.0,
+        "ao_factor": 0.35,
+    },
+    "flat": {
+        "roughness": 1.0,
+        "specular": 0.0,
+        "metallic": 0.0,
+        "subsurface_weight": 0.0,
+        "coat_weight": 0.0,
+        "ao_factor": 0.0,
+    },
+    "metallic": {
+        "roughness": 0.18,
+        "specular": 0.85,
+        "metallic": 0.80,
+        "subsurface_weight": 0.0,
+        "coat_weight": 0.25,
+        "ao_factor": 0.20,
+    },
+    "glossy": {
+        "roughness": 0.08,
+        "specular": 0.90,
+        "metallic": 0.08,
+        "subsurface_weight": 0.0,
+        "coat_weight": 0.70,
+        "coat_roughness": 0.05,
+        "ao_factor": 0.10,
+    },
+}
+
+_MATERIAL_KEYS = (
+    "roughness",
+    "specular",
+    "metallic",
+    "subsurface_weight",
+    "subsurface_scale",
+    "coat_weight",
+    "coat_roughness",
+    "ao_factor",
+    "ao_distance",
+)
+
+_MATERIAL_DEFAULTS: dict[str, float] = {
+    "roughness": 0.35,
+    "specular": 0.4,
+    "metallic": 0.0,
+    "subsurface_weight": 0.0,
+    "subsurface_scale": 0.1,
+    "coat_weight": 0.0,
+    "coat_roughness": 0.1,
+    "ao_factor": 0.0,
+    "ao_distance": 2.5,
+}
+
+
+def normalize_atom_style_name(value: Any) -> str:
+    """Normalize per-atom display style token into ``''``, ``'vdw'``, ``'ball_stick'``, or ``'licorice'``."""
+    raw = str(value or "").strip().lower().replace("-", "_").replace("&", " ")
+    compact = "_".join(raw.split())
+    if not compact or compact in ("default", "style", "auto"):
+        return ""
+    if compact in ("vdw", "van_der_waals", "vanderwaals", "spacefill", "space_filling"):
+        return "vdw"
+    if compact in ("ball_stick", "ball_and_stick", "ballstick", "bs"):
+        return "ball_stick"
+    if compact in ("licorice", "stick", "sticks"):
+        return "licorice"
+    return compact if compact in ("vdw", "ball_stick", "licorice") else ""
+
+
+def resolve_atom_radius_for_style(
+    symbol: str,
+    style: dict[str, Any],
+    atom_style: str | None = None,
+    site_label: str | None = None,
+) -> float:
+    """Resolve sphere radius (Angstrom) honoring a per-atom style override when set."""
+    norm = normalize_atom_style_name(atom_style)
+    if not norm:
+        return resolve_element_radius(symbol, style, site_label)
+    if norm == "licorice":
+        bond_cfg = style.get("bonds", {})
+        if isinstance(bond_cfg, dict) and bond_cfg.get("radius") is not None:
+            return max(0.06, float(bond_cfg["radius"]))
+        return 0.14
+    elem_cfg = dict(style.get("elements", {}) or {})
+    elem_cfg["radius_mode"] = "vdw" if norm == "vdw" else "covalent"
+    tmp_style = dict(style)
+    tmp_style["elements"] = elem_cfg
+    return resolve_element_radius(symbol, tmp_style, site_label)
+
+
+def resolve_atom_material_kwargs(
+    elem: str,
+    style: dict[str, Any],
+    site_label: str | None = None,
+    atom_override: Any = None,
+) -> dict[str, float]:
+    """Resolve Principled BSDF parameters supporting style, metal/nonmetal, element/site, and per-atom overrides."""
+    mat_cfg = style.get("material", {})
+    if not isinstance(mat_cfg, dict):
+        mat_cfg = {}
+    merged: dict[str, float] = {k: float(mat_cfg.get(k, _MATERIAL_DEFAULTS[k])) for k in _MATERIAL_KEYS}
+
+    profile_key = "metal" if elem in METAL_ELEMENTS else "nonmetal"
+    profile = mat_cfg.get(profile_key)
+    if isinstance(profile, dict):
+        for k in _MATERIAL_KEYS:
+            if k in profile:
+                merged[k] = float(profile[k])
+
+    def _apply_spec(spec: Any) -> None:
+        if isinstance(spec, str):
+            preset = ATOM_MATERIAL_PRESETS.get(spec.strip().lower())
+            if preset:
+                for k, v in preset.items():
+                    if k in merged:
+                        merged[k] = float(v)
+        elif isinstance(spec, dict):
+            preset_name = spec.get("preset") or spec.get("finish")
+            if isinstance(preset_name, str):
+                _apply_spec(preset_name)
+            for k in _MATERIAL_KEYS:
+                if k in spec and spec[k] is not None:
+                    merged[k] = float(spec[k])
+
+    by_element = mat_cfg.get("by_element")
+    if isinstance(by_element, dict) and elem in by_element:
+        _apply_spec(by_element[elem])
+
+    if site_label:
+        by_site = mat_cfg.get("by_site")
+        if isinstance(by_site, dict) and site_label in by_site:
+            _apply_spec(by_site[site_label])
+
+    if atom_override:
+        _apply_spec(atom_override)
+
+    return merged
+
+
+def resolve_per_atom_override(raw: Any, index: int, total: int) -> Any:
+    """Read an element from either an N-length list or an index-keyed mapping."""
+    if isinstance(raw, list) and len(raw) == total:
+        return raw[index]
+    if isinstance(raw, dict):
+        val = raw.get(str(index))
+        return raw.get(index) if val is None else val
+    return None
+
+
+def parse_atom_spec_assignments(
+    entries: list[str] | tuple[str, ...],
+    num_atoms: int | None = None,
+) -> tuple[dict[str, str], dict[int, str]]:
+    """Parse ``TARGET=VALUE`` CLI tokens into ``(by_element, by_index)`` maps.
+
+    Supports element symbols (``Pt=...``), single indices (``0=...``), comma lists (``0,1=...``),
+    and inclusive integer ranges (``10-15=...``).
+    """
+    by_element: dict[str, str] = {}
+    by_index: dict[int, str] = {}
+    for raw in entries:
+        item = str(raw or "").strip()
+        if "=" not in item:
+            continue
+        target_part, val_part = item.split("=", 1)
+        val = val_part.strip()
+        if not val:
+            continue
+        for tok in target_part.split(","):
+            t = tok.strip()
+            if not t:
+                continue
+            if "-" in t and all(p.strip().isdigit() for p in t.split("-", 1)):
+                lo_s, hi_s = t.split("-", 1)
+                lo, hi = int(lo_s), int(hi_s)
+                if lo > hi:
+                    lo, hi = hi, lo
+                for i in range(lo, hi + 1):
+                    if num_atoms is None or 0 <= i < num_atoms:
+                        by_index[i] = val
+            elif t.isdigit():
+                i = int(t)
+                if num_atoms is None or 0 <= i < num_atoms:
+                    by_index[i] = val
+            else:
+                sym = t[0].upper() + t[1:].lower() if len(t) <= 3 else t
+                by_element[sym] = val
+    return by_element, by_index

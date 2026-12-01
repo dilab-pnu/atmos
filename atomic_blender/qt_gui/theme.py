@@ -131,6 +131,10 @@ QPushButton, QToolButton {{
     font-weight: 600;
 }}
 
+QPushButton[iconbtn="true"], QToolButton[iconbtn="true"] {{
+    padding: 0px;
+}}
+
 QPushButton:hover, QToolButton:hover {{
     background-color: {PALETTE["surface_hover"]};
     border-color: #3E4859;

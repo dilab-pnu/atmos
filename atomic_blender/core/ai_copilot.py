@@ -12,12 +12,19 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+try:
+    import tomllib  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 from typing import Any
 import urllib.error
 import urllib.request
+
+from atomic_blender.elements import normalize_atom_style_name, parse_atom_spec_assignments
 
 
 _SKILL_CACHE: str | None = None
@@ -141,6 +148,205 @@ def _probe_ollama_model(timeout_s: float = 0.35) -> tuple[bool, str]:
     return live, _pick_fast_ollama_default(names)
 
 
+def _dedup_models(items: list[str], ensure_auto: bool = True) -> list[str]:
+    out: list[str] = ["auto"] if ensure_auto else []
+    seen: set[str] = {"auto"} if ensure_auto else set()
+    for raw in items:
+        s = str(raw or "").strip()
+        if not s or s.lower() in ("none", "null") or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
+
+
+def _discover_codex_models() -> list[str]:
+    """Read Codex CLI configured default and locally cached available models."""
+    found: list[str] = []
+    codex_dir = Path.home() / ".codex"
+    cfg_path = codex_dir / "config.toml"
+    cfg_model = ""
+    if cfg_path.is_file():
+        try:
+            raw_txt = cfg_path.read_text(encoding="utf-8", errors="ignore")
+            if tomllib is not None:
+                parsed = tomllib.loads(raw_txt)
+                if isinstance(parsed, dict) and parsed.get("model"):
+                    cfg_model = str(parsed["model"]).strip()
+            else:
+                m = re.search(r'(?m)^\s*model\s*=\s*["\']([^"\']+)["\']', raw_txt)
+                if m:
+                    cfg_model = m.group(1).strip()
+        except Exception:
+            pass
+    if cfg_model:
+        found.append(cfg_model)
+
+    cache_path = codex_dir / "models_cache.json"
+    if cache_path.is_file():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8", errors="replace"))
+            raw_list = data.get("models", []) if isinstance(data, dict) else []
+            entries: list[tuple[int, str]] = []
+            for idx, item in enumerate(raw_list):
+                if not isinstance(item, dict):
+                    continue
+                slug = str(item.get("slug") or item.get("id") or "").strip()
+                if not slug:
+                    continue
+                vis = str(item.get("visibility") or "list").strip().lower()
+                if vis == "hide" and slug != cfg_model:
+                    continue
+                prio = item.get("priority")
+                sort_key = int(prio) if isinstance(prio, int) else (1000 + idx)
+                entries.append((sort_key, slug))
+            entries.sort(key=lambda pair: pair[0])
+            found.extend(slug for _, slug in entries)
+        except Exception:
+            pass
+
+    if len(found) <= (1 if cfg_model else 0):
+        found.extend(["gpt-5-codex-mini", "o4-mini"])
+    return _dedup_models(found, ensure_auto=True)
+
+
+def _discover_claude_models() -> list[str]:
+    """Discover Claude Code CLI models from user settings plus standard aliases."""
+    found: list[str] = []
+    cfg_path = Path.home() / ".claude" / "settings.json"
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                if isinstance(data.get("model"), str) and data["model"].strip():
+                    found.append(data["model"].strip())
+                ms = data.get("modelSettings")
+                if isinstance(ms, dict):
+                    found.extend(str(k).strip() for k in ms.keys() if str(k).strip())
+        except Exception:
+            pass
+    found.extend(["sonnet", "opus", "haiku"])
+    return _dedup_models(found, ensure_auto=True)
+
+
+def _discover_copilot_models() -> list[str]:
+    """Discover GitHub Copilot CLI models from config, local DB, recent sessions, and defaults."""
+    found: list[str] = []
+    cop_dir = Path.home() / ".copilot"
+    cfg_path = cop_dir / "config.json"
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict) and isinstance(data.get("model"), str) and data["model"].strip():
+                found.append(data["model"].strip())
+        except Exception:
+            pass
+
+    db_path = cop_dir / "data.db"
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            try:
+                cols = [r[1] for r in conn.execute("PRAGMA table_info(provider_models)").fetchall()]
+                col_pick = next((c for c in ("model_id", "id", "name") if c in cols), "")
+                if col_pick:
+                    rows = conn.execute(f"SELECT DISTINCT {col_pick} FROM provider_models").fetchall()
+                    found.extend(str(r[0]).strip() for r in rows if r and r[0])
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    sess_dir = cop_dir / "session-state"
+    if sess_dir.is_dir():
+        try:
+            ev_files = sorted(sess_dir.glob("*/events.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]
+            for ev in ev_files:
+                try:
+                    with ev.open("r", encoding="utf-8", errors="ignore") as fh:
+                        for li, line in enumerate(fh):
+                            if li >= 80:
+                                break
+                            if '"model"' not in line and "model_change" not in line:
+                                continue
+                            obj = json.loads(line)
+                            data_obj = obj.get("data", {}) if isinstance(obj, dict) else {}
+                            if isinstance(data_obj, dict):
+                                for k in ("newModel", "model", "selectedModel"):
+                                    mv = data_obj.get(k)
+                                    if isinstance(mv, str) and mv.strip():
+                                        found.append(mv.strip())
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    found.extend(["gpt-4.1", "gpt-5-mini", "gpt-5.4", "claude-sonnet-4.5", "claude-opus-4.5", "gemini-2.5-pro"])
+    return _dedup_models(found, ensure_auto=True)
+
+
+def _probe_gemini_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
+    defaults = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
+    if not api_key:
+        return defaults
+    try:
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return defaults
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        discovered: list[str] = []
+        for entry in payload.get("models", []):
+            if not isinstance(entry, dict):
+                continue
+            methods = entry.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = str(entry.get("name") or "").removeprefix("models/").strip()
+            low = name.lower()
+            if "gemini" not in low or any(skip in low for skip in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "robotics")):
+                continue
+            discovered.append(name)
+        return _dedup_models(discovered + defaults, ensure_auto=False) if discovered else defaults
+    except Exception:
+        return defaults
+
+
+def _probe_groq_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
+    defaults = [
+        "llama-3.3-70b-versatile",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "qwen/qwen3-32b",
+    ]
+    if not api_key:
+        return defaults
+    try:
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return defaults
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        discovered: list[str] = []
+        for entry in payload.get("data", []):
+            if not isinstance(entry, dict):
+                continue
+            mid = str(entry.get("id") or "").strip()
+            low = mid.lower()
+            if not mid or any(skip in low for skip in ("whisper", "tts", "guard", "orpheus")):
+                continue
+            discovered.append(mid)
+        return _dedup_models(sorted(discovered) + defaults, ensure_auto=False) if discovered else defaults
+    except Exception:
+        return defaults
+
+
 def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tuple[bool, str]:
     """Check whether a CLI subscription, free API key, or local Ollama backend is ready."""
     if not provider.installed:
@@ -150,6 +356,7 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
     exe = provider.executable
     try:
         if pid == "codex":
+            provider.available_models = _discover_codex_models()
             if exe:
                 proc = subprocess.run(
                     [exe, "login", "status"],
@@ -170,6 +377,7 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
             return False, "Not signed in"
 
         if pid == "claude":
+            provider.available_models = _discover_claude_models()
             if exe:
                 proc = subprocess.run(
                     [exe, "auth", "status"],
@@ -189,6 +397,7 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
             return False, "Not signed in"
 
         if pid == "copilot":
+            provider.available_models = _discover_copilot_models()
             if any(os.environ.get(k, "").strip() for k in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")):
                 return True, "Signed in (token)"
             gh_exe = shutil.which("gh")
@@ -212,8 +421,10 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
             return False, "Sign in if prompted"
 
         if pid == "gemini":
-            if _resolve_provider_api_key("gemini"):
-                return True, "Free AI Studio Key active"
+            gem_key = _resolve_provider_api_key("gemini")
+            if gem_key:
+                provider.available_models = _probe_gemini_api_models(gem_key, timeout_s=min(2.5, timeout_s))
+                return True, "AI Studio Key active"
             if exe:
                 for fname in ("oauth_creds.json", "google_accounts.json"):
                     fp = Path.home() / ".gemini" / fname
@@ -222,8 +433,10 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
             return False, "Free ($0) — click 'Free Key' or Sign In"
 
         if pid == "groq":
-            if _resolve_provider_api_key("groq"):
-                return True, "Free Groq Key active"
+            groq_key = _resolve_provider_api_key("groq")
+            if groq_key:
+                provider.available_models = _probe_groq_api_models(groq_key, timeout_s=min(2.5, timeout_s))
+                return True, "Groq Key active"
             return False, "Free ($0) — click 'Free Key' (no card needed)"
 
         if pid == "ollama":
@@ -326,7 +539,7 @@ def discover_ai_providers(probe_ollama_http: bool = True, probe_auth: bool = Fal
             default_model="auto",
             free_tier=True,
             auth_kind="cli",
-            available_models=["auto", "gpt-4.1", "gpt-5-mini", "claude-sonnet-4.5"],
+            available_models=_discover_copilot_models(),
         ),
         AiProviderInfo(
             id="ollama",
@@ -352,7 +565,7 @@ def discover_ai_providers(probe_ollama_http: bool = True, probe_auth: bool = Fal
             default_model="auto",
             free_tier=True,
             auth_kind="cli",
-            available_models=["auto", "gpt-5-codex-mini", "o4-mini"],
+            available_models=_discover_codex_models(),
         ),
         AiProviderInfo(
             id="gemini",
@@ -397,7 +610,7 @@ def discover_ai_providers(probe_ollama_http: bool = True, probe_auth: bool = Fal
             default_model="auto",
             free_tier=False,
             auth_kind="cli",
-            available_models=["auto", "sonnet", "haiku"],
+            available_models=_discover_claude_models(),
         ),
     ]
     if probe_auth:
@@ -427,8 +640,8 @@ Respond ONLY with a single JSON object (no extra text outside the JSON):
 {"reply": "<concise helpful explanation in the user's language>", "actions": [<0 or more action objects>]}
 
 Allowed action objects:
-1. {"action": "set_display", "atom_style": "Van der Waals"|"Ball and Stick"|"Licorice", "texture": "Studio"|"Chalk"|"Flat"|"Metallic", "scale": 0.3..2.0, "bonds": "none"|"style"|"table"|"auto", "bond_color": "style"|"bicolor"|"single", "show_atoms": bool, "show_cell": bool, "show_axes": bool, "show_cell_vectors": bool, "show_polyhedra": bool, "show_scale_bar": bool, "show_hbonds": bool, "show_labels": bool, "backdrop": "Dark"|"White"|"Transparent", "save_bg": "Transparent"|"Dark"|"White"|"#RRGGBB"}
-2. {"action": "set_element_colors", "colors": {"El": "#RRGGBB"}, "site_colors": {"SiteLabel": "#RRGGBB"}, "radii": {"El": float}, "site_radii": {"SiteLabel": float}, "reset": bool}
+1. {"action": "set_display", "atom_style": "Van der Waals"|"Ball and Stick"|"Licorice"|"Default", "indices": [0], "elements": ["C"], "sites": ["Site"], "use_selected": bool, "texture": "Studio"|"Chalk"|"Flat"|"Metallic"|"Glossy", "scale": 0.3..2.0, "bonds": "none"|"style"|"table"|"auto", "bond_color": "style"|"bicolor"|"single", "show_atoms": bool, "show_cell": bool, "show_axes": bool, "show_cell_vectors": bool, "show_polyhedra": bool, "show_scale_bar": bool, "show_hbonds": bool, "show_labels": bool, "backdrop": "Dark"|"White"|"Transparent", "save_bg": "Transparent"|"Dark"|"White"|"#RRGGBB", "reset_atom_styles": bool}
+2. {"action": "set_element_colors", "colors": {"El": "#RRGGBB"}, "atom_colors": {"0": "#RRGGBB"}, "indices": [0], "color": "#RRGGBB", "use_selected": bool, "site_colors": {"SiteLabel": "#RRGGBB"}, "radii": {"El": float}, "site_radii": {"SiteLabel": float}, "reset": bool}
 3. {"action": "set_polyhedra", "enabled": bool, "centers": ["Mn"], "ligands": ["O"], "cutoff": float, "min_vertices": int, "max_vertices": int, "color": "#RRGGBB", "alpha": 0.05..0.95, "roughness": float, "coat_weight": float, "coat_roughness": float, "ior": float, "edge_radius": float, "edge_color": "#RRGGBB", "show_center_bonds": bool, "center_bond_radius": float, "bevel_width": float, "inset_scale": float}
 4. {"action": "set_bonds_style", "mode": "table"|"auto"|"none"|"style", "color_mode": "bicolor"|"single"|"style", "color": "#RRGGBB", "radius": float, "bicolor_split": "center"|"surface", "pair_radii": {"A-B": float}, "single_color_pairs": ["C-C"], "cutoffs": {"A-B": float}}
 5. {"action": "select_atoms", "mode": "all"|"clear"|"invert"|"spotlight"|"elements"|"sites"|"indices"|"z_range", "elements": ["Co"], "sites": ["Li_4h"], "indices": [0], "z_min": float, "z_max": float, "additive": bool}
@@ -436,7 +649,7 @@ Allowed action objects:
 7. {"action": "set_light_source", "clear": bool, "elements": ["Co"], "sites": ["Co_1"], "indices": [0], "use_selected": bool, "color": "#RRGGBB"|"auto", "power": 0.2..3.0, "halo": 0.0..2.5}
 8. {"action": "set_dof", "enabled": bool, "focus_selected": bool, "focus_elements": ["Co"], "focus_offset": -30.0..30.0, "blur": 0.05..2.0}
 9. {"action": "set_camera", "preset": "iso"|"side-oblique"|"a"|"b"|"c"|"a*"|"b*"|"c*", "orbit_deg": [yaw, pitch], "pan": [dx, dy], "zoom": float_factor, "fit": bool, "replicate": [nx, ny, nz], "crop_z": "none"|"auto"|"bot,top"}
-10. {"action": "set_material", "roughness": float, "metallic": float, "specular": float, "coat_weight": float, "subsurface_weight": float, "ao_factor": float}
+10. {"action": "set_material", "finish": "studio"|"chalk"|"flat"|"metallic"|"glossy", "by_element": {"El": "glossy"}, "atom_materials": {"0": "chalk"}, "indices": [0], "elements": ["C"], "use_selected": bool, "roughness": float, "metallic": float, "specular": float, "coat_weight": float, "subsurface_weight": float, "ao_factor": float, "reset_atom_materials": bool}
 11. {"action": "set_lighting", "sun_energy": float, "fill_energy": float, "rim_energy": float, "background_strength": float, "background_color": [r,g,b], "extra_lights": list}
 12. {"action": "set_render_settings", "style": "default"|"studio"|"matte"|"ball_and_stick", "resolution": "nature_1col"|"nature_2col"|"acs_1col"|"acs_2col"|"1400x1400"|"1920x1080", "samples": int, "view_transform": "AgX"|"Filmic", "look": str, "exposure": float}
 13. {"action": "step_trajectory", "frame": "first"|"last"|"next"|"prev"|int}
@@ -510,7 +723,10 @@ def translate_cli_to_actions(cmd: str | list[str]) -> list[dict[str, Any]]:
         "--dof-blur", "--dof-fstop", "--format", "--type-map", "--lammps-style", "--index",
         "--blender", "--backend",
     }
-    multi_opts = {"--center-element", "--focus-element", "--light-element"}
+    multi_opts = {
+        "--center-element", "--focus-element", "--light-element",
+        "--atom-color", "--atom-material", "--atom-style-override",
+    }
     flag_opts = {"--no-cell", "--fit-view", "--no-wrap", "--raw-rgba"}
 
     pos_args: list[str] = []
@@ -655,6 +871,47 @@ def translate_cli_to_actions(cmd: str | list[str]) -> list[dict[str, Any]]:
         cam_act["center_elements"] = parsed_multi["--center-element"]
     if len(cam_act) > 1:
         actions.append(cam_act)
+
+    if "--atom-color" in parsed_multi:
+        by_el, by_idx = parse_atom_spec_assignments(parsed_multi["--atom-color"])
+        col_act: dict[str, Any] = {"action": "set_element_colors"}
+        if by_el:
+            col_act["colors"] = by_el
+        if by_idx:
+            col_act["atom_colors"] = {str(k): v for k, v in sorted(by_idx.items())}
+        if by_el or by_idx:
+            actions.append(col_act)
+
+    if "--atom-material" in parsed_multi:
+        by_el, by_idx = parse_atom_spec_assignments(parsed_multi["--atom-material"])
+        mat_act: dict[str, Any] = {"action": "set_material"}
+        if by_el:
+            mat_act["by_element"] = {el: val.lower() for el, val in by_el.items()}
+        if by_idx:
+            mat_act["atom_materials"] = {str(k): val.lower() for k, val in sorted(by_idx.items())}
+        if by_el or by_idx:
+            actions.append(mat_act)
+
+    if "--atom-style-override" in parsed_multi:
+        by_el, by_idx = parse_atom_spec_assignments(parsed_multi["--atom-style-override"])
+        style_label_map = {"vdw": "Van der Waals", "ball_stick": "Ball and Stick", "licorice": "Licorice", "": "Default"}
+        for el, raw_s in by_el.items():
+            norm_s = normalize_atom_style_name(raw_s)
+            actions.append({
+                "action": "set_display",
+                "atom_style": style_label_map.get(norm_s, "Default"),
+                "elements": [el],
+            })
+        grouped_idx: dict[str, list[int]] = {}
+        for i_k, raw_s in sorted(by_idx.items()):
+            norm_s = normalize_atom_style_name(raw_s)
+            grouped_idx.setdefault(norm_s, []).append(i_k)
+        for norm_s, idxs in grouped_idx.items():
+            actions.append({
+                "action": "set_display",
+                "atom_style": style_label_map.get(norm_s, "Default"),
+                "indices": idxs,
+            })
 
     if "--light-element" in parsed_multi or "--light-halo" in parsed_single or "--light-power" in parsed_single or "--light-color" in parsed_single:
         lt_act: dict[str, Any] = {"action": "set_light_source"}

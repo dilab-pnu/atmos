@@ -26,7 +26,10 @@ Inspects `.cif`, `POSCAR`/`CONTCAR`/`.vasp`, `.xyz`/`.extxyz`, LAMMPS `.data`, o
 |---|---|
 | `--style` | Built-in (`default`, `studio`, `matte`, `ball_and_stick`) or path to custom `.style.json`. |
 | `--atom-style` | `vdw` (physical Bondi/ASE Van der Waals space-filling, `bonds=none`), `ball-and-stick` (`table` bonds), `licorice` (`0.45x` + `table` bonds). |
-| `--texture` | Surface finish: `studio`, `chalk`, `flat`, `metallic`. |
+| `--texture` | Surface finish: `studio`, `chalk`, `flat`, `metallic`, `glossy`. |
+| `--atom-color SPEC [...]` | Override per-element or per-atom colors, e.g. `Pt=#D0D0E0 0,1=#FF5500` or `0-3=#AABBCC`. |
+| `--atom-material SPEC [...]` | Override per-element or per-atom finish (`studio\|chalk\|flat\|metallic\|glossy`), e.g. `C=glossy 0=chalk`. |
+| `--atom-style-override SPEC [...]` | Override per-element or per-atom display style (`vdw\|ball-and-stick\|licorice\|default`), e.g. `0,1=ball-and-stick`. |
 | `--radius-scale FLOAT` | Continuous sphere radius multiplier (`0.3..2.0`). |
 | `--bonds` / `--bond-color` | Bonds: `table` \| `auto` \| `none`. Color: `style` \| `single` \| `bicolor`. |
 | `--polyhedra` | `style` (follow JSON), `auto` (detect TM polyhedra excluding Group 1/2), `none`. |
@@ -58,7 +61,7 @@ Inspects `.cif`, `POSCAR`/`CONTCAR`/`.vasp`, `.xyz`/`.extxyz`, LAMMPS `.data`, o
 ## 2. Companion `.style.json` & `.view.json` Schemas
 
 - **`elements`**: `colors`, `site_colors` (priority over `colors` via `.extxyz` `site_label`), `radii`, `site_radii`, `radius_mode: "vdw"` (`VDW_RADII` Z=1–109, optional `vdw_radii` / `site_vdw_radii`), `radius_scale`.
-- **`material`**: `roughness`, `metallic`, `specular`, `coat_weight`, `coat_roughness`, `subsurface_weight`, `ao_factor`, plus optional `"metal"` / `"nonmetal"` sub-dicts.
+- **`material`**: `roughness`, `metallic`, `specular`, `coat_weight`, `coat_roughness`, `subsurface_weight`, `ao_factor`, plus optional `"metal"` / `"nonmetal"` / `"by_element"` / `"by_site"` sub-dicts (`"studio"|"chalk"|"flat"|"metallic"|"glossy"`).
 - **`bonds`**: `enabled`, `mode`, `color_mode`, `bicolor_split` (`"center"` or `"surface"`), `radius`, `pair_radii`, `single_color_pairs`, `cutoffs`, `skip_pbc`.
 - **`polyhedra`**: `enabled`, `centers`, `ligands`, `cutoff`, `min_vertices`, `max_vertices`, `color`, `alpha`, `roughness`, `ior`, `coat_weight`, `bevel_width`, `inset_scale`, `edge_radius`, `edge_color`, `show_center_bonds`, `center_bond_radius`.
 - **`light_sources`**: `[{"element"|"site_label"|"index": ..., "color": "#RRGGBB"|"auto", "intensity": float, "halo": float}]`.
@@ -87,9 +90,9 @@ Respond with **ONLY one valid JSON object** (no markdown prose outside JSON):
 - **`"actions"`** (optional UI-only helpers):
   - `select_atoms` (`mode: "all"|"clear"|"invert"|"spotlight"|"elements"|"sites"|"indices"|"z_range"`, `elements`, `sites`, `indices`, `z_min`, `z_max`, `additive`)
   - `set_opacity` (`opacity: 0.05..1.0`, `fade_selected`, `fade_unselected`, `show_selection_outline`)
-  - `set_polyhedra`, `set_bonds_style`, `set_element_colors`, `set_light_source`, `set_dof`, `set_camera`, `set_material`, `set_lighting`, `set_render_settings`, `set_display`
+  - `set_polyhedra`, `set_bonds_style`, `set_element_colors` (supports `colors`, `atom_colors`, `indices`, `elements`, `use_selected`, `color`, `reset`), `set_light_source`, `set_dof`, `set_camera`, `set_material` (supports `finish`, `by_element`, `atom_materials`, `indices`, `elements`, `use_selected`, `reset_atom_materials`), `set_lighting`, `set_render_settings`, `set_display` (supports `atom_style` with optional per-atom `indices`/`elements`/`sites`/`use_selected` and `reset_atom_styles`)
   - `step_trajectory` (`frame: "first"|"last"|"next"|"prev"|int`), `load_sample` (`"cu_bulk"|"water_box"|"co_pt111"`), `undo`, `redo`, `copy_image`, `render_high_res`, `render_top_side`.
-- **Backdrop Rule**: The default viewport backdrop is `Dark`. NEVER emit `--background` or `backdrop` unless the user explicitly asks to change the background/theme.
+- **Backdrop & Save BG Rules**: The default viewport backdrop is `Dark` and the default export `Save BG` is `Transparent`. NEVER emit `--background`, `backdrop`, or `save_bg` unless the user explicitly asks to change the background/theme.
 - **Shortcuts**: `Ctrl+O` Open, `Ctrl+R` Render PNG, `Ctrl+Z`/`Ctrl+Y` Undo/Redo, `Ctrl+C` Copy image/text, `R` Fit, `Esc` Clear selection.
 
 ---

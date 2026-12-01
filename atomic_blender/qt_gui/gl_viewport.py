@@ -168,23 +168,29 @@ void main() {
     vec3 baseCol = vColorAlpha.rgb;
     float metallic = clamp(vMatParams.x, 0.0, 1.0);
     float rough = clamp(vMatParams.y, 0.06, 1.0);
+    float flatMask = smoothstep(0.95, 1.0, rough);
 
     float diffKey = max(dot(N, L_key), 0.0);
     float diffFill = max(dot(N, L_fill), 0.0);
-    float specPow = mix(110.0, 8.0, rough * rough);
+    float specPow = mix(180.0, 10.0, rough * rough);
+    float specScale = (1.0 - flatMask) * mix(1.08, 0.08, smoothstep(0.06, 0.90, rough));
 
     vec3 H_key = normalize(L_key + V);
-    float specKey = pow(max(dot(N, H_key), 0.0), specPow) * mix(0.55, 1.0, 1.0 - rough);
+    float specKey = pow(max(dot(N, H_key), 0.0), specPow) * specScale;
     vec3 H_fill = normalize(L_fill + V);
-    float specFill = pow(max(dot(N, H_fill), 0.0), specPow * 0.5) * 0.20;
+    float specFill = pow(max(dot(N, H_fill), 0.0), specPow * 0.45) * 0.24 * specScale;
 
     float fresnel = pow(1.0 - clamp(N.z, 0.0, 1.0), 3.0);
     float ao = mix(0.72, 1.0, smoothstep(-0.3, 0.95, nz));
 
-    vec3 diffWeight = baseCol * (0.28 + 0.64 * diffKey + 0.22 * diffFill) * ao;
-    vec3 specTint = mix(vec3(1.0), baseCol, metallic * 0.75);
+    float diffScale = mix(1.0, 0.44, metallic * 0.85);
+    vec3 shadedDiff = baseCol * (0.28 + 0.64 * diffKey + 0.22 * diffFill) * ao * diffScale;
+    vec3 flatDiff = baseCol * (0.76 + 0.24 * diffKey);
+    vec3 diffWeight = mix(shadedDiff, flatDiff, flatMask);
+    vec3 specTint = mix(vec3(1.0), baseCol, metallic * 0.78);
     vec3 lit = diffWeight + specTint * (specKey + specFill);
-    lit += mix(vec3(0.16, 0.20, 0.26), baseCol * 0.45, uDarkBackdrop) * fresnel * 0.35;
+    float fresWeight = mix(0.35, 0.05, flatMask) * mix(1.0, 1.45, smoothstep(0.15, 0.06, rough));
+    lit += mix(vec3(0.16, 0.20, 0.26), baseCol * 0.45, uDarkBackdrop) * fresnel * fresWeight;
 
     if (uNumLights > 0) {
         vec3 worldN = normalize(uCamRight * N.x + uCamUp * N.y + uCamBack * N.z);
@@ -1276,10 +1282,10 @@ class AtomicGLViewport(QOpenGLWidget):
         # 1. Atom instances (partitioned into opaque + depth-sorted translucent)
         if scene.show_atoms and len(scene.positions) > 0:
             n = len(scene.positions)
-            rough_map = {"studio": 0.32, "chalk": 0.88, "flat": 1.0, "metallic": 0.18}
-            metal_map = {"studio": 0.12, "chalk": 0.0, "flat": 0.0, "metallic": 0.82}
-            r_def = rough_map.get(self.material_finish, 0.32)
-            m_def = metal_map.get(self.material_finish, 0.12)
+            rough_map = {"studio": 0.35, "chalk": 0.88, "flat": 1.0, "metallic": 0.18, "glossy": 0.08}
+            metal_map = {"studio": 0.08, "chalk": 0.0, "flat": 0.0, "metallic": 0.80, "glossy": 0.08}
+            r_def = rough_map.get(self.material_finish, 0.35)
+            m_def = metal_map.get(self.material_finish, 0.08)
 
             lut_rgb = {hx: _hex_to_rgb01(hx) for hx in set(scene.colors)}
             arr = np.zeros((n, 12), dtype=np.float32)
@@ -1288,8 +1294,14 @@ class AtomicGLViewport(QOpenGLWidget):
             arr[:, 4:7] = np.asarray([lut_rgb[hx] for hx in scene.colors], dtype=np.float32)
             alphas_arr = np.asarray(scene.atom_alphas, dtype=np.float32) if len(scene.atom_alphas) == n else np.ones(n, dtype=np.float32)
             arr[:, 7] = alphas_arr
-            arr[:, 8] = m_def
-            arr[:, 9] = r_def
+            if scene.atom_metallics is not None and len(scene.atom_metallics) == n:
+                arr[:, 8] = np.asarray(scene.atom_metallics, dtype=np.float32)
+            else:
+                arr[:, 8] = m_def
+            if scene.atom_roughnesses is not None and len(scene.atom_roughnesses) == n:
+                arr[:, 9] = np.asarray(scene.atom_roughnesses, dtype=np.float32)
+            else:
+                arr[:, 9] = r_def
             if scene.show_selection_highlight and scene.selected_atoms:
                 sel_idx = [i for i in scene.selected_atoms if 0 <= i < n]
                 if sel_idx:
