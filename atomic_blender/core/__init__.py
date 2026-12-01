@@ -3,9 +3,11 @@
 from atomic_blender.core.ai_copilot import (
     AiProviderInfo,
     build_ai_prompt,
+    check_provider_auth,
     discover_ai_providers,
     launch_provider_login,
     parse_ai_response,
+    probe_providers_auth,
     run_ai_copilot_turn,
 )
 from atomic_blender.core.clipboard import copy_pil_image_to_clipboard, open_folder
@@ -46,6 +48,7 @@ __all__ = [
     "auto_detect_adsorbate_indices",
     "build_ai_prompt",
     "build_render_cli_args",
+    "check_provider_auth",
     "composite_rgba_background",
     "compute_adsorbate_spotlight_alphas",
     "compute_atom_alphas",
@@ -63,6 +66,7 @@ __all__ = [
     "launch_provider_login",
     "open_folder",
     "parse_ai_response",
+    "probe_providers_auth",
     "resolve_batch_output_paths",
     "run_ai_copilot_turn",
     "select_path_strip_indices",

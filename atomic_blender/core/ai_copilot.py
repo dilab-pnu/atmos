@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import glob
 import json
@@ -29,6 +30,8 @@ class AiProviderInfo:
     login_cmd: list[str] = field(default_factory=list)
     install_hint: str = ""
     default_model: str = ""
+    authenticated: bool = False
+    auth_detail: str = ""
 
 
 def _subprocess_no_window_kwargs() -> dict[str, int]:
@@ -65,7 +68,115 @@ def _probe_ollama_model(timeout_s: float = 0.35) -> tuple[bool, str]:
         return False, ""
 
 
-def discover_ai_providers(probe_ollama_http: bool = True) -> list[AiProviderInfo]:
+def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tuple[bool, str]:
+    """Check whether an installed subscription CLI or local Ollama backend is signed in / ready."""
+    if not provider.installed:
+        return False, ""
+
+    pid = provider.id
+    exe = provider.executable
+    try:
+        if pid == "codex":
+            if exe:
+                proc = subprocess.run(
+                    [exe, "login", "status"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                    **_subprocess_no_window_kwargs(),
+                )
+                out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                if proc.returncode == 0 and "not logged in" not in out.lower():
+                    detail = out.splitlines()[0].strip() if out else "Signed in (ChatGPT)"
+                    return True, detail
+            auth_file = Path.home() / ".codex" / "auth.json"
+            if auth_file.is_file() and auth_file.stat().st_size > 20:
+                return True, "Signed in (ChatGPT)"
+            return False, "Not signed in"
+
+        if pid == "claude":
+            if exe:
+                proc = subprocess.run(
+                    [exe, "auth", "status"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                    **_subprocess_no_window_kwargs(),
+                )
+                raw = (proc.stdout or "").strip()
+                if raw:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict) and bool(obj.get("loggedIn")):
+                        method = str(obj.get("authMethod") or "Claude").strip()
+                        return True, f"Signed in ({method})"
+            return False, "Not signed in"
+
+        if pid == "copilot":
+            if any(os.environ.get(k, "").strip() for k in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")):
+                return True, "Signed in (token)"
+            gh_exe = shutil.which("gh")
+            if gh_exe:
+                proc = subprocess.run(
+                    [gh_exe, "auth", "status"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                    **_subprocess_no_window_kwargs(),
+                )
+                if proc.returncode == 0:
+                    return True, "Signed in (GitHub)"
+            cop_cfg = Path.home() / ".copilot" / "config.json"
+            if cop_cfg.is_file() and cop_cfg.stat().st_size > 20:
+                text = cop_cfg.read_text(encoding="utf-8", errors="ignore").lower()
+                if any(tok in text for tok in ("oauth_token", "logged_in_users", "github_token", '"user"')):
+                    return True, "Signed in (Copilot)"
+            return False, "Sign in if prompted"
+
+        if pid == "gemini":
+            if os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("GOOGLE_API_KEY", "").strip():
+                return True, "Signed in (API key)"
+            for fname in ("oauth_creds.json", "google_accounts.json"):
+                fp = Path.home() / ".gemini" / fname
+                if fp.is_file() and fp.stat().st_size > 20:
+                    return True, "Signed in (Google)"
+            return False, "Not signed in"
+
+        if pid == "ollama":
+            live, model = _probe_ollama_model(timeout_s=min(1.2, timeout_s))
+            if live and model:
+                return True, f"Ready ({model})"
+            if live:
+                return False, "Pull a model (e.g. ollama pull llama3.2)"
+            return False, "Ollama server offline"
+    except Exception:
+        return False, "Status unavailable"
+
+    return False, ""
+
+
+def probe_providers_auth(providers: list[AiProviderInfo], timeout_s: float = 4.0) -> dict[str, tuple[bool, str]]:
+    """Probe authentication state across all installed providers in parallel."""
+    installed_list = [p for p in providers if p.installed]
+    if not installed_list:
+        return {}
+    out: dict[str, tuple[bool, str]] = {}
+    with ThreadPoolExecutor(max_workers=min(5, len(installed_list))) as pool:
+        futs = {pool.submit(check_provider_auth, p, timeout_s): p.id for p in installed_list}
+        for fut, pid in futs.items():
+            try:
+                out[pid] = fut.result()
+            except Exception:
+                out[pid] = (False, "")
+    return out
+
+
+def discover_ai_providers(probe_ollama_http: bool = True, probe_auth: bool = False) -> list[AiProviderInfo]:
     """Detect user-installed subscription AI CLIs and local Ollama without network API keys."""
     local_app = os.environ.get("LOCALAPPDATA", "")
     app_data = os.environ.get("APPDATA", "")
@@ -97,10 +208,10 @@ def discover_ai_providers(probe_ollama_http: bool = True) -> list[AiProviderInfo
     ])
     ollama_live, ollama_model = _probe_ollama_model() if probe_ollama_http else (False, "")
 
-    return [
+    providers = [
         AiProviderInfo(
             id="codex",
-            label="ChatGPT Plus / Pro (Codex CLI)",
+            label="ChatGPT Plus / Pro (Codex)",
             executable=codex_exe,
             installed=bool(codex_exe),
             supports_image=True,
@@ -109,12 +220,12 @@ def discover_ai_providers(probe_ollama_http: bool = True) -> list[AiProviderInfo
         ),
         AiProviderInfo(
             id="claude",
-            label="Claude Pro / Max (Claude CLI)",
+            label="Claude Pro / Max (Claude)",
             executable=claude_exe,
             installed=bool(claude_exe),
             supports_image=False,
-            login_cmd=[claude_exe or "claude", "login"],
-            install_hint="Install Claude Code CLI and run 'claude login' with your Claude Pro account.",
+            login_cmd=[claude_exe or "claude", "auth", "login"],
+            install_hint="Install Claude Code CLI and run 'claude auth login' with your Claude Pro account.",
         ),
         AiProviderInfo(
             id="copilot",
@@ -127,7 +238,7 @@ def discover_ai_providers(probe_ollama_http: bool = True) -> list[AiProviderInfo
         ),
         AiProviderInfo(
             id="gemini",
-            label="Google Gemini CLI (Google Account)",
+            label="Google Gemini (CLI)",
             executable=gemini_exe,
             installed=bool(gemini_exe),
             supports_image=False,
@@ -136,7 +247,7 @@ def discover_ai_providers(probe_ollama_http: bool = True) -> list[AiProviderInfo
         ),
         AiProviderInfo(
             id="ollama",
-            label="Ollama (Local Free GPU)",
+            label="Ollama (Local GPU)",
             executable=ollama_exe or ("http://127.0.0.1:11434" if ollama_live else ""),
             installed=bool(ollama_exe or ollama_live),
             supports_image=False,
@@ -145,6 +256,12 @@ def discover_ai_providers(probe_ollama_http: bool = True) -> list[AiProviderInfo
             default_model=ollama_model or "llama3.2",
         ),
     ]
+    if probe_auth:
+        statuses = probe_providers_auth(providers)
+        for p in providers:
+            if p.id in statuses:
+                p.authenticated, p.auth_detail = statuses[p.id]
+    return providers
 
 
 def launch_provider_login(provider: AiProviderInfo) -> bool:
@@ -154,7 +271,7 @@ def launch_provider_login(provider: AiProviderInfo) -> bool:
     cmd_parts = provider.login_cmd
     if sys.platform.startswith("win") or os.name == "nt":
         quoted = subprocess.list2cmdline(cmd_parts)
-        subprocess.Popen(["cmd.exe", "/k", quoted])
+        subprocess.Popen(["cmd.exe", "/c", f"{quoted} || pause"])
         return True
     subprocess.Popen(cmd_parts)
     return True
