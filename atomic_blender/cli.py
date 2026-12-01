@@ -1028,7 +1028,7 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
             "--icon",
             str(ico_path),
             "--distpath",
-            str(dist_root),
+            str(tmp_path / "dist"),
             "--workpath",
             str(tmp_path / "build"),
             "--specpath",
@@ -1105,6 +1105,15 @@ def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool
         cmd.append(str(entry_py))
 
         subprocess.run(cmd, check=True)
+        built_dir = tmp_path / "dist" / "AtomicBlenderStudio"
+        target_dir = dist_root / "AtomicBlenderStudio"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for child in list(target_dir.iterdir()):
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        shutil.copytree(built_dir, target_dir, dirs_exist_ok=True)
 
     exe_path = dist_root / "AtomicBlenderStudio" / "AtomicBlenderStudio.exe"
     if not exe_path.is_file():

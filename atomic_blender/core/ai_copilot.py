@@ -269,11 +269,12 @@ def launch_provider_login(provider: AiProviderInfo) -> bool:
     if not provider.installed or not provider.login_cmd:
         return False
     cmd_parts = provider.login_cmd
+    home_dir = str(Path.home())
     if sys.platform.startswith("win") or os.name == "nt":
         quoted = subprocess.list2cmdline(cmd_parts)
-        subprocess.Popen(["cmd.exe", "/c", f"{quoted} || pause"])
+        subprocess.Popen(["cmd.exe", "/c", f"{quoted} || pause"], cwd=home_dir)
         return True
-    subprocess.Popen(cmd_parts)
+    subprocess.Popen(cmd_parts, cwd=home_dir)
     return True
 
 
