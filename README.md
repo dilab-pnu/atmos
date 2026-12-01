@@ -183,20 +183,22 @@ atomic-blender render structure.data --type-map "1:Al,2:C,3:H" --view side-obliq
 | `--polyhedra` | `style` (follow JSON), `auto` (detect coordination polyhedra excluding Group 1/2), `none` |
 | `--bonds` | `table`, `auto`, `none` (`--bond-color`: `style`, `single`, `bicolor`) |
 | `--background` | `transparent`, `white`, `dark`, or `#RRGGBB` final PNG background compositing |
+| `--atom-style` / `--texture` | `vdw` \| `ball-and-stick` \| `licorice` and `studio` \| `chalk` \| `flat` \| `metallic` |
+| `--zoom` / `--orbit` / `--center-element` | Magnify camera, orbit `[yaw, pitch]` deg, or center camera on element(s) |
+| `--focus-element` / `--dof-blur` / `--dof-fstop` | Lock Bokeh DOF onto element(s) with controllable blur (`0.05..2.0`) or f-stop |
+| `--light-element` / `--light-color` / `--light-power` / `--light-halo` | Turn element(s) into colored point lights with optical glow halo |
 | `--radius-scale` | Continuous sphere radius multiplier (e.g., `0.78`) |
 | `--crop-z` | `auto` or `bot,top` Å margin around slab atoms |
 | `--no-cell` / `--no-wrap` | Hide periodic cell wireframe / keep coordinates unwrapped |
+| `atomic-blender inspect` | Print formula, element counts, `site_label` values, cell parameters, and companion files (`--json`) |
 | `atomic-blender convert` | Export structure directly to neutral JSON via ASE (`-o structure.json`) |
 | `atomic-blender styles` | List built-in styles (`default`, `studio`, `matte`, `ball_and_stick`) |
 
 ---
 
-## External AI Agents & Third-Party Skill (`Antigravity` · `Claude Code` · `Codex`)
+## External AI Agents & Unified Skill (`Antigravity` · `Claude Code` · `Codex` · In-App `Agent`)
 
-Atomic Blender Studio ships **two dedicated AI skills** cleanly separated by runtime:
-
-- **Built-in Studio Agent (`atomic_blender/skills/studio-agent/SKILL.md`)**: Automatically injected when using the in-app **Agent** tab to emit live JSON GUI actions (`set_polyhedra`, `set_light_source`, `set_dof`, `set_camera`, etc.).
-- **External Headless CLI Skill (`skills/atomic-blender/SKILL.md`)**: Teaches external coding agents — **Google Antigravity**, **Claude Code**, and **OpenAI Codex** — how to run `atomic-blender render`, generate custom `.style.json` / `.view.json` presets (polyhedra, glow halos, surface-split bonds, Bokeh DOF), and render publication figures headlessly from your terminal or IDE.
+**One unified skill and one CLI drive everything**: both external AI agents (**Google Antigravity**, **Claude Code**, **OpenAI Codex**) and the Studio's embedded **Agent** tab share [`skills/atomic-blender/SKILL.md`](skills/atomic-blender/SKILL.md) and the same `atomic-blender` CLI flags (`inspect`, `render --atom-style --zoom --focus-element --dof-blur --light-element`, `.style.json`/`.view.json`). Inside the Desktop GUI, CLI responses from the embedded Agent apply live to the OpenGL 3D + Cycles preview as a single undoable (`Ctrl+Z`) step.
 
 Install the third-party skill/plugin into all detected agent runtimes with one command:
 

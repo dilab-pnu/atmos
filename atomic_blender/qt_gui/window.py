@@ -95,6 +95,7 @@ from atomic_blender.core import (
     resolve_batch_output_paths,
     run_ai_copilot_turn,
     save_ai_key,
+    translate_cli_to_actions,
     validate_gui_config,
 )
 from atomic_blender.elements import classify_dropped_file, resolve_element_color, resolve_style_light_sources
@@ -2359,6 +2360,16 @@ class AtomicStudioQtWindow(QMainWindow):
         if len(self._history) == 0 and self._structure_cache is not None:
             self._record_history_snapshot()
 
+        raw_list: list[dict[str, Any]] = []
+        for item in actions:
+            if not isinstance(item, dict):
+                continue
+            item_kind = str(item.get("action") or item.get("type") or item.get("op") or "").strip().lower()
+            if item_kind == "cli":
+                raw_list.extend(translate_cli_to_actions(item.get("cmd") or item.get("args") or ""))
+            else:
+                raw_list.append(item)
+
         applied = 0
         need_rebuild = False
         need_cam_reset = False
@@ -2368,11 +2379,13 @@ class AtomicStudioQtWindow(QMainWindow):
         pending_render = False
         pending_top_side = False
         pending_copy = False
+        pending_raw_cli: list[list[str]] = []
         spotlight_alphas: list[float] | None = None
         post_orbit: tuple[float, float] | None = None
         post_pan: tuple[float, float] | None = None
         post_zoom: float | None = None
         post_center_target: np.ndarray | None = None
+        post_view_dict: dict[str, Any] | None = None
 
         widgets = (
             self.combo_style,
@@ -2406,11 +2419,64 @@ class AtomicStudioQtWindow(QMainWindow):
         for w in widgets:
             w.blockSignals(True)
         try:
-            for act in actions:
+            for act in raw_list:
                 if not isinstance(act, dict):
                     continue
                 kind = str(act.get("action") or act.get("type") or act.get("op") or "").strip().lower()
                 if not kind:
+                    continue
+
+                if kind == "open_path":
+                    raw_p = str(act.get("path") or "").strip()
+                    cand = Path(raw_p).expanduser() if raw_p else None
+                    if cand is not None and not cand.is_file():
+                        for base_ex in (package_dir().parent / "examples", Path.cwd() / "examples", package_dir().parent):
+                            if (base_ex / raw_p).is_file():
+                                cand = base_ex / raw_p
+                                break
+                    if cand is not None and cand.is_file():
+                        for w in widgets:
+                            w.blockSignals(False)
+                        self.open_path(str(cand), style_override=act.get("style"), view_override=act.get("view"))
+                        return applied + 1
+                    continue
+
+                if kind == "run_cli_raw":
+                    argv = [str(x) for x in (act.get("argv") or []) if str(x).strip()]
+                    if argv:
+                        pending_raw_cli.append(argv)
+                        applied += 1
+                    continue
+
+                if kind == "apply_style_json":
+                    st_dict = act.get("style")
+                    if isinstance(st_dict, dict) and st_dict:
+                        _deep_merge_dict(self._ai_style_overrides, st_dict)
+                        syms_s = self._structure_cache.get("symbols", []) if self._structure_cache else []
+                        sl_s = self._structure_cache.get("site_labels") if self._structure_cache else None
+                        self._apply_loaded_style_state(st_dict, syms=syms_s, site_labels=sl_s, is_explicit_style=False)
+                        for w in widgets:
+                            w.blockSignals(True)
+                        if "light_sources" in st_dict and isinstance(st_dict["light_sources"], list) and self._structure_cache is not None:
+                            cols_s = self._structure_cache.get("colors")
+                            resolved_lt = resolve_style_light_sources(
+                                syms_s,
+                                {"light_sources": st_dict["light_sources"], **st_dict},
+                                site_labels=sl_s if isinstance(sl_s, list) else None,
+                                atom_colors=cols_s if isinstance(cols_s, list) else None,
+                            )
+                            self._style_light_entries = resolved_lt
+                            self._light_atom_indices.update(int(lc["index"]) for lc in resolved_lt)
+                            need_sync_lights = True
+                        need_rebuild = True
+                        applied += 1
+                    continue
+
+                if kind == "apply_view_json":
+                    if isinstance(act.get("view"), dict):
+                        post_view_dict = dict(act["view"])
+                        need_rebuild = True
+                        applied += 1
                     continue
 
                 if kind == "undo":
@@ -2672,6 +2738,16 @@ class AtomicStudioQtWindow(QMainWindow):
                         self._use_interactive_cam = False
                         need_cam_reset = True
                         need_rebuild = True
+                    if "view_file" in act and str(act["view_file"]).strip():
+                        vf = Path(str(act["view_file"]).strip()).expanduser()
+                        if vf.is_file():
+                            self._view_file_value = str(vf)
+                            self._use_interactive_cam = False
+                            self._apply_loaded_view_state(self._view_file_value)
+                            for w in widgets:
+                                w.blockSignals(True)
+                            need_cam_reset = True
+                            need_rebuild = True
                     if act.get("fit"):
                         self._view_file_value = ""
                         self._use_interactive_cam = False
@@ -2742,7 +2818,15 @@ class AtomicStudioQtWindow(QMainWindow):
                 elif kind == "set_render_settings":
                     if "style" in act:
                         self._select_style_value(str(act["style"]))
+                        raw_st = self._resolve_raw_style_dict()
+                        syms_s = self._structure_cache.get("symbols", []) if self._structure_cache else []
+                        sl_s = self._structure_cache.get("site_labels") if self._structure_cache else None
+                        self._apply_loaded_style_state(raw_st, syms=syms_s, site_labels=sl_s, is_explicit_style=True)
+                        for w in widgets:
+                            w.blockSignals(True)
                         need_rebuild = True
+                    if "output_path" in act and str(act["output_path"] or "").strip():
+                        self.entry_output.setText(str(act["output_path"]).strip())
                     if "resolution" in act:
                         r_raw = str(act["resolution"]).strip().lower()
                         r_map = {
@@ -2777,6 +2861,15 @@ class AtomicStudioQtWindow(QMainWindow):
         if self._structure_cache is not None:
             if need_rebuild or need_cam_reset:
                 self._rebuild_viewport(reset_camera=need_cam_reset, trigger_preview=False, record_undo=False)
+            if self._vp_scene is not None and post_view_dict is not None:
+                self._vp_scene.apply_view_dict(
+                    post_view_dict,
+                    aspect=self._res_w / max(1, self._res_h),
+                    crop_z=self._parse_crop_z_tuple(),
+                )
+                self._use_interactive_cam = True
+                self.viewport.mark_geometry_dirty()
+                self.viewport.update()
             if self._vp_scene is not None and (
                 post_orbit is not None or post_pan is not None or post_zoom is not None or post_center_target is not None
             ):
@@ -2799,6 +2892,19 @@ class AtomicStudioQtWindow(QMainWindow):
                 self._sync_dof_state(trigger_blender=False, clear_preview=True)
             self._record_history_snapshot()
             self._request_blender_preview()
+
+        for cli_argv in pending_raw_cli:
+            def _run_raw(argv_tokens: list[str] = cli_argv) -> None:
+                try:
+                    proc = self._popen_cli(argv_tokens)
+                    if proc.stdout is not None:
+                        for ln in proc.stdout:
+                            self._bridge.render_log.emit(ln.rstrip())
+                    proc.wait()
+                except Exception as exc:
+                    self._bridge.render_log.emit(f"CLI error: {exc}")
+
+            threading.Thread(target=_run_raw, daemon=True).start()
 
         if pending_copy and self._vp_scene is not None:
             self._on_copy_image()

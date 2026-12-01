@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -444,16 +445,17 @@ Allowed action objects:
 
 
 def load_studio_agent_skill() -> str:
-    """Load the bundled Studio Agent SKILL.md manual (cached after first read)."""
+    """Load the bundled unified atomic-blender SKILL.md manual (cached after first read)."""
     global _SKILL_CACHE
     if _SKILL_CACHE is not None:
         return _SKILL_CACHE
     candidates = [
-        Path(__file__).resolve().parent.parent / "skills" / "studio-agent" / "SKILL.md",
+        Path(__file__).resolve().parent.parent / "skills" / "atomic-blender" / "SKILL.md",
+        Path(__file__).resolve().parent.parent.parent / "skills" / "atomic-blender" / "SKILL.md",
     ]
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        candidates.insert(0, Path(meipass) / "atomic_blender" / "skills" / "studio-agent" / "SKILL.md")
+        candidates.insert(0, Path(meipass) / "atomic_blender" / "skills" / "atomic-blender" / "SKILL.md")
     for p in candidates:
         if p.is_file():
             try:
@@ -467,12 +469,242 @@ def load_studio_agent_skill() -> str:
     return _SKILL_CACHE
 
 
+def _strip_cli_prefix(tokens: list[str]) -> list[str]:
+    if not tokens:
+        return []
+    first = Path(tokens[0]).name.lower()
+    if first in ("atomic-blender", "atomic-blender.exe", "atomic-blender-gui", "atomic-blender-gui.exe"):
+        return tokens[1:]
+    if len(tokens) >= 3 and first.startswith("python") and tokens[1] == "-m" and tokens[2].startswith("atomic_blender"):
+        return tokens[3:]
+    return tokens
+
+
+def translate_cli_to_actions(cmd: str | list[str]) -> list[dict[str, Any]]:
+    """Translate an ``atomic-blender ...`` CLI command into Studio GUI action dicts."""
+    if isinstance(cmd, (list, tuple)):
+        tokens = [str(t) for t in cmd if str(t).strip()]
+    else:
+        raw_cmd = str(cmd or "").strip()
+        if not raw_cmd:
+            return []
+        try:
+            tokens = shlex.split(raw_cmd)
+        except ValueError:
+            tokens = raw_cmd.split()
+    argv = _strip_cli_prefix(tokens)
+    if not argv:
+        return []
+
+    sub = argv[0].lower()
+    rest = argv[1:]
+    if sub not in ("render", "gui"):
+        if sub in ("convert", "install-skill", "install-addon", "install-desktop", "inspect"):
+            return [{"action": "run_cli_raw", "argv": argv}]
+        return []
+
+    single_opts = {
+        "--style", "--atom-style", "--texture", "--radius-scale", "--bonds", "--bond-color",
+        "--polyhedra", "--background", "--view", "--crop-z", "--zoom", "--samples",
+        "--out", "-o", "--save-blend", "--light-color", "--light-power", "--light-halo",
+        "--dof-blur", "--dof-fstop", "--format", "--type-map", "--lammps-style", "--index",
+        "--blender", "--backend",
+    }
+    multi_opts = {"--center-element", "--focus-element", "--light-element"}
+    flag_opts = {"--no-cell", "--fit-view", "--no-wrap", "--raw-rgba"}
+
+    pos_args: list[str] = []
+    parsed_single: dict[str, str] = {}
+    parsed_multi: dict[str, list[str]] = {}
+    flags: set[str] = set()
+
+    idx = 0
+    n_tok = len(rest)
+    while idx < n_tok:
+        tok = rest[idx]
+        if "=" in tok and tok.startswith("--"):
+            opt, val = tok.split("=", 1)
+            opt_l = opt.lower()
+            if opt_l in multi_opts:
+                parsed_multi.setdefault(opt_l, []).append(val)
+            else:
+                parsed_single[opt_l] = val
+            idx += 1
+            continue
+        tok_l = tok.lower()
+        if tok_l in flag_opts:
+            flags.add(tok_l)
+            idx += 1
+        elif tok_l in single_opts and idx + 1 < n_tok:
+            parsed_single[tok_l] = rest[idx + 1]
+            idx += 2
+        elif tok_l in ("--orbit",) and idx + 2 < n_tok:
+            parsed_multi["--orbit"] = [rest[idx + 1], rest[idx + 2]]
+            idx += 3
+        elif tok_l in ("--replicate",) and idx + 3 < n_tok:
+            parsed_multi["--replicate"] = [rest[idx + 1], rest[idx + 2], rest[idx + 3]]
+            idx += 4
+        elif tok_l in ("--resolution",):
+            vals_r: list[str] = []
+            while idx + 1 + len(vals_r) < n_tok and len(vals_r) < 2 and not rest[idx + 1 + len(vals_r)].startswith("-"):
+                vals_r.append(rest[idx + 1 + len(vals_r)])
+            if vals_r:
+                parsed_multi["--resolution"] = vals_r
+                idx += 1 + len(vals_r)
+            else:
+                idx += 1
+        elif tok_l in multi_opts:
+            vals_m: list[str] = []
+            while idx + 1 + len(vals_m) < n_tok and not rest[idx + 1 + len(vals_m)].startswith("-"):
+                vals_m.append(rest[idx + 1 + len(vals_m)])
+            if vals_m:
+                parsed_multi.setdefault(tok_l, []).extend(vals_m)
+                idx += 1 + len(vals_m)
+            else:
+                idx += 1
+        elif not tok.startswith("-"):
+            pos_args.append(tok)
+            idx += 1
+        else:
+            idx += 1
+
+    actions: list[dict[str, Any]] = []
+    if pos_args:
+        open_act: dict[str, Any] = {"action": "open_path", "path": pos_args[0]}
+        if "--style" in parsed_single and Path(parsed_single["--style"]).suffix.lower() == ".json":
+            open_act["style"] = parsed_single["--style"]
+        if "--view" in parsed_single and parsed_single["--view"].lower().endswith(".json"):
+            open_act["view"] = parsed_single["--view"]
+        actions.append(open_act)
+
+    ren_act: dict[str, Any] = {"action": "set_render_settings"}
+    if "--style" in parsed_single:
+        ren_act["style"] = parsed_single["--style"]
+    if "--resolution" in parsed_multi:
+        rv = parsed_multi["--resolution"]
+        ren_act["resolution"] = f"{rv[0]}x{rv[1]}" if len(rv) == 2 else rv[0]
+    if "--samples" in parsed_single:
+        try:
+            ren_act["samples"] = int(parsed_single["--samples"])
+        except ValueError:
+            pass
+    out_file = parsed_single.get("--out") or parsed_single.get("-o")
+    if out_file:
+        ren_act["output_path"] = out_file
+    if len(ren_act) > 1:
+        actions.append(ren_act)
+
+    disp_act: dict[str, Any] = {"action": "set_display"}
+    if "--atom-style" in parsed_single:
+        as_map = {"vdw": "Van der Waals", "ball-and-stick": "Ball and Stick", "licorice": "Licorice"}
+        as_norm = as_map.get(parsed_single["--atom-style"].strip().lower())
+        if as_norm:
+            disp_act["atom_style"] = as_norm
+    if "--texture" in parsed_single:
+        disp_act["texture"] = parsed_single["--texture"].strip().capitalize()
+    if "--radius-scale" in parsed_single:
+        try:
+            disp_act["scale"] = float(parsed_single["--radius-scale"])
+        except ValueError:
+            pass
+    if "--bonds" in parsed_single:
+        disp_act["bonds"] = parsed_single["--bonds"].strip().lower()
+    if "--bond-color" in parsed_single:
+        disp_act["bond_color"] = parsed_single["--bond-color"].strip().lower()
+    if "--no-cell" in flags:
+        disp_act["show_cell"] = False
+    if "--background" in parsed_single:
+        bg_v = parsed_single["--background"].strip()
+        disp_act["save_bg"] = bg_v.capitalize() if bg_v.lower() in ("transparent", "dark", "white") else bg_v
+        if bg_v.lower() in ("transparent", "dark", "white"):
+            disp_act["backdrop"] = bg_v.capitalize()
+
+    poly_mode = parsed_single.get("--polyhedra", "").strip().lower()
+    if poly_mode in ("auto", "style", "none"):
+        disp_act["show_polyhedra"] = poly_mode != "none"
+    if len(disp_act) > 1:
+        actions.append(disp_act)
+    if poly_mode in ("auto", "none"):
+        actions.append({"action": "set_polyhedra", "enabled": poly_mode != "none"})
+
+    cam_act: dict[str, Any] = {"action": "set_camera"}
+    view_val = parsed_single.get("--view", "").strip()
+    if view_val:
+        if view_val.lower() in ("iso", "side-oblique", "a", "b", "c", "a*", "b*", "c*"):
+            cam_act["preset"] = view_val.lower()
+        elif view_val.lower().endswith(".json"):
+            cam_act["view_file"] = view_val
+    if "--crop-z" in parsed_single:
+        cam_act["crop_z"] = parsed_single["--crop-z"].strip()
+    if "--zoom" in parsed_single:
+        try:
+            cam_act["zoom"] = float(parsed_single["--zoom"])
+        except ValueError:
+            pass
+    if "--orbit" in parsed_multi:
+        try:
+            cam_act["orbit_deg"] = [float(parsed_multi["--orbit"][0]), float(parsed_multi["--orbit"][1])]
+        except ValueError:
+            pass
+    if "--replicate" in parsed_multi:
+        try:
+            cam_act["replicate"] = [int(x) for x in parsed_multi["--replicate"][:3]]
+        except ValueError:
+            pass
+    if "--center-element" in parsed_multi:
+        cam_act["center_elements"] = parsed_multi["--center-element"]
+    if len(cam_act) > 1:
+        actions.append(cam_act)
+
+    if "--light-element" in parsed_multi or "--light-halo" in parsed_single or "--light-power" in parsed_single or "--light-color" in parsed_single:
+        lt_act: dict[str, Any] = {"action": "set_light_source"}
+        if "--light-element" in parsed_multi:
+            lt_act["elements"] = parsed_multi["--light-element"]
+        if "--light-color" in parsed_single:
+            lt_act["color"] = parsed_single["--light-color"]
+        if "--light-power" in parsed_single:
+            try:
+                lt_act["power"] = float(parsed_single["--light-power"])
+            except ValueError:
+                pass
+        if "--light-halo" in parsed_single:
+            try:
+                lt_act["halo"] = float(parsed_single["--light-halo"])
+            except ValueError:
+                pass
+        actions.append(lt_act)
+
+    if "--focus-element" in parsed_multi or "--dof-blur" in parsed_single or "--dof-fstop" in parsed_single:
+        dof_act: dict[str, Any] = {"action": "set_dof", "enabled": True}
+        if "--focus-element" in parsed_multi:
+            dof_act["focus_elements"] = parsed_multi["--focus-element"]
+        if "--dof-blur" in parsed_single:
+            try:
+                dof_act["blur"] = float(parsed_single["--dof-blur"])
+            except ValueError:
+                pass
+        elif "--dof-fstop" in parsed_single:
+            try:
+                fstop = float(parsed_single["--dof-fstop"])
+                dof_act["blur"] = round(max(0.15, min(2.0, 2.4 / max(0.5, fstop))), 3)
+            except ValueError:
+                pass
+        actions.append(dof_act)
+
+    if sub == "render":
+        if "--save-blend" in parsed_single and pos_args:
+            actions.append({"action": "run_cli_raw", "argv": argv})
+        elif out_file:
+            actions.append({"action": "render_high_res"})
+    return actions
+
+
 def build_ai_prompt(
     user_message: str,
     scene_context: dict[str, Any],
     history: list[tuple[str, str]] | None = None,
 ) -> str:
-    """Assemble prompt containing the Studio Agent skill, live scene context, and conversation history."""
+    """Assemble prompt containing the unified atomic-blender skill, live scene state, and conversation history."""
     skill_body = re.sub(r"\A---\r?\n[\s\S]*?\r?\n---\r?\n*", "", load_studio_agent_skill()).strip()
     parts: list[str] = [skill_body, "", "CURRENT STUDIO STATE (JSON):", json.dumps(scene_context, ensure_ascii=False)]
     if history:
@@ -482,12 +714,21 @@ def build_ai_prompt(
             parts.append(f"{role.upper()}: {msg}")
     parts.append("")
     parts.append(f"USER REQUEST: {user_message}")
-    parts.append("Return valid JSON {\"reply\": ..., \"actions\": [...]} only:")
+    parts.append('Return valid JSON {"reply": ..., "cli": ["atomic-blender ..."], "actions": [...]} only:')
     return "\n".join(parts)
 
 
+def _expand_cli_actions_list(raw_cli: Any) -> list[dict[str, Any]]:
+    expanded: list[dict[str, Any]] = []
+    items = [raw_cli] if isinstance(raw_cli, str) else (list(raw_cli) if isinstance(raw_cli, (list, tuple)) else [])
+    for entry in items:
+        if isinstance(entry, (str, list, tuple)):
+            expanded.extend(translate_cli_to_actions(entry))
+    return expanded
+
+
 def parse_ai_response(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
-    """Extract ``(reply, validated_actions)`` from fenced, reasoning-tagged, or plain JSON model output."""
+    """Extract ``(reply, validated_actions)`` from JSON (including ``cli``/``style``/``view``) or fenced CLI output."""
     text = str(raw_text or "").strip()
     if not text:
         return "No response received from AI provider.", []
@@ -552,8 +793,14 @@ def parse_ai_response(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
         if not isinstance(obj, dict):
             continue
         reply = str(obj.get("reply") or obj.get("message") or "").strip()
-        raw_actions = obj.get("actions", [])
         actions: list[dict[str, Any]] = []
+        if "cli" in obj:
+            actions.extend(_expand_cli_actions_list(obj.get("cli")))
+        if isinstance(obj.get("style"), dict) and obj["style"]:
+            actions.append({"action": "apply_style_json", "style": obj["style"]})
+        if isinstance(obj.get("view"), dict) and obj["view"]:
+            actions.append({"action": "apply_view_json", "view": obj["view"]})
+        raw_actions = obj.get("actions", [])
         if isinstance(raw_actions, list):
             for item in raw_actions:
                 if not isinstance(item, dict):
@@ -561,18 +808,37 @@ def parse_ai_response(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
                 act_name = str(item.get("action") or item.get("type") or item.get("op") or "").strip()
                 if not act_name:
                     continue
+                if act_name.lower() == "cli":
+                    actions.extend(translate_cli_to_actions(item.get("cmd") or item.get("args") or ""))
+                    continue
                 clean = dict(item)
                 clean["action"] = act_name
                 actions.append(clean)
         if not reply and actions:
             reply = f"Applied {len(actions)} action(s)."
-        if "reply" in obj or "actions" in obj or "message" in obj:
+        if any(k in obj for k in ("reply", "actions", "cli", "style", "view", "message")):
             return reply or cleaned, actions
         if parsed_fallback is None:
             parsed_fallback = (reply or cleaned, actions)
 
     if parsed_fallback is not None:
         return parsed_fallback
+
+    # Fallback: extract atomic-blender CLI commands from markdown bash blocks or bare lines
+    cli_cmds: list[str] = []
+    for m in re.finditer(r"```(?:bash|sh|shell|powershell)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE):
+        blk = m.group(1).replace("\\\n", " ").replace("\\\r\n", " ")
+        for line in blk.splitlines():
+            s = line.strip()
+            if s.startswith(("atomic-blender ", "atomic-blender.exe ")):
+                cli_cmds.append(s)
+    if not cli_cmds:
+        for line in cleaned.splitlines():
+            s = line.strip()
+            if s.startswith(("atomic-blender ", "atomic-blender.exe ")):
+                cli_cmds.append(s)
+    if cli_cmds:
+        return cleaned, _expand_cli_actions_list(cli_cmds)
     return cleaned, []
 
 

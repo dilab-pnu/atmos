@@ -2317,6 +2317,51 @@ class TestAtomicBlender(unittest.TestCase):
             self.assertTrue((custom_dest / "atomic-blender" / "SKILL.md").is_file())
             self.assertEqual(len(dest_paths), 2)
 
+    def test_inspect_command_and_extended_render_cli_flags(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from atomic_blender.cli import cmd_inspect
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "render", "water_box.xyz",
+            "--atom-style", "vdw",
+            "--texture", "metallic",
+            "--zoom", "1.6",
+            "--orbit", "20", "-10",
+            "--center-element", "O",
+            "--focus-element", "O",
+            "--dof-blur", "0.7",
+            "--light-element", "O",
+            "--light-color", "#38BDF8",
+            "--light-power", "1.5",
+            "--light-halo", "1.3",
+            "-o", "out.png",
+        ])
+        self.assertEqual(args.atom_style, "vdw")
+        self.assertEqual(args.texture, "metallic")
+        self.assertAlmostEqual(args.zoom, 1.6)
+        self.assertEqual(args.orbit, [20.0, -10.0])
+        self.assertEqual(args.center_element, ["O"])
+        self.assertEqual(args.focus_element, ["O"])
+        self.assertAlmostEqual(args.dof_blur, 0.7)
+        self.assertEqual(args.light_element, ["O"])
+        self.assertEqual(args.light_color, "#38BDF8")
+        self.assertAlmostEqual(args.light_power, 1.5)
+        self.assertAlmostEqual(args.light_halo, 1.3)
+
+        spec_ext = Path(__file__).resolve().parent.parent / "examples" / "dilab_specimens" / "01_li2mno3_c2m" / "01_li2mno3_c2m.extxyz"
+        insp_args = parser.parse_args(["inspect", str(spec_ext), "--json"])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cmd_inspect(insp_args)
+        self.assertEqual(rc, 0)
+        info = json.loads(buf.getvalue())
+        self.assertGreater(info["atom_count"], 50)
+        self.assertIn("Li_4h", info["unique_site_labels"])
+        self.assertTrue(str(info["companion_style"]).endswith("01_li2mno3_c2m.style.json"))
+        self.assertTrue(str(info["companion_view"]).endswith("01_li2mno3_c2m.view.json"))
+
 
 if __name__ == "__main__":
     unittest.main()
