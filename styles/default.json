@@ -98,7 +98,7 @@
   },
   "render": {
     "engine": "CYCLES",
-    "device_priority": ["OPTIX", "CUDA", "CPU"],
+    "device_priority": ["OPTIX", "CUDA", "METAL", "HIP", "ONEAPI", "CPU"],
     "samples": 64,
     "use_denoising": true,
     "film_transparent": true,

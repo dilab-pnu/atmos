@@ -2399,6 +2399,199 @@ class TestAtomicBlender(unittest.TestCase):
         self.assertEqual(args.atom_material, ["0=glossy"])
         self.assertEqual(args.atom_style_override, ["0,1=ball-and-stick"])
 
+    def test_cycles_device_isolation_metal_and_optix(self) -> None:
+        import sys
+        import types
+        from unittest import mock
+
+        class _Dev:
+            def __init__(self, name: str, dev_type: str, use: bool = True) -> None:
+                self.name = name
+                self.type = dev_type
+                self.use = use
+
+        class _FakePrefs:
+            def __init__(self, devs: list[_Dev]) -> None:
+                self.compute_device_type = "NONE"
+                self.devices = devs
+                self.metalrt = "OFF"
+                self.kernel_optimization_level = "OFF"
+                self.refreshed = 0
+
+            def refresh_devices(self) -> None:
+                self.refreshed += 1
+
+        class _FakeCycles:
+            device = "CPU"
+            samples = 64
+            use_denoising = True
+            denoising_prefilter = "ACCURATE"
+            use_adaptive_sampling = False
+            adaptive_threshold = 0.01
+            max_bounces = 8
+            diffuse_bounces = 4
+            glossy_bounces = 4
+            transmission_bounces = 8
+            transparent_max_bounces = 16
+            light_sampling_threshold = 0.01
+            caustics_reflective = True
+            caustics_refractive = True
+            denoising_use_gpu = True
+
+        class _FakeNodeTree:
+            class _Nodes(dict):
+                def new(self, kind: str) -> Any:
+                    node = types.SimpleNamespace(
+                        inputs={
+                            "Color": types.SimpleNamespace(default_value=None),
+                            "Strength": types.SimpleNamespace(default_value=0.0),
+                        },
+                        outputs={"Background": object()},
+                    )
+                    self[kind] = node
+                    return node
+
+            def __init__(self) -> None:
+                self.nodes = self._Nodes()
+                self.nodes["Background"] = self.nodes.new("Background")
+
+        class _FakeWorld:
+            name = "World"
+            use_nodes = False
+
+            def __init__(self) -> None:
+                self.node_tree = _FakeNodeTree()
+
+        class _FakeScene:
+            def __init__(self) -> None:
+                self.render = types.SimpleNamespace(
+                    engine="CYCLES",
+                    use_persistent_data=False,
+                    film_transparent=False,
+                    image_settings=types.SimpleNamespace(file_format="PNG", color_mode="RGBA", color_depth="8"),
+                )
+                self.cycles = _FakeCycles()
+                self.view_settings = None
+                self.world = _FakeWorld()
+
+        fake_bpy = types.ModuleType("bpy")
+        fake_mathutils = types.ModuleType("mathutils")
+        fake_mathutils.Matrix = object  # type: ignore[attr-defined]
+        fake_mathutils.Quaternion = object  # type: ignore[attr-defined]
+        fake_mathutils.Vector = object  # type: ignore[attr-defined]
+
+        # Test 1: macOS Apple Silicon (Metal prioritized, CPU explicitly disabled, CPU OIDN avoids MPS hang)
+        devs_mac = [_Dev("Apple M2 Max", "METAL", use=True), _Dev("Apple M2 Max CPU", "CPU", use=True)]
+        prefs_mac = _FakePrefs(devs_mac)
+        scene_mac = _FakeScene()
+        fake_bpy.context = types.SimpleNamespace(  # type: ignore[attr-defined]
+            scene=scene_mac,
+            preferences=types.SimpleNamespace(addons={"cycles": types.SimpleNamespace(preferences=prefs_mac)}),
+        )
+        fake_bpy.data = types.SimpleNamespace(worlds=types.SimpleNamespace(new=lambda n: _FakeWorld()))  # type: ignore[attr-defined]
+        fake_bpy.types = types.SimpleNamespace(  # type: ignore[attr-defined]
+            Material=object, bpy_prop=object, Collection=object, Mesh=object, Object=object, Scene=object,
+        )
+
+        with mock.patch.dict(sys.modules, {"bpy": fake_bpy, "mathutils": fake_mathutils}):
+            sys.modules.pop("atomic_blender.scene_builder", None)
+            import atomic_blender.scene_builder as sb
+
+            with mock.patch.object(sb.sys, "platform", "darwin"):
+                sb.configure_render_and_world(scene_mac, {"render": {"device_priority": ["OPTIX", "CUDA", "CPU"]}})
+
+        self.assertGreaterEqual(prefs_mac.refreshed, 1)
+        self.assertEqual(prefs_mac.compute_device_type, "METAL")
+        self.assertEqual(prefs_mac.metalrt, "AUTO")
+        self.assertEqual(prefs_mac.kernel_optimization_level, "FULL")
+        self.assertTrue(devs_mac[0].use)
+        self.assertFalse(devs_mac[1].use)
+        self.assertEqual(scene_mac.cycles.device, "GPU")
+        self.assertEqual(scene_mac.cycles.denoising_prefilter, "FAST")
+        self.assertFalse(scene_mac.cycles.denoising_use_gpu)
+
+        # Test 2: Windows/Linux OPTIX (CPU disabled, denoising_use_gpu=True)
+        devs_win = [_Dev("RTX 5070 Ti", "OPTIX", use=True), _Dev("Ryzen 7", "CPU", use=True)]
+        prefs_win = _FakePrefs(devs_win)
+        scene_win = _FakeScene()
+        fake_bpy.context = types.SimpleNamespace(  # type: ignore[attr-defined]
+            scene=scene_win,
+            preferences=types.SimpleNamespace(addons={"cycles": types.SimpleNamespace(preferences=prefs_win)}),
+        )
+        with mock.patch.dict(sys.modules, {"bpy": fake_bpy, "mathutils": fake_mathutils}):
+            sys.modules.pop("atomic_blender.scene_builder", None)
+            import atomic_blender.scene_builder as sb2
+
+            with mock.patch.object(sb2.sys, "platform", "win32"):
+                sb2.configure_render_and_world(scene_win, {"render": {"device_priority": ["OPTIX", "CUDA", "METAL", "CPU"]}})
+
+        self.assertEqual(prefs_win.compute_device_type, "OPTIX")
+        self.assertTrue(devs_win[0].use)
+        self.assertFalse(devs_win[1].use)
+        self.assertTrue(scene_win.cycles.denoising_use_gpu)
+        sys.modules.pop("atomic_blender.scene_builder", None)
+
+    def test_gui_main_dispatches_qt_without_importing_tkinter(self) -> None:
+        import sys
+        import types
+        from unittest import mock
+        from atomic_blender import cli as ab_cli
+
+        called: list[tuple[Any, Any, Any]] = []
+        fake_qt = types.ModuleType("atomic_blender.qt_gui")
+        fake_qt.HAS_PYSIDE6 = True  # type: ignore[attr-defined]
+        fake_qt.launch_qt_gui = lambda initial_input=None, initial_style=None, initial_view=None: (  # type: ignore[attr-defined]
+            called.append((initial_input, initial_style, initial_view)) or 0
+        )
+
+        # Block tkinter imports to mirror headless macOS Homebrew Python without python-tk
+        with mock.patch.dict(sys.modules, {"atomic_blender.qt_gui": fake_qt, "atomic_blender.gui": None}):
+            rc = ab_cli.gui_main(["mol.xyz", "--style", "studio", "--view", "cam.view.json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(called, [("mol.xyz", "studio", "cam.view.json")])
+
+    def test_preview_worker_render_final_protocol(self) -> None:
+        import io
+        from atomic_blender.core.preview_worker import BlenderPreviewWorker
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("Using Cycles backend: METAL (Apple M2 Max)\nPREVIEW_DONE 7 out.png\n")
+                self.stderr = io.StringIO()
+
+            def poll(self) -> None:
+                return None
+
+            def kill(self) -> None:
+                pass
+
+            def wait(self, timeout: float = 0) -> int:
+                return 0
+
+        worker = BlenderPreviewWorker(on_done=lambda *_a: None, on_error=lambda *_a: None)
+        fake_proc = _FakeProc()
+        worker._ensure_proc = lambda _exe: fake_proc  # type: ignore[method-assign]
+        logs: list[str] = []
+        rc = worker.render_final(
+            {
+                "seq": 7,
+                "blender_exe": "blender",
+                "structure": "s.json",
+                "style": "st.json",
+                "view": "iso",
+                "resolution": [1400, 1400],
+                "samples": 64,
+                "out": "out.png",
+            },
+            on_log=logs.append,
+        )
+        self.assertEqual(rc, 0)
+        sent = json.loads(fake_proc.stdin.getvalue().strip())
+        self.assertEqual(sent["mode"], "final")
+        self.assertEqual(sent["action"], "render")
+        self.assertTrue(any("METAL" in line for line in logs))
+
 
 if __name__ == "__main__":
     unittest.main()

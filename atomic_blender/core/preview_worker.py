@@ -20,8 +20,10 @@ class BlenderPreviewWorker:
         self._on_error = on_error
         self._on_status = on_status
         self._cond = threading.Condition()
+        self._io_lock = threading.Lock()
         self._pending: dict[str, Any] | None = None
         self._stopped = False
+        self._cancel_flag = False
         self._proc: subprocess.Popen[str] | None = None
         self._active_blender: str | None = None
         self._thread: threading.Thread | None = None
@@ -134,41 +136,97 @@ class BlenderPreviewWorker:
             try:
                 if self._on_status is not None:
                     self._on_status(seq, "Rendering Blender preview...")
-                proc = self._ensure_proc(str(cmd["blender_exe"]))
-                assert proc.stdin is not None and proc.stdout is not None
-                wire_cmd = {k: v for k, v in cmd.items() if k != "blender_exe"}
-                proc.stdin.write(json.dumps(wire_cmd) + "\n")
-                proc.stdin.flush()
+                with self._io_lock:
+                    proc = self._ensure_proc(str(cmd["blender_exe"]))
+                    assert proc.stdin is not None and proc.stdout is not None
+                    wire_cmd = {k: v for k, v in cmd.items() if k != "blender_exe"}
+                    proc.stdin.write(json.dumps(wire_cmd) + "\n")
+                    proc.stdin.flush()
 
-                finished = False
-                for raw_line in proc.stdout:
-                    line = raw_line.strip()
-                    if line.startswith("PREVIEW_DONE "):
-                        parts = line.split(" ", 2)
-                        done_seq = int(parts[1])
-                        out_path = Path(parts[2])
-                        self._on_done(done_seq, out_path)
-                        finished = True
-                        break
-                    if line.startswith("PREVIEW_ERR "):
-                        parts = line.split(" ", 2)
-                        err_seq = int(parts[1])
-                        msg = parts[2] if len(parts) > 2 else "Unknown error"
-                        self._on_error(err_seq, msg)
-                        finished = True
-                        break
-                if not finished:
-                    self._close_proc()
-                    self._on_error(seq, "Blender preview server terminated unexpectedly.")
+                    finished = False
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if line.startswith("PREVIEW_DONE "):
+                            parts = line.split(" ", 2)
+                            done_seq = int(parts[1])
+                            out_path = Path(parts[2])
+                            self._on_done(done_seq, out_path)
+                            finished = True
+                            break
+                        if line.startswith("PREVIEW_ERR "):
+                            parts = line.split(" ", 2)
+                            err_seq = int(parts[1])
+                            msg = parts[2] if len(parts) > 2 else "Unknown error"
+                            self._on_error(err_seq, msg)
+                            finished = True
+                            break
+                    if not finished:
+                        self._close_proc()
+                        self._on_error(seq, "Blender preview server terminated unexpectedly.")
             except Exception as exc:
                 self._close_proc()
                 self._on_error(seq, str(exc))
+        self._close_proc()
+
+    def render_final(self, payload: dict[str, Any], on_log: Any = None) -> int:
+        """Render a full-quality image through the warm persistent Blender process (returns 0 on success)."""
+        with self._cond:
+            if self._stopped:
+                return 1
+            self._pending = None
+            self._cancel_flag = False
+        seq = int(payload.get("seq", -1))
+        try:
+            with self._io_lock:
+                if self._stopped or self._cancel_flag:
+                    return 1
+                proc = self._ensure_proc(str(payload["blender_exe"]))
+                assert proc.stdin is not None and proc.stdout is not None
+                wire_cmd = {k: v for k, v in payload.items() if k != "blender_exe"}
+                wire_cmd["action"] = "render"
+                wire_cmd["mode"] = "final"
+                wire_cmd["seq"] = seq
+                wire_cmd["scene_key"] = "final"
+                wire_cmd["geom_key"] = "final"
+                proc.stdin.write(json.dumps(wire_cmd) + "\n")
+                proc.stdin.flush()
+
+                for raw_line in proc.stdout:
+                    if self._cancel_flag or self._stopped:
+                        self._close_proc()
+                        return 1
+                    line = raw_line.strip()
+                    if line.startswith("PREVIEW_DONE "):
+                        return 0
+                    if line.startswith("PREVIEW_ERR "):
+                        parts = line.split(" ", 2)
+                        msg = parts[2] if len(parts) > 2 else "Unknown error"
+                        if on_log is not None:
+                            on_log(f"Render error: {msg}")
+                        return 1
+                    if on_log is not None and line:
+                        on_log(raw_line.rstrip())
+                self._close_proc()
+                return 1
+        except Exception as exc:
+            self._close_proc()
+            if on_log is not None:
+                on_log(f"Warm render error: {exc}")
+            return 1
+
+    def cancel_active(self) -> None:
+        """Abort any active warm render immediately and drop queued preview requests."""
+        with self._cond:
+            self._cancel_flag = True
+            self._pending = None
+            self._cond.notify_all()
         self._close_proc()
 
     def stop(self) -> None:
         """Terminate the background Blender preview subprocess cleanly."""
         with self._cond:
             self._stopped = True
+            self._cancel_flag = True
             self._pending = None
             self._cond.notify_all()
         self._close_proc()

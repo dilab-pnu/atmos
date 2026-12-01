@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import sys
 from typing import Any
 
 import numpy as np
@@ -914,7 +915,7 @@ class AtomicGLViewport(QOpenGLWidget):
     def __init__(self, parent: QWidget | None = None, emblem_mode: bool = False) -> None:
         super().__init__(parent)
         self.emblem_mode: bool = bool(emblem_mode)
-        if not self.emblem_mode:
+        if not self.emblem_mode and sys.platform == "win32":
             # Isolate GL inside a child HWND so QMainWindow keeps RasterSurface and never recreates its HWND.
             self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
             self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)

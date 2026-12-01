@@ -126,7 +126,7 @@ def make_material(
 
     if ao_factor > 0.0:
         ao_node = nt.nodes.new("ShaderNodeAmbientOcclusion")
-        ao_node.samples = 8
+        ao_node.samples = 2
         ao_node.inputs["Distance"].default_value = float(ao_distance)
         ao_node.inputs["Color"].default_value = rgba
         try:
@@ -836,22 +836,44 @@ def configure_render_and_world(scene: bpy.types.Scene, style: dict[str, Any]) ->
     if scene.render.engine == "CYCLES":
         prefs = bpy.context.preferences.addons["cycles"].preferences
         gpu_ok = False
-        raw_prio = list(render_cfg.get("device_priority", ["OPTIX", "CUDA", "HIP", "ONEAPI", "METAL", "CPU"]))
+        active_backend = "CPU"
+        raw_prio = list(render_cfg.get("device_priority", ["OPTIX", "CUDA", "METAL", "HIP", "ONEAPI", "CPU"]))
         if raw_prio == ["OPTIX", "CUDA", "CPU"]:
-            raw_prio = ["OPTIX", "CUDA", "HIP", "ONEAPI", "METAL", "CPU"]
+            raw_prio = ["OPTIX", "CUDA", "METAL", "HIP", "ONEAPI", "CPU"]
+        if sys.platform == "darwin" and "METAL" in raw_prio:
+            raw_prio = ["METAL"] + [b for b in raw_prio if b != "METAL"]
         for backend in raw_prio:
             if backend == "CPU":
                 break
             try:
                 prefs.compute_device_type = backend
-                prefs.get_devices()
+                if hasattr(prefs, "refresh_devices"):
+                    prefs.refresh_devices()
+                else:
+                    prefs.get_devices()
                 devs = [d for d in prefs.devices if d.type == backend]
                 if devs:
-                    for d in devs:
-                        d.use = True
+                    # Strictly isolate GPU rendering (especially critical on Apple Silicon unified memory).
+                    for d in prefs.devices:
+                        d.use = d.type == backend
+                    if backend == "METAL":
+                        if hasattr(prefs, "metalrt"):
+                            try:
+                                prefs.metalrt = str(render_cfg.get("metalrt", "AUTO")).upper()
+                            except Exception:
+                                pass
+                        if hasattr(prefs, "kernel_optimization_level"):
+                            try:
+                                prefs.kernel_optimization_level = str(
+                                    render_cfg.get("kernel_optimization_level", "FULL")
+                                ).upper()
+                            except Exception:
+                                pass
                     scene.cycles.device = "GPU"
                     gpu_ok = True
-                    print(f"Using Cycles backend: {backend}")
+                    active_backend = backend
+                    dev_names = ", ".join(getattr(d, "name", backend) for d in devs)
+                    print(f"Using Cycles backend: {backend} ({dev_names})")
                     break
             except Exception:
                 pass
@@ -862,23 +884,34 @@ def configure_render_and_world(scene: bpy.types.Scene, style: dict[str, Any]) ->
         c = scene.cycles
         c.samples = int(render_cfg.get("samples", 64))
         c.use_denoising = bool(render_cfg.get("use_denoising", True))
+        if hasattr(c, "denoising_prefilter"):
+            try:
+                c.denoising_prefilter = str(render_cfg.get("denoising_prefilter", "FAST"))
+            except Exception:
+                pass
         if hasattr(c, "use_adaptive_sampling"):
             c.use_adaptive_sampling = bool(render_cfg.get("use_adaptive_sampling", True))
         if hasattr(c, "adaptive_threshold"):
             c.adaptive_threshold = float(render_cfg.get("adaptive_threshold", 0.015))
         poly_enabled = bool((style.get("polyhedra") or {}).get("enabled", False)) if isinstance(style.get("polyhedra"), dict) else False
-        c.max_bounces = int(render_cfg.get("max_bounces", 10 if poly_enabled else 6))
+        c.max_bounces = int(render_cfg.get("max_bounces", 10 if poly_enabled else 4))
         c.diffuse_bounces = int(render_cfg.get("diffuse_bounces", 4 if poly_enabled else 2))
         c.glossy_bounces = int(render_cfg.get("glossy_bounces", 4 if poly_enabled else 2))
-        c.transmission_bounces = int(render_cfg.get("transmission_bounces", 8 if poly_enabled else 4))
+        c.transmission_bounces = int(render_cfg.get("transmission_bounces", 8 if poly_enabled else 3))
         c.transparent_max_bounces = int(render_cfg.get("transparent_max_bounces", 16 if poly_enabled else 6))
+        if hasattr(c, "light_sampling_threshold"):
+            c.light_sampling_threshold = float(render_cfg.get("light_sampling_threshold", 0.02))
         if hasattr(c, "caustics_reflective"):
             c.caustics_reflective = False
         if hasattr(c, "caustics_refractive"):
             c.caustics_refractive = False
         if hasattr(c, "denoising_use_gpu"):
             try:
-                c.denoising_use_gpu = bool(c.device == "GPU")
+                if "denoising_use_gpu" in render_cfg:
+                    c.denoising_use_gpu = bool(render_cfg["denoising_use_gpu"])
+                else:
+                    # Apple Silicon AMX/Accelerate CPU OIDN avoids headless Metal MPS init stalls.
+                    c.denoising_use_gpu = bool(c.device == "GPU" and active_backend != "METAL")
             except Exception:
                 pass
         if hasattr(scene.render, "use_persistent_data"):
@@ -1731,11 +1764,19 @@ def _apply_fast_preview_cycles_settings(scene: bpy.types.Scene) -> None:
     c.caustics_reflective = False
     c.caustics_refractive = False
     c.use_adaptive_sampling = True
-    c.adaptive_threshold = 0.05
+    c.adaptive_threshold = 0.06
     c.filter_width = 1.1
     if hasattr(c, "denoising_prefilter"):
         try:
-            c.denoising_prefilter = "FAST"
+            c.denoising_prefilter = "NONE"
+        except Exception:
+            try:
+                c.denoising_prefilter = "FAST"
+            except Exception:
+                pass
+    if sys.platform == "darwin" and hasattr(c, "denoising_use_gpu"):
+        try:
+            c.denoising_use_gpu = False
         except Exception:
             pass
 
@@ -1858,22 +1899,25 @@ def run_preview_server() -> None:
                 continue
 
             seq = cmd["seq"]
+            is_final = str(cmd.get("mode", "preview")).lower() == "final"
             scene_key = str(cmd["scene_key"])
             geom_key = str(cmd.get("geom_key") or scene_key)
             style = json.loads(Path(cmd["style"]).read_text(encoding="utf-8"))
             if cmd.get("samples") is not None:
                 style.setdefault("render", {})["samples"] = int(cmd["samples"])
-            # Smooth instanced prototype meshes with minimal overhead
-            style.setdefault("atom_mesh", {})
-            style["atom_mesh"]["segments"] = 24
-            style["atom_mesh"]["ring_count"] = 14
-            style.setdefault("bonds", {})["segments"] = 12
-            style.setdefault("cell", {})["segments"] = 10
+            if not is_final:
+                # Smooth instanced prototype meshes with minimal overhead
+                style.setdefault("atom_mesh", {})
+                style["atom_mesh"]["segments"] = 24
+                style["atom_mesh"]["ring_count"] = 14
+                style.setdefault("bonds", {})["segments"] = 12
+                style.setdefault("cell", {})["segments"] = 10
             res = tuple(int(x) for x in cmd["resolution"])
             view_arg = _resolve_view_arg(cmd["view"])
 
             reused_geom = (
-                current_scene_key is not None
+                not is_final
+                and current_scene_key is not None
                 and current_geom_key == geom_key
                 and (scene_key == current_scene_key or _update_scene_materials_in_place(bpy.context.scene, style))
             )
@@ -1893,10 +1937,15 @@ def run_preview_server() -> None:
                     show_cell_override=False if cmd.get("no_cell", False) else None,
                 )
                 first_build = False
-                _apply_fast_preview_cycles_settings(bpy.context.scene)
-                current_scene_key = scene_key
-                current_geom_key = geom_key
-                cached_style = style
+                if is_final:
+                    current_scene_key = None
+                    current_geom_key = None
+                    cached_style = None
+                else:
+                    _apply_fast_preview_cycles_settings(bpy.context.scene)
+                    current_scene_key = scene_key
+                    current_geom_key = geom_key
+                    cached_style = style
             else:
                 scene = bpy.context.scene
                 scene.render.resolution_x = res[0]
