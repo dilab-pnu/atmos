@@ -48,6 +48,7 @@ class AiProviderInfo:
     auth_kind: str = "cli"  # "cli" | "api_key" | "hybrid" | "local"
     key_url: str = ""
     available_models: list[str] = field(default_factory=list)
+    quota_hint: str = ""
 
 
 def _ai_keys_file() -> Path:
@@ -112,15 +113,41 @@ def _latest_glob_match(patterns: list[str]) -> str:
     return str(matches[0])
 
 
+def _is_usable_ollama_model(name: str) -> bool:
+    """Filter out embedding-only and sub-5B models that cannot reliably emit Studio JSON schemas."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return False
+    skip_tokens = (
+        "embed",
+        "bge-",
+        "minilm",
+        "paraphrase",
+        "e5-",
+        "snowflake-arctic",
+        "tinyllama",
+        "smollm",
+        "moondream",
+    )
+    if any(tok in low for tok in skip_tokens):
+        return False
+    if low in ("llama3.2", "llama3.2:latest"):
+        return False
+    if re.search(r"(?:^|[:\-_])(0\.5|1|1\.5|2|3|4)b(?:$|[:\-_])", low):
+        return False
+    return True
+
+
 def _pick_fast_ollama_default(models: list[str]) -> str:
-    if not models:
+    usable = [m for m in models if _is_usable_ollama_model(m)]
+    if not usable:
         return ""
-    heavy_tokens = ("27b", "32b", "70b", "72b", "110b")
-    for name in models:
+    heavy_tokens = ("27b", "30b", "32b", "34b", "70b", "72b", "90b", "110b", "120b")
+    for name in usable:
         low = name.lower()
         if not any(tok in low for tok in heavy_tokens):
             return name
-    return models[0]
+    return usable[0]
 
 
 def _probe_ollama_models(timeout_s: float = 0.45) -> tuple[bool, list[str]]:
@@ -205,8 +232,18 @@ def _discover_codex_models() -> list[str]:
         except Exception:
             pass
 
+    weak_tokens = ("codex-mini", "4o-mini", "3.5", "o1-mini", "o3-mini")
+    found = [s for s in found if not any(w in s.lower() for w in weak_tokens)]
+    if any(s.startswith("gpt-6.2-") for s in found):
+        superseded = ("gpt-5.", "gpt-6.0", "gpt-6.1-", "gpt-6-astra", "gpt-6-sol")
+        found = [
+            s
+            for s in found
+            if s == cfg_model or s == "gpt-6-luna" or not s.startswith(superseded)
+        ]
+
     if len(found) <= (1 if cfg_model else 0):
-        found.extend(["gpt-5-codex-mini", "o4-mini"])
+        found.extend(["gpt-6.2-sol", "gpt-6-luna"])
     return _dedup_models(found, ensure_auto=True)
 
 
@@ -222,15 +259,15 @@ def _discover_claude_models() -> list[str]:
                     found.append(data["model"].strip())
                 ms = data.get("modelSettings")
                 if isinstance(ms, dict):
-                    found.extend(str(k).strip() for k in ms.keys() if str(k).strip())
+                    found.extend(str(k).strip() for k in ms.keys() if str(k).strip() and "haiku" not in str(k).lower())
         except Exception:
             pass
-    found.extend(["sonnet", "opus", "haiku"])
+    found.extend(["sonnet", "opus"])
     return _dedup_models(found, ensure_auto=True)
 
 
 def _discover_copilot_models() -> list[str]:
-    """Discover GitHub Copilot CLI models from config, local DB, recent sessions, and defaults."""
+    """Discover GitHub Copilot CLI models from config and local DB, filtering out test/internal slugs."""
     found: list[str] = []
     cop_dir = Path.home() / ".copilot"
     cfg_path = cop_dir / "config.json"
@@ -257,36 +294,16 @@ def _discover_copilot_models() -> list[str]:
         except Exception:
             pass
 
-    sess_dir = cop_dir / "session-state"
-    if sess_dir.is_dir():
-        try:
-            ev_files = sorted(sess_dir.glob("*/events.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]
-            for ev in ev_files:
-                try:
-                    with ev.open("r", encoding="utf-8", errors="ignore") as fh:
-                        for li, line in enumerate(fh):
-                            if li >= 80:
-                                break
-                            if '"model"' not in line and "model_change" not in line:
-                                continue
-                            obj = json.loads(line)
-                            data_obj = obj.get("data", {}) if isinstance(obj, dict) else {}
-                            if isinstance(data_obj, dict):
-                                for k in ("newModel", "model", "selectedModel"):
-                                    mv = data_obj.get(k)
-                                    if isinstance(mv, str) and mv.strip():
-                                        found.append(mv.strip())
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-    found.extend(["gpt-4.1", "gpt-5-mini", "gpt-5.4", "claude-sonnet-4.5", "claude-opus-4.5", "gemini-2.5-pro"])
-    return _dedup_models(found, ensure_auto=True)
+    cleaned = [
+        m
+        for m in found
+        if not m.startswith("_") and "probe" not in m.lower() and "search" not in m.lower()
+    ]
+    return _dedup_models(cleaned, ensure_auto=True)
 
 
 def _probe_gemini_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
-    defaults = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
+    defaults = ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-argon"]
     if not api_key:
         return defaults
     try:
@@ -299,6 +316,22 @@ def _probe_gemini_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
                 return defaults
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         discovered: list[str] = []
+        skip_tokens = (
+            "embedding",
+            "aqa",
+            "imagen",
+            "veo",
+            "tts",
+            "audio",
+            "robotics",
+            "lite",
+            "-8b",
+            "gemma",
+            "learnlm",
+            "gemini-1.",
+            "gemini-2.0",
+            "gemini-2.5",
+        )
         for entry in payload.get("models", []):
             if not isinstance(entry, dict):
                 continue
@@ -307,7 +340,7 @@ def _probe_gemini_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
                 continue
             name = str(entry.get("name") or "").removeprefix("models/").strip()
             low = name.lower()
-            if "gemini" not in low or any(skip in low for skip in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "robotics")):
+            if "gemini" not in low or any(skip in low for skip in skip_tokens):
                 continue
             discovered.append(name)
         return _dedup_models(discovered + defaults, ensure_auto=False) if discovered else defaults
@@ -317,9 +350,9 @@ def _probe_gemini_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
 
 def _probe_groq_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
     defaults = [
-        "llama-3.3-70b-versatile",
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "qwen/qwen3-32b",
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-20b",
     ]
     if not api_key:
         return defaults
@@ -334,12 +367,30 @@ def _probe_groq_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
                 return defaults
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         discovered: list[str] = []
+        skip_tokens = (
+            "whisper",
+            "tts",
+            "guard",
+            "orpheus",
+            "compound",
+            "allam",
+            "distil",
+            "8b",
+            "7b",
+            "3b",
+            "1b",
+            "gemma",
+            "llama-3.1",
+            "llama-3.3",
+            "qwen3-32b",
+            "scout",
+        )
         for entry in payload.get("data", []):
             if not isinstance(entry, dict):
                 continue
             mid = str(entry.get("id") or "").strip()
             low = mid.lower()
-            if not mid or any(skip in low for skip in ("whisper", "tts", "guard", "orpheus")):
+            if not mid or any(skip in low for skip in skip_tokens):
                 continue
             discovered.append(mid)
         return _dedup_models(sorted(discovered) + defaults, ensure_auto=False) if discovered else defaults
@@ -440,38 +491,19 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
             return False, "Free ($0) — click 'Free Key' (no card needed)"
 
         if pid == "ollama":
-            live, models = _probe_ollama_models(timeout_s=min(1.2, timeout_s))
-            if not models and exe and not exe.startswith("http"):
-                try:
-                    proc = subprocess.run(
-                        [exe, "list"],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=min(3.0, timeout_s),
-                        **_subprocess_no_window_kwargs(),
-                    )
-                    if proc.returncode == 0:
-                        parsed = [
-                            line.split()[0].strip()
-                            for line in (proc.stdout or "").splitlines()[1:]
-                            if line.strip() and not line.strip().startswith("NAME")
-                        ]
-                        if parsed:
-                            live = True
-                            models = parsed
-                except Exception:
-                    pass
-            if models:
-                provider.available_models = list(models)
-                best = _pick_fast_ollama_default(models)
-                if best and (not provider.default_model or provider.default_model not in models):
+            live, raw_models = _probe_ollama_models(timeout_s=min(1.2, timeout_s))
+            if not live:
+                return False, "Server offline (start Ollama or run 'ollama serve')"
+            usable = [m for m in raw_models if _is_usable_ollama_model(m)]
+            if usable:
+                provider.available_models = list(usable)
+                best = _pick_fast_ollama_default(usable)
+                if best and (not provider.default_model or provider.default_model not in usable):
                     provider.default_model = best
-                return True, f"Ready ({len(models)} local model{'s' if len(models) != 1 else ''})"
-            if live:
-                return False, "Pull a model (e.g. ollama pull qwen2.5:7b)"
-            return False, "Ollama server offline"
+                return True, f"Ready ({len(usable)} local model{'s' if len(usable) != 1 else ''})"
+            if raw_models:
+                return False, "Only tiny/embed models found — run: ollama pull qwen3.5:9b"
+            return False, "No model pulled — run: ollama pull qwen3.5:9b"
     except Exception:
         return False, "Status unavailable"
 
@@ -524,80 +556,86 @@ def discover_ai_providers(probe_ollama_http: bool = True, probe_auth: bool = Fal
         os.path.join(local_app, "Programs", "Ollama", "ollama.exe") if local_app else "",
         os.path.join(home, ".local", "bin", "ollama*"),
     ])
-    ollama_live, ollama_models = _probe_ollama_models() if probe_ollama_http else (False, [])
+    ollama_live, raw_ollama_models = _probe_ollama_models() if probe_ollama_http else (False, [])
+    ollama_models = [m for m in raw_ollama_models if _is_usable_ollama_model(m)]
     ollama_default = _pick_fast_ollama_default(ollama_models) or "qwen3.5:9b"
 
     providers = [
         AiProviderInfo(
-            id="copilot",
-            label="GitHub Copilot · Free / Pro (CLI)",
-            executable=copilot_exe,
-            installed=bool(copilot_exe),
-            supports_image=True,
-            login_cmd=[copilot_exe or "copilot", "login"],
-            install_hint="Install GitHub Copilot CLI (free monthly credits / GitHub Education Pro) and click Sign In.",
-            default_model="auto",
-            free_tier=True,
-            auth_kind="cli",
-            available_models=_discover_copilot_models(),
-        ),
-        AiProviderInfo(
-            id="ollama",
-            label="Ollama · Local GPU (100% Free)",
-            executable=ollama_exe or ("http://127.0.0.1:11434" if ollama_live else ""),
-            installed=bool(ollama_exe or ollama_live),
-            supports_image=False,
-            login_cmd=[ollama_exe or "ollama", "list"],
-            install_hint="Install Ollama (ollama.com) and pull a model (e.g. ollama pull qwen2.5:7b).",
-            default_model=ollama_default,
-            free_tier=True,
-            auth_kind="local",
-            available_models=ollama_models or ["qwen3.5:9b", "llama3.2"],
-        ),
-        AiProviderInfo(
-            id="codex",
-            label="ChatGPT · Free / Plus / Pro (Codex)",
-            executable=codex_exe,
-            installed=bool(codex_exe),
-            supports_image=True,
-            login_cmd=[codex_exe or "codex", "login"],
-            install_hint="Install ChatGPT Codex or npm i -g @openai/codex, then click Sign In.",
-            default_model="auto",
-            free_tier=True,
-            auth_kind="cli",
-            available_models=_discover_codex_models(),
-        ),
-        AiProviderInfo(
             id="gemini",
-            label="Google Gemini · Free Tier (Key / CLI)",
+            label="Google Gemini · Free (Key / CLI)",
             executable=gemini_exe,
             installed=True,
             supports_image=True,
             login_cmd=[gemini_exe] if gemini_exe else [],
             install_hint="Create a free Google AI Studio key (no credit card needed) or install @google/gemini-cli.",
-            default_model="gemini-2.5-flash",
+            default_model="gemini-3.8-flash",
             free_tier=True,
             auth_kind="hybrid",
             key_url="https://aistudio.google.com/apikey",
-            available_models=["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
+            available_models=["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-argon"],
+            quota_hint="Free quota: AI Studio Key ~250–500/day (10–15 RPM) · Gemini CLI 1,000/day ($0)",
         ),
         AiProviderInfo(
             id="groq",
-            label="Groq · Free Cloud (Llama 3.3 / Qwen)",
+            label="Groq · Free Cloud (GPT-OSS / Qwen)",
             executable="https://api.groq.com",
             installed=True,
             supports_image=True,
             login_cmd=[],
             install_hint="Create a free Groq key at console.groq.com/keys (no credit card required).",
-            default_model="llama-3.3-70b-versatile",
+            default_model="openai/gpt-oss-120b",
             free_tier=True,
             auth_kind="api_key",
             key_url="https://console.groq.com/keys",
             available_models=[
-                "llama-3.3-70b-versatile",
-                "meta-llama/llama-4-scout-17b-16e-instruct",
-                "qwen/qwen3-32b",
+                "openai/gpt-oss-120b",
+                "qwen/qwen3.8-27b",
+                "openai/gpt-oss-20b",
             ],
+            quota_hint="Free quota: 30 RPM · 8K–12K TPM · 200K tokens/day (~40–80 turns/day, $0)",
+        ),
+        AiProviderInfo(
+            id="ollama",
+            label="Ollama · Local (Free, Unlimited)",
+            executable=ollama_exe or ("http://127.0.0.1:11434" if ollama_live else ""),
+            installed=bool(ollama_exe or ollama_live),
+            supports_image=False,
+            login_cmd=[ollama_exe or "ollama", "list"],
+            install_hint="Install Ollama (ollama.com), start it, and pull a >=7B model (ollama pull qwen3.5:9b).",
+            default_model=ollama_default,
+            free_tier=True,
+            auth_kind="local",
+            available_models=ollama_models or ["qwen3.5:9b"],
+            quota_hint="Free quota: Unlimited local requests & tokens ($0, offline; >=7B model recommended)",
+        ),
+        AiProviderInfo(
+            id="copilot",
+            label="GitHub Copilot · Free 50/mo / Pro (CLI)",
+            executable=copilot_exe,
+            installed=bool(copilot_exe),
+            supports_image=True,
+            login_cmd=[copilot_exe or "copilot", "login"],
+            install_hint="Install GitHub Copilot CLI (Free 50/mo or GitHub Education Pro) and click Sign In.",
+            default_model="auto",
+            free_tier=True,
+            auth_kind="cli",
+            available_models=_discover_copilot_models(),
+            quota_hint="Quota: Copilot Free = 50 chat/agent req/mo ('auto' model) · Student / Pro = 300+ premium/mo",
+        ),
+        AiProviderInfo(
+            id="codex",
+            label="ChatGPT · Plus / Pro (Codex CLI, Paid)",
+            executable=codex_exe,
+            installed=bool(codex_exe),
+            supports_image=True,
+            login_cmd=[codex_exe or "codex", "login"],
+            install_hint="Install Codex CLI (npm i -g @openai/codex) and sign in with ChatGPT Plus / Pro.",
+            default_model="auto",
+            free_tier=False,
+            auth_kind="cli",
+            available_models=_discover_codex_models(),
+            quota_hint="Paid subscription required: ChatGPT Plus / Pro / Team (Free tier not supported in CLI)",
         ),
         AiProviderInfo(
             id="claude",
@@ -611,6 +649,7 @@ def discover_ai_providers(probe_ollama_http: bool = True, probe_auth: bool = Fal
             free_tier=False,
             auth_kind="cli",
             available_models=_discover_claude_models(),
+            quota_hint="Paid subscription required: Claude Pro / Max (5-hour rolling window)",
         ),
     ]
     if probe_auth:
@@ -1159,7 +1198,7 @@ def run_ai_copilot_turn(
 
     try:
         if provider.id == "ollama":
-            model_name = eff_model or "llama3.2"
+            model_name = eff_model or "qwen3.5:9b"
             msg_payload: dict[str, Any] = {"role": "user", "content": prompt}
             if image_path and Path(image_path).is_file():
                 b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
@@ -1196,7 +1235,7 @@ def run_ai_copilot_turn(
             api_key = _resolve_provider_api_key("groq")
             if not api_key:
                 return "", [], "Click 'Free Key' to paste a free Groq key (console.groq.com/keys)."
-            model_name = eff_model or "llama-3.3-70b-versatile"
+            model_name = eff_model or "openai/gpt-oss-120b"
             is_vision_model = any(tok in model_name.lower() for tok in ("scout", "maverick", "vision"))
             user_content: Any = prompt
             if is_vision_model and image_path and Path(image_path).is_file():
@@ -1235,7 +1274,7 @@ def run_ai_copilot_turn(
         if provider.id == "gemini":
             api_key = _resolve_provider_api_key("gemini")
             if api_key:
-                model_name = eff_model or "gemini-2.5-flash"
+                model_name = eff_model or "gemini-3.8-flash"
                 parts: list[dict[str, Any]] = [{"text": prompt}]
                 if image_path and Path(image_path).is_file():
                     b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
@@ -1246,16 +1285,26 @@ def run_ai_copilot_turn(
                         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
                     }
                 ).encode("utf-8")
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-                req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-                try:
-                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                except urllib.error.HTTPError as exc:
-                    err_txt = exc.read().decode("utf-8", errors="replace")[:300]
-                    if exc.code in (400, 401, 403) and "api key" in err_txt.lower():
-                        return "", [], "Invalid Google AI Studio key. Click 'Key' to update your free Gemini key."
-                    return "", [], f"Gemini HTTP {exc.code}: {err_txt}"
+                data = None
+                for attempt_idx in range(2):
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+                    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+                    try:
+                        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        break
+                    except urllib.error.HTTPError as exc:
+                        err_txt = exc.read().decode("utf-8", errors="replace")[:300]
+                        if exc.code == 404 and attempt_idx == 0:
+                            alt_models = _probe_gemini_api_models(api_key, timeout_s=min(2.5, timeout_s))
+                            alt = next((m for m in alt_models if m != model_name), "")
+                            if alt:
+                                model_name = alt
+                                continue
+                        if exc.code in (400, 401, 403) and "api key" in err_txt.lower():
+                            return "", [], "Invalid Google AI Studio key. Click 'Key' to update your free Gemini key."
+                        return "", [], f"Gemini HTTP {exc.code}: {err_txt}"
+                assert isinstance(data, dict)
                 cands = data.get("candidates") or []
                 c_parts = (((cands[0] if cands else {}).get("content")) or {}).get("parts") or []
                 raw_reply = "".join(str(pt.get("text", "")) for pt in c_parts if isinstance(pt, dict))
@@ -1372,43 +1421,59 @@ def run_ai_copilot_turn(
                 **_subprocess_no_window_kwargs(),
             )
             combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            low_comb = combined.lower()
             if _looks_like_auth_error(combined):
                 return "", [], "Not signed in to Claude CLI. Click 'Sign In' to run 'claude auth login' with your Claude Pro subscription."
+            if ("hit your" in low_comb and "limit" in low_comb) or "out of usage credits" in low_comb:
+                return "", [], combined
             if proc.returncode != 0 and not (proc.stdout or "").strip():
                 return "", [], combined or f"Claude exited with status {proc.returncode}"
             reply, actions = parse_ai_response(proc.stdout or combined)
             return reply, actions, ""
 
         if provider.id == "copilot":
-            cmd = [
-                exe,
-                "--disable-builtin-mcps",
-                "--no-custom-instructions",
-                "--no-ask-user",
-                "--available-tools",
-                "",
-                "--model",
-                eff_model if (eff_model and eff_model != "auto") else "auto",
-            ]
-            if image_path and Path(image_path).is_file():
-                cmd.extend(["--attachment", str(Path(image_path).resolve())])
-            proc = subprocess.run(
-                cmd,
-                input=prompt,
-                cwd=work_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                env=env,
-                **_subprocess_no_window_kwargs(),
-            )
+            def _run_copilot_cmd(m_arg: str) -> subprocess.CompletedProcess[str]:
+                cmd = [
+                    exe,
+                    "--silent",
+                    "--disable-builtin-mcps",
+                    "--no-custom-instructions",
+                    "--no-ask-user",
+                    "--available-tools",
+                    "",
+                    "--model",
+                    m_arg,
+                ]
+                if image_path and Path(image_path).is_file():
+                    cmd.extend(["--attachment", str(Path(image_path).resolve())])
+                return subprocess.run(
+                    cmd,
+                    input=prompt,
+                    cwd=work_dir,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                    env=env,
+                    **_subprocess_no_window_kwargs(),
+                )
+
+            m_arg = eff_model if (eff_model and eff_model != "auto") else "auto"
+            proc = _run_copilot_cmd(m_arg)
             combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            err_check = (proc.stderr or combined).lower()
+            if (
+                proc.returncode != 0
+                and m_arg != "auto"
+                and any(tok in err_check for tok in ("is not available", "not supported", "invalid model"))
+            ):
+                proc = _run_copilot_cmd("auto")
+                combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
             if _looks_like_auth_error(combined):
                 return "", [], "Not signed in to GitHub Copilot CLI. Click 'Sign In' to authenticate."
             if proc.returncode != 0 and not (proc.stdout or "").strip():
-                return "", [], combined or f"Copilot exited with status {proc.returncode}"
+                return "", [], (proc.stderr or combined).strip() or f"Copilot exited with status {proc.returncode}"
             reply, actions = parse_ai_response(proc.stdout or combined)
             return reply, actions, ""
 
