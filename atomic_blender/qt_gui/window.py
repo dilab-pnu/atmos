@@ -1899,7 +1899,7 @@ class AtomicStudioQtWindow(QMainWindow):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(8)
 
-        # Provider Card ($0 extra cost via existing subscription CLIs / local Ollama)
+        # Provider Card (Google Gemini, ChatGPT Codex CLI, Claude Code CLI)
         prov_card = QFrame()
         prov_card.setObjectName("CardGroup")
         pl = QVBoxLayout(prov_card)
@@ -1915,14 +1915,14 @@ class AtomicStudioQtWindow(QMainWindow):
         self.combo_ai_provider = QComboBox()
         self.combo_ai_provider.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_ai_provider.setMinimumContentsLength(8)
-        self.combo_ai_provider.setToolTip("Free-tier ($0), local GPU Ollama, or subscription AI backend")
+        self.combo_ai_provider.setToolTip("Studio Agent backend — Google Gemini (Recommended Free $0), ChatGPT Codex CLI, or Claude Code CLI")
         self.combo_ai_provider.currentIndexChanged.connect(self._on_ai_provider_changed)
         self.btn_ai_refresh = QPushButton("")
         self.btn_ai_refresh.setIcon(_make_circular_arrow_icon(16, clockwise=True))
         self.btn_ai_refresh.setIconSize(QSize(15, 15))
         self.btn_ai_refresh.setProperty("iconbtn", "true")
         self.btn_ai_refresh.setFixedSize(30, 28)
-        self.btn_ai_refresh.setToolTip("Re-check subscription status, models & local Ollama")
+        self.btn_ai_refresh.setToolTip("Re-check Studio Agent authentication & available models")
         self.btn_ai_refresh.clicked.connect(self._on_ai_refresh_clicked)
         self.btn_ai_login = QPushButton("Sign In")
         self.btn_ai_login.setToolTip("Sign in or enter a $0 free API key")
@@ -2009,7 +2009,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.ai_chat_box.setReadOnly(True)
         self.ai_chat_box.setMinimumHeight(185)
         self.ai_chat_box.setPlainText(
-            "Studio Agent — Free ($0): Gemini, Groq, Ollama (Unlimited), GitHub Copilot (50/mo) · Paid CLI: ChatGPT Plus/Pro, Claude Pro/Max.\n"
+            "Studio Agent — Free ($0, Recommended): Google Gemini · Paid CLI: ChatGPT Codex CLI (Plus/Pro), Claude Code CLI (Pro/Max).\n"
             "• Armed with the built-in Studio Skill covering styles, per-atom appearance, polyhedra, bonds, lighting & Bokeh.\n"
             "• Press Ctrl+Z anytime to undo an entire Agent turn."
         )
@@ -2038,7 +2038,7 @@ class AtomicStudioQtWindow(QMainWindow):
         chl.addLayout(in_row)
         lay.addWidget(chat_card, 1)
 
-        self._refresh_ai_providers(probe_http=False)
+        self._refresh_ai_providers()
         return self._wrap_scroll(inner)
 
     @staticmethod
@@ -2047,11 +2047,7 @@ class AtomicStudioQtWindow(QMainWindow):
             return f"{prov.label} · Not installed"
         if prov.authenticated:
             return f"{prov.label} · Ready"
-        if prov.id == "ollama":
-            low = (prov.auth_detail or "").lower()
-            tag = "No model" if "model" in low else "Offline"
-            return f"{prov.label} · {tag}"
-        if prov.auth_kind in ("api_key", "hybrid") and not prov.executable:
+        if prov.auth_kind == "hybrid" and not prov.executable:
             return f"{prov.label} · Key needed"
         if prov.auth_kind == "hybrid":
             return f"{prov.label} · Key / Sign in"
@@ -2063,10 +2059,10 @@ class AtomicStudioQtWindow(QMainWindow):
             return self._ai_providers[idx]
         return None
 
-    def _refresh_ai_providers(self, probe_http: bool = False) -> None:
+    def _refresh_ai_providers(self) -> None:
         prev_id = self._current_ai_provider().id if self._current_ai_provider() is not None else ""
         prev_auth = {p.id: (p.authenticated, p.auth_detail, list(p.available_models), p.default_model) for p in self._ai_providers}
-        self._ai_providers = discover_ai_providers(probe_ollama_http=probe_http, probe_auth=False)
+        self._ai_providers = discover_ai_providers(probe_auth=False)
         for p in self._ai_providers:
             if p.installed and p.id in prev_auth and not p.authenticated:
                 p.authenticated, p.auth_detail, prev_models, prev_def = prev_auth[p.id]
@@ -2097,7 +2093,7 @@ class AtomicStudioQtWindow(QMainWindow):
     def _on_ai_refresh_clicked(self) -> None:
         self.lbl_ai_status.setStyleSheet("")
         self.lbl_ai_status.setText("Checking subscription status...")
-        self._refresh_ai_providers(probe_http=False)
+        self._refresh_ai_providers()
         self._probe_ai_auth_async()
 
     def _on_main_tab_changed(self, idx: int) -> None:
@@ -2223,19 +2219,15 @@ class AtomicStudioQtWindow(QMainWindow):
             self.btn_ai_key.hide()
             self.btn_ai_login.show()
             self.btn_ai_login.setEnabled(True)
-            if prov.auth_kind == "api_key" or (prov.auth_kind == "hybrid" and not prov.executable):
+            if prov.auth_kind == "hybrid" and not prov.executable:
                 self.btn_ai_login.setText("Free Key")
             elif prov.auth_kind == "hybrid" and prov.executable:
                 self.btn_ai_login.setText("Key / Login")
-            elif prov.id == "ollama":
-                self.btn_ai_login.setText("Models")
             else:
                 self.btn_ai_login.setText("Sign In")
             self.lbl_ai_status.setStyleSheet("")
-            if prov.id == "ollama":
-                self.lbl_ai_status.setText(f"{prov.auth_detail or prov.install_hint}\n{prov.quota_hint}".strip())
-            elif prov.free_tier:
-                msg_top = prov.auth_detail or "Free / subscription supported — click button above to connect."
+            if prov.free_tier:
+                msg_top = prov.auth_detail or "Recommended free model ($0) — click button above to connect."
                 self.lbl_ai_status.setText(f"{msg_top}\n{prov.quota_hint}".strip())
             else:
                 self.lbl_ai_status.setText((prov.quota_hint or prov.install_hint).strip())
@@ -3239,7 +3231,7 @@ class AtomicStudioQtWindow(QMainWindow):
 
     # ---- Tab & Navigation Helpers ----
     def switch_tab(self, name: str) -> None:
-        mapping = {"view": 0, "select": 1, "scene": 2, "agent": 3, "assist": 3, "copilot": 3, "ai": 3}
+        mapping = {"view": 0, "select": 1, "scene": 2, "agent": 3, "assist": 3, "ai": 3}
         idx = mapping.get(name.strip().lower(), 0)
         self.tabs.setCurrentIndex(idx)
 
