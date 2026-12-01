@@ -1,4 +1,4 @@
-"""Unit tests for UI-agnostic atomic_blender.core modules."""
+"""Unit tests for UI-agnostic atmos_studio.core modules."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import subprocess
 import sys
 import unittest
 
-from atomic_blender import core, gui
+from atmos_studio import core, gui
 
 
 class TestCoreModules(unittest.TestCase):
@@ -17,7 +17,7 @@ class TestCoreModules(unittest.TestCase):
             [
                 sys.executable,
                 "-c",
-                "import sys, atomic_blender.core; "
+                "import sys, atmos_studio.core; "
                 "assert not any(m == 'tkinter' or m.startswith('tkinter.') for m in sys.modules); "
                 "assert not any(m == 'ase' or m.startswith('ase.') for m in sys.modules); "
                 "print('CORE_CLEAN_OK')",
@@ -70,7 +70,8 @@ class TestCoreModules(unittest.TestCase):
         from PIL import Image
 
         self.assertEqual(core.JOURNAL_PRESETS["Nature 1-Col (300 DPI)"], (1051, 1051, 300))
-        self.assertEqual(core.JOURNAL_PRESETS["ACS 2-Col (600 DPI)"], (4205, 2400, 600))
+        self.assertEqual(core.JOURNAL_PRESETS["ACS 1-Col (600 DPI)"], (1950, 1950, 600))
+        self.assertEqual(core.JOURNAL_PRESETS["ACS 2-Col (600 DPI)"], (4200, 2400, 600))
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "out.png"
             Image.new("RGBA", (32, 32), (20, 40, 60, 255)).save(p)
@@ -186,7 +187,7 @@ class TestCoreModules(unittest.TestCase):
                 self.assertEqual(core.load_saved_ai_keys(), {})
 
         codex_p = core.AiProviderInfo(id="codex", label="Codex", executable="codex", installed=True)
-        with mock.patch("atomic_blender.core.ai_copilot.subprocess.run") as m_run:
+        with mock.patch("atmos_studio.core.ai_copilot.subprocess.run") as m_run:
             m_run.return_value = SimpleNamespace(returncode=0, stdout="Logged in using ChatGPT\n", stderr="")
             ok, detail = core.check_provider_auth(codex_p)
             self.assertTrue(ok)
@@ -199,7 +200,7 @@ class TestCoreModules(unittest.TestCase):
                 self.assertEqual(detail2, "Not signed in")
 
         claude_p = core.AiProviderInfo(id="claude", label="Claude", executable="claude", installed=True)
-        with mock.patch("atomic_blender.core.ai_copilot.subprocess.run") as m_run:
+        with mock.patch("atmos_studio.core.ai_copilot.subprocess.run") as m_run:
             m_run.return_value = SimpleNamespace(
                 returncode=0,
                 stdout='{"loggedIn": true, "authMethod": "claude.ai"}',
@@ -243,7 +244,7 @@ class TestCoreModules(unittest.TestCase):
 
         rep, acts = core.parse_ai_response(
             '{"reply": "Updated via CLI", '
-            '"cli": ["atomic-blender render --zoom 1.4 --focus-element O --dof-blur 0.6"], '
+            '"cli": ["atmos render --zoom 1.4 --focus-element O --dof-blur 0.6"], '
             '"style": {"bonds": {"bicolor_split": "surface"}}, '
             '"actions": [{"action": "select_atoms", "mode": "elements", "elements": ["O"]}]}'
         )
@@ -255,11 +256,11 @@ class TestCoreModules(unittest.TestCase):
         self.assertIn("select_atoms", act_kinds)
 
         bash_rep, bash_acts = core.parse_ai_response(
-            "```bash\natomic-blender render --radius-scale 1.4 --focus-element O --dof-blur 0.8\n```"
+            "```bash\natmos render --radius-scale 1.4 --focus-element O --dof-blur 0.8\n```"
         )
         self.assertTrue(any(a["action"] == "set_display" and a.get("scale") == 1.4 for a in bash_acts))
         self.assertTrue(any(a["action"] == "set_dof" and a.get("focus_elements") == ["O"] for a in bash_acts))
-        self.assertIn("atomic-blender render", bash_rep)
+        self.assertIn("atmos render", bash_rep)
 
     def test_dynamic_ai_model_discovery_and_per_atom_cli_translation(self) -> None:
         import json
@@ -288,7 +289,7 @@ class TestCoreModules(unittest.TestCase):
                 json.dumps({"model": "opus", "modelSettings": {"claude-sonnet-4-6": {}, "haiku": {}}}),
                 encoding="utf-8",
             )
-            from atomic_blender.core import ai_copilot as ai_cop
+            from atmos_studio.core import ai_copilot as ai_cop
 
             with mock.patch("pathlib.Path.home", return_value=fake_home):
                 codex_mods = ai_cop._discover_codex_models()
@@ -306,7 +307,7 @@ class TestCoreModules(unittest.TestCase):
             self.assertNotIn("haiku", claude_mods)
 
         per_atom_acts = core.translate_cli_to_actions(
-            "atomic-blender render --texture glossy --atom-color 0=#22AAFF Pt=#CCCCCC "
+            "atmos render --texture glossy --atom-color 0=#22AAFF Pt=#CCCCCC "
             "--atom-material 0=glossy C=chalk --atom-style-override 0,1=ball-and-stick"
         )
         self.assertTrue(any(a["action"] == "set_display" and a.get("texture") == "Glossy" for a in per_atom_acts))

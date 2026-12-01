@@ -1,6 +1,6 @@
-"""UI-agnostic core business logic for Atomic Blender Studio."""
+"""UI-agnostic core business logic for ATMOS Studio."""
 
-from atomic_blender.core.ai_copilot import (
+from atmos_studio.core.ai_copilot import (
     AiProviderInfo,
     build_ai_prompt,
     check_provider_auth,
@@ -14,8 +14,8 @@ from atomic_blender.core.ai_copilot import (
     save_ai_key,
     translate_cli_to_actions,
 )
-from atomic_blender.core.clipboard import copy_pil_image_to_clipboard, open_folder
-from atomic_blender.core.config import (
+from atmos_studio.core.clipboard import copy_pil_image_to_clipboard, open_folder
+from atmos_studio.core.config import (
     JOURNAL_PRESETS,
     MATERIAL_FINISH_PRESETS,
     GuiRenderConfig,
@@ -30,8 +30,8 @@ from atomic_blender.core.config import (
     select_path_strip_indices,
     validate_gui_config,
 )
-from atomic_blender.core.history import UndoHistory
-from atomic_blender.core.measurements import (
+from atmos_studio.core.history import UndoHistory
+from atmos_studio.core.measurements import (
     auto_detect_adsorbate_indices,
     compute_adsorbate_spotlight_alphas,
     compute_atom_alphas,
@@ -40,7 +40,7 @@ from atomic_blender.core.measurements import (
     compute_selection_measurement,
     find_neighbor_atoms,
 )
-from atomic_blender.core.preview_worker import BlenderPreviewWorker
+from atmos_studio.core.preview_worker import BlenderPreviewWorker
 
 __all__ = [
     "AiProviderInfo",

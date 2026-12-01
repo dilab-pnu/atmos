@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-title: "ATMOS: Atomic Modeling Studio for Publication-Grade Crystal and Atomistic Visualization"
+title: "ATMOS: Atomic Modeling Studio for Scriptable Crystal and Atomistic Visualization"
 message: "If you use ATMOS (atmos-studio) in your research or publications, please cite this software using the metadata below."
 type: software
 authors:

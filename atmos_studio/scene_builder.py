@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR GPL-3.0-or-later
 """Pure Blender-Python scene builder and headless renderer.
 
 Has zero dependency on ASE or external packages so it runs directly inside
@@ -18,7 +19,7 @@ import bpy
 from mathutils import Matrix, Quaternion, Vector
 
 try:
-    from atomic_blender.elements import (
+    from atmos_studio.elements import (
         COVALENT_RADII,
         METAL_ELEMENTS,
         VIEW_PRESETS,
@@ -61,7 +62,7 @@ except ImportError:
             resolve_style_light_sources,
         )
 
-COLLECTION_NAME = "AtomicBlender"
+COLLECTION_NAME = "ATMOS"
 
 
 def srgb_hex_to_linear_rgba(hex_color: str) -> tuple[float, float, float, float]:

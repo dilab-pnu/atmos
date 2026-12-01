@@ -7,8 +7,8 @@ from typing import Any
 
 import numpy as np
 
-from atomic_blender.elements import METAL_ELEMENTS
-from atomic_blender.viewport3d import atom_label
+from atmos_studio.elements import METAL_ELEMENTS
+from atmos_studio.viewport3d import atom_label
 
 
 def compute_atom_alphas(

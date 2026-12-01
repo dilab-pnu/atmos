@@ -1,5 +1,3 @@
 """ATMOS (Atomic Modeling Studio): publication-quality atomic structure rendering with ASE and Blender."""
 
-from atomic_blender import __version__
-
-__all__ = ["__version__"]
+__version__ = "0.1.0"

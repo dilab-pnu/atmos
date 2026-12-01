@@ -1,5 +1,5 @@
 {
-  "title": "ATMOS: Atomic Modeling Studio for Publication-Grade Crystal and Atomistic Visualization",
+  "title": "ATMOS: Atomic Modeling Studio for Scriptable Crystal and Atomistic Visualization",
   "upload_type": "software",
   "license": "MIT",
   "creators": [
@@ -20,5 +20,5 @@
     "dft",
     "mlip"
   ],
-  "description": "Publication-grade atomic and crystal structure visualization studio combining a 60fps PySide6 + OpenGL 3.3 interactive viewport, a persistent headless Blender Cycles raytracing worker, declarative JSON style/camera pipelines, and unified CLI and AI-agent automation."
+  "description": "Scriptable atomic and crystal structure visualization studio combining a 60 Hz-targeted PySide6 + OpenGL 3.3 interactive viewport, a persistent headless Blender Cycles raytracing worker, declarative JSON style/camera pipelines, and unified CLI and AI-agent automation."
 }

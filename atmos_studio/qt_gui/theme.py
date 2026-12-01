@@ -1,4 +1,4 @@
-"""Commercial Obsidian/Teal QSS theme for Atomic Blender Studio (PySide6)."""
+"""Commercial Obsidian/Teal QSS theme for ATMOS Studio (PySide6)."""
 
 from __future__ import annotations
 

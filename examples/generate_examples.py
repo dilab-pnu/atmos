@@ -11,7 +11,7 @@ from ase.build import add_adsorbate, bulk, fcc111, molecule
 from ase.spacegroup import crystal
 import ase.io
 
-from atomic_blender.cli import main as cli_main
+from atmos_studio.cli import main as cli_main
 
 
 def make_water_box(seed: int = 42) -> Atoms:

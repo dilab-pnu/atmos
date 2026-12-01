@@ -1,4 +1,4 @@
-"""Main PySide6 desktop window for Atomic Blender Studio."""
+"""Main PySide6 desktop window for ATMOS Studio."""
 
 from __future__ import annotations
 
@@ -62,13 +62,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from atomic_blender.cli import (
+from atmos_studio.cli import (
     _collect_style_files,
     find_blender_executable,
     package_dir,
     resolve_style_path,
 )
-from atomic_blender.core import (
+from atmos_studio.core import (
     AiProviderInfo,
     JOURNAL_PRESETS,
     MATERIAL_FINISH_PRESETS,
@@ -101,15 +101,15 @@ from atomic_blender.core import (
     translate_cli_to_actions,
     validate_gui_config,
 )
-from atomic_blender.elements import (
+from atmos_studio.elements import (
     ATOM_MATERIAL_PRESETS,
     classify_dropped_file,
     normalize_atom_style_name,
     resolve_element_color,
     resolve_style_light_sources,
 )
-from atomic_blender.qt_gui.gl_viewport import AtomicGLViewport, draw_checkerboard, pil_to_qpixmap
-from atomic_blender.viewport3d import (
+from atmos_studio.qt_gui.gl_viewport import AtomicGLViewport, draw_checkerboard, pil_to_qpixmap
+from atmos_studio.viewport3d import (
     ViewportScene,
     atom_label,
     compose_dual_view_panel,
@@ -354,7 +354,7 @@ class _WelcomeCyclesWorker:
         try:
             from PIL import Image
 
-            cache_dir = Path.home() / ".atomic_blender" / "cache" / "welcome_v2"
+            cache_dir = Path.home() / ".atmos" / "cache" / "welcome_v2"
             cached_frames = [cache_dir / f"final_{k:02d}.png" for k in range(N_WELCOME_FRAMES)]
             if all(p.is_file() and p.stat().st_size > 100 for p in cached_frames):
                 with self._lock:
@@ -362,7 +362,7 @@ class _WelcomeCyclesWorker:
                         self._on_ready([str(p) for p in cached_frames])
                 return
 
-            tmp_obj = tempfile.TemporaryDirectory(prefix="atomic_welcome_live_")
+            tmp_obj = tempfile.TemporaryDirectory(prefix="atmos_welcome_live_")
             with self._lock:
                 if self._stopped:
                     return
@@ -1155,7 +1155,7 @@ class AtomicStudioQtWindow(QMainWindow):
                 blender_exe = self.entry_blender.text().strip()
                 welcome_cache_ok = True
                 if sys.platform == "darwin":
-                    cache_dir = Path.home() / ".atomic_blender" / "cache" / "welcome_v2"
+                    cache_dir = Path.home() / ".atmos" / "cache" / "welcome_v2"
                     welcome_cache_ok = all((cache_dir / f"final_{k:02d}.png").is_file() for k in range(N_WELCOME_FRAMES))
                 if welcome_cache_ok and blender_exe and Path(blender_exe).is_file():
                     QTimer.singleShot(250, lambda b=blender_exe: self._start_welcome_cycles_if_open(b))
@@ -2013,7 +2013,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.ai_chat_box.setPlainText(
             "Studio Agent — Free ($0, Recommended): Google Gemini · Paid CLI: ChatGPT Codex CLI (Plus/Pro), Claude Code CLI (Pro/Max).\n"
             "• Armed with the built-in Studio Skill covering styles, per-atom appearance, polyhedra, bonds, lighting & Bokeh.\n"
-            "• Press Ctrl+Z anytime to undo an entire Agent turn."
+            "• Prompts (and optional viewport snapshots) are sent externally only when you invoke Send; use paid/private tiers for proprietary structures. Press Ctrl+Z to undo."
         )
         chl.addWidget(self.ai_chat_box, 1)
 
@@ -2024,7 +2024,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.entry_ai_prompt.setToolTip("Type / to browse features, Enter to send, ↑/↓ for command history")
         self.entry_ai_prompt.returnPressed.connect(self._on_ai_send_clicked)
         if self._prompt_missing_blender:
-            hist_p = Path.home() / ".atomic_blender" / "agent_history.json"
+            hist_p = Path.home() / ".atmos" / "agent_history.json"
             if hist_p.is_file():
                 try:
                     raw_h = json.loads(hist_p.read_text(encoding="utf-8"))
@@ -2247,7 +2247,7 @@ class AtomicStudioQtWindow(QMainWindow):
         entered, ok = QInputDialog.getText(
             self,
             f"Custom Model ({prov.id})",
-            "Enter exact model ID / alias (e.g. gpt-5.4, claude-opus-4-5, gemini-2.5-pro):",
+            "Enter exact model ID / alias (e.g. gemini-3.8-flash, gpt-6.2-sol, claude-sonnet-4-6):",
             text=self._custom_ai_models.get(prov.id, ""),
         )
         custom_id = str(entered or "").strip()
@@ -2296,7 +2296,7 @@ class AtomicStudioQtWindow(QMainWindow):
         v.setSpacing(8)
         info = QLabel(
             f"Create a 100% free key (no credit card required) at:\n{prov.key_url}\n"
-            "Keys are stored only locally in ~/.atomic_blender/ai_keys.json."
+            "Keys are stored only locally in ~/.atmos/ai_keys.json (avoid free tiers for confidential structures)."
         )
         info.setWordWrap(True)
         v.addWidget(info)
@@ -2467,7 +2467,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.entry_ai_prompt.record_prompt(msg)
         if self._prompt_missing_blender:
             try:
-                hist_p = Path.home() / ".atomic_blender" / "agent_history.json"
+                hist_p = Path.home() / ".atmos" / "agent_history.json"
                 hist_p.parent.mkdir(parents=True, exist_ok=True)
                 hist_p.write_text(json.dumps(self.entry_ai_prompt._history[-50:], ensure_ascii=False), encoding="utf-8")
             except Exception:
@@ -3589,7 +3589,7 @@ class AtomicStudioQtWindow(QMainWindow):
                     self._bridge.inspect_done.emit(req_seq, path, f"File not found: {p.name}", None, "missing")
                     return
                 from collections import Counter
-                from atomic_blender.convert import read_structure_frames
+                from atmos_studio.convert import read_structure_frames
 
                 frames = read_structure_frames(p, replicate=rep, wrap=wrap)
                 if frames:
@@ -3617,7 +3617,7 @@ class AtomicStudioQtWindow(QMainWindow):
     def _ensure_viewport_mounted(self) -> None:
         if self.canvas_stack.indexOf(self.viewport) < 0:
             try:
-                from atomic_blender.qt_gui import _GL_WARMUP_LOCK
+                from atmos_studio.qt_gui import _GL_WARMUP_LOCK
 
                 with _GL_WARMUP_LOCK:
                     pass
@@ -3815,7 +3815,7 @@ class AtomicStudioQtWindow(QMainWindow):
         precomputed_bonds: tuple[np.ndarray, np.ndarray] | None = None
         dashed: list[list[int]] = []
         if self.chk_hbonds.isChecked() and n > 1 and len(pos) == n:
-            from atomic_blender.viewport3d import _find_bonds
+            from atmos_studio.viewport3d import _find_bonds
 
             bond_cfg = dict(style.get("bonds", {}))
             b_mode = self.combo_bonds.currentText()
@@ -4928,7 +4928,7 @@ class AtomicStudioQtWindow(QMainWindow):
         )
 
     def _popen_cli(self, cli_args: list[str]) -> subprocess.Popen[str]:
-        cmd = [sys.executable, "-m", "atomic_blender.cli", *cli_args]
+        cmd = [sys.executable, "-m", "atmos_studio.cli", *cli_args]
         kwargs: dict[str, Any] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,

@@ -29,13 +29,13 @@ QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -p "test_*.py" -v
 
 ## Synchronized Mirrored Assets
 
-ATMOS bundles self-contained copies of its built-in styles, Blender addon, and agent skill inside `atomic_blender/` so `pip install` works standalone:
+ATMOS bundles self-contained copies of its built-in styles, Blender addon, and agent skill inside `atmos_studio/` so `pip install` works standalone:
 
-- Root `styles/*.json` <-> `atomic_blender/styles/*.json`
-- Root `addon/atomic_blender_studio/*` <-> `atomic_blender/addon/atomic_blender_studio/*`
-- Root `skills/atmos/*` <-> `atomic_blender/skills/atmos/*`
+- Root `styles/*.json` <-> `atmos_studio/styles/*.json`
+- Root `addon/atmos_studio/*` <-> `atmos_studio/addon/atmos_studio/*`
+- Root `skills/atmos/*` <-> `atmos_studio/skills/atmos/*`
 
-Always update both copies together; `tests/test_convert_and_styles.py::TestAtomicBlender::test_packaged_styles_and_addon_match_root` enforces byte-level parity.
+Always update both copies together; `tests/test_convert_and_styles.py::TestAtmosStudio::test_packaged_styles_and_addon_match_root` enforces byte-level parity.
 
 ## Reproducible Benchmarks
 

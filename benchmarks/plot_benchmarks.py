@@ -100,10 +100,10 @@ def plot_benchmarks(results_path: Path, out_dir: Path) -> tuple[Path, Path]:
     # Panel (b): Cold CLI vs Persistent Warm Cycles Daemon
     if cycles:
         labels = [
-            "Cold CLI\n(new proc)",
+            "Cold CLI\n(final quality)",
             "Warm daemon\n(final quality)",
             "Warm daemon\n(1st preview)",
-            "Warm daemon\n(cached orbit)",
+            "Warm daemon\n(cached preview)",
         ]
         values = [
             float(cycles["cold_cli_median_ms"]),
@@ -111,11 +111,29 @@ def plot_benchmarks(results_path: Path, out_dir: Path) -> tuple[Path, Path]:
             float(cycles["warm_preview_first_build_ms"]),
             float(cycles["warm_preview_orbit_median_ms"]),
         ]
+        yerrs = [
+            float(cycles.get("cold_cli_sd_ms", 0.0)),
+            float(cycles.get("warm_final_sd_ms", 0.0)),
+            0.0,
+            float(cycles.get("warm_preview_orbit_sd_ms", 0.0)),
+        ]
         colors = [COOL_GRAY, SLATE_BLUE, TEAL, FOREST_GREEN]
         x = np.arange(len(labels))
-        bars = ax_b.bar(x, values, width=0.56, color=colors, edgecolor="#222222", linewidth=0.5)
+        bars = ax_b.bar(
+            x,
+            values,
+            yerr=yerrs,
+            capsize=2.5,
+            error_kw={"elinewidth": 0.7, "ecolor": "#222222"},
+            width=0.56,
+            color=colors,
+            edgecolor="#222222",
+            linewidth=0.5,
+        )
 
-        for idx, (bar, val) in enumerate(zip(bars, values)):
+        sp_preview = cycles.get("warm_preview_orbit_speedup_vs_cold", cycles.get("warm_preview_orbit_speedup", 1.0))
+        top_ref = max(v + e for v, e in zip(values, yerrs))
+        for idx, (bar, val, err) in enumerate(zip(bars, values, yerrs)):
             if idx == 0:
                 txt = f"{val:.0f} ms\n(1.0x)"
             elif idx == 1:
@@ -124,10 +142,10 @@ def plot_benchmarks(results_path: Path, out_dir: Path) -> tuple[Path, Path]:
                 sp = values[0] / max(1e-6, val)
                 txt = f"{val:.0f} ms\n({sp:.1f}x)"
             else:
-                txt = f"{val:.0f} ms\n({cycles['warm_preview_orbit_speedup']:.1f}x)"
+                txt = f"{val:.0f} ms\n({sp_preview:.1f}x*)"
             ax_b.text(
                 bar.get_x() + bar.get_width() * 0.5,
-                val + max(values) * 0.03,
+                val + err + top_ref * 0.03,
                 txt,
                 ha="center",
                 va="bottom",
@@ -135,9 +153,9 @@ def plot_benchmarks(results_path: Path, out_dir: Path) -> tuple[Path, Path]:
             )
 
         ax_b.set_xticks(x)
-        ax_b.set_xticklabels(labels, fontsize=6)
+        ax_b.set_xticklabels(labels, fontsize=5.8)
         ax_b.set_ylabel("Cycles render latency (ms)")
-        ax_b.set_ylim(0, max(values) * 1.24)
+        ax_b.set_ylim(0, top_ref * 1.24)
     else:
         ax_b.text(0.5, 0.5, "Blender Cycles data unavailable", ha="center", va="center", transform=ax_b.transAxes)
         ax_b.set_axis_off()

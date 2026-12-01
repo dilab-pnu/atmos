@@ -38,10 +38,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from atomic_blender.cli import find_blender_executable, package_dir, resolve_style_path
-from atomic_blender.convert import atoms_to_neutral_dict, convert_file
-from atomic_blender.core.preview_worker import BlenderPreviewWorker
-from atomic_blender.viewport3d import ViewportScene, _find_bonds, find_coordination_polyhedra
+from atmos_studio.cli import find_blender_executable, package_dir, resolve_style_path
+from atmos_studio.convert import atoms_to_neutral_dict, convert_file
+from atmos_studio.core.preview_worker import BlenderPreviewWorker
+from atmos_studio.viewport3d import ViewportScene, _find_bonds, find_coordination_polyhedra
 
 
 def _median_ms(fn: Any, repeats: int = 5, warmup: int = 1) -> tuple[float, Any]:
@@ -72,11 +72,39 @@ def _collect_environment(blender_path: Path | None) -> dict[str, Any]:
                 blender_version = first_line[0].strip()
         except Exception:
             blender_version = None
+
+    cpu_model = platform.processor() or platform.machine()
+    physical_cores: int | None = None
+    gpus: list[str] = []
+    if sys.platform.startswith("win"):
+        try:
+            ps_q = (
+                "Get-CimInstance Win32_Processor | ForEach-Object { \"CPU:$($_.Name)|$($_.NumberOfCores)|$($_.NumberOfLogicalProcessors)\" }; "
+                "Get-CimInstance Win32_VideoController | ForEach-Object { \"GPU:$($_.Name)\" }"
+            )
+            hw = subprocess.run(["powershell", "-NoProfile", "-Command", ps_q], capture_output=True, text=True, timeout=10, check=False)
+            for ln in (hw.stdout or "").splitlines():
+                ln = ln.strip()
+                if ln.startswith("CPU:"):
+                    parts = ln[4:].split("|")
+                    if parts[0].strip():
+                        cpu_model = parts[0].strip()
+                    if len(parts) > 1 and parts[1].strip().isdigit():
+                        physical_cores = int(parts[1].strip())
+                elif ln.startswith("GPU:"):
+                    gname = ln[4:].strip()
+                    if gname and gname not in gpus:
+                        gpus.append(gname)
+        except Exception:
+            pass
+
     return {
         "platform": platform.platform(),
         "machine": platform.machine(),
-        "processor": platform.processor() or platform.machine(),
-        "cpu_count": os.cpu_count(),
+        "processor": cpu_model,
+        "physical_cores": physical_cores,
+        "logical_threads": os.cpu_count(),
+        "gpus": gpus,
         "python": platform.python_version(),
         "numpy": np.__version__,
         "ase": ase.__version__,
@@ -175,9 +203,10 @@ def _benchmark_blender_cycles(blender_exe: Path, style_path: Path, resolution: t
         neutral_json = tmp / "cu.json"
         convert_file(cu_cif, neutral_json)
 
-        # 1. Cold CLI renders (3 independent subprocess invocations)
+        # 1. Cold CLI renders (5 independent subprocess invocations on matched "iso" view)
         cold_times_ms: list[float] = []
-        for idx in range(3):
+        cycles_backend: str | None = None
+        for idx in range(5):
             out_png = tmp / f"cold_{idx}.png"
             t0 = time.perf_counter()
             proc = subprocess.run(
@@ -213,6 +242,11 @@ def _benchmark_blender_cycles(blender_exe: Path, style_path: Path, resolution: t
                 raise RuntimeError(
                     f"Cold Blender render failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}"
                 )
+            if cycles_backend is None:
+                for line in (proc.stdout or "").splitlines():
+                    if "Using Cycles backend:" in line:
+                        cycles_backend = line.split("Using Cycles backend:", 1)[1].strip()
+                        break
             cold_times_ms.append(elapsed_ms)
 
         # 2. Persistent warm daemon (BlenderPreviewWorker)
@@ -272,7 +306,7 @@ def _benchmark_blender_cycles(blender_exe: Path, style_path: Path, resolution: t
                 orbit_times_ms.append(_run_preview(seq_offset, view))
 
             final_times_ms: list[float] = []
-            for idx in range(3):
+            for idx in range(5):
                 out_png = tmp / f"warm_final_{idx}.png"
                 t0 = time.perf_counter()
                 rc = worker.render_final(
@@ -281,7 +315,7 @@ def _benchmark_blender_cycles(blender_exe: Path, style_path: Path, resolution: t
                         "blender_exe": str(blender_exe),
                         "structure": str(neutral_json),
                         "style": str(style_path),
-                        "view": views[idx % len(views)],
+                        "view": "iso",
                         "resolution": [resolution[0], resolution[1]],
                         "samples": samples,
                         "out": str(out_png),
@@ -295,22 +329,31 @@ def _benchmark_blender_cycles(blender_exe: Path, style_path: Path, resolution: t
             worker.stop()
 
     cold_med = float(statistics.median(cold_times_ms))
+    cold_sd = float(statistics.stdev(cold_times_ms))
     warm_final_med = float(statistics.median(final_times_ms))
+    warm_final_sd = float(statistics.stdev(final_times_ms))
     warm_orbit_med = float(statistics.median(orbit_times_ms))
+    warm_orbit_sd = float(statistics.stdev(orbit_times_ms))
     return {
         "structure": "examples/fcc_cu_bulk.cif",
         "n_atoms": 108,
         "resolution": list(resolution),
         "samples": samples,
+        "cycles_backend": cycles_backend,
+        "preview_settings": "max_bounces=2, adaptive_threshold=0.06, geom_key cached",
         "cold_cli_runs_ms": [round(x, 2) for x in cold_times_ms],
         "cold_cli_median_ms": round(cold_med, 2),
+        "cold_cli_sd_ms": round(cold_sd, 2),
         "warm_final_runs_ms": [round(x, 2) for x in final_times_ms],
         "warm_final_median_ms": round(warm_final_med, 2),
+        "warm_final_sd_ms": round(warm_final_sd, 2),
         "warm_final_speedup": round(cold_med / max(1e-6, warm_final_med), 2),
         "warm_preview_first_build_ms": round(warm_first_build_ms, 2),
         "warm_preview_orbit_runs_ms": [round(x, 2) for x in orbit_times_ms],
         "warm_preview_orbit_median_ms": round(warm_orbit_med, 2),
-        "warm_preview_orbit_speedup": round(cold_med / max(1e-6, warm_orbit_med), 2),
+        "warm_preview_orbit_sd_ms": round(warm_orbit_sd, 2),
+        "warm_preview_orbit_speedup_vs_cold": round(cold_med / max(1e-6, warm_orbit_med), 2),
+        "warm_preview_orbit_speedup_vs_warm_final": round(warm_final_med / max(1e-6, warm_orbit_med), 2),
     }
 
 
@@ -370,11 +413,11 @@ def _print_summary(results: dict[str, Any]) -> None:
 
     cyc = results.get("blender_cycles")
     if cyc:
-        print("\n[C] Blender Cycles (108 Cu atoms, 480x360, 8 samples):")
-        print(f"- Cold CLI median:                {cyc['cold_cli_median_ms']:.1f} ms")
-        print(f"- Warm daemon final median:       {cyc['warm_final_median_ms']:.1f} ms ({cyc['warm_final_speedup']:.2f}x faster)")
-        print(f"- Warm daemon first preview+boot: {cyc['warm_preview_first_build_ms']:.1f} ms")
-        print(f"- Warm daemon cached orbit:       {cyc['warm_preview_orbit_median_ms']:.1f} ms ({cyc['warm_preview_orbit_speedup']:.2f}x faster)")
+        print(f"\n[C] Blender Cycles ({cyc.get('cycles_backend') or 'Cycles'}, 108 Cu atoms, 480x360, 8 samples):")
+        print(f"- Cold CLI median:                 {cyc['cold_cli_median_ms']:.1f} ± {cyc['cold_cli_sd_ms']:.1f} ms")
+        print(f"- Warm daemon final median:        {cyc['warm_final_median_ms']:.1f} ± {cyc['warm_final_sd_ms']:.1f} ms ({cyc['warm_final_speedup']:.2f}x faster)")
+        print(f"- Warm daemon first preview+boot:  {cyc['warm_preview_first_build_ms']:.1f} ms")
+        print(f"- Warm daemon cached preview orbit:{cyc['warm_preview_orbit_median_ms']:.1f} ± {cyc['warm_preview_orbit_sd_ms']:.1f} ms ({cyc['warm_preview_orbit_speedup_vs_cold']:.2f}x vs cold)")
 
 
 def main(argv: list[str] | None = None) -> int:

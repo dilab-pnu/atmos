@@ -1,4 +1,4 @@
-"""Unit and integration tests for atomic_blender (non-Blender and style/CLI checks)."""
+"""Unit and integration tests for atmos_studio (non-Blender and style/CLI checks)."""
 
 from __future__ import annotations
 
@@ -12,22 +12,22 @@ from ase.build import bulk
 import ase.io
 import numpy as np
 
-from atomic_blender.cli import (
+from atmos_studio.cli import (
     build_parser,
     cmd_install_addon,
     package_dir,
     package_root,
     resolve_style_path,
 )
-from atomic_blender.convert import atoms_to_neutral_dict, convert_file, parse_type_map
-from atomic_blender.elements import (
+from atmos_studio.convert import atoms_to_neutral_dict, convert_file, parse_type_map
+from atmos_studio.elements import (
     METAL_ELEMENTS,
     VDW_RADII,
     classify_dropped_file,
     resolve_element_color,
     resolve_element_radius,
 )
-from atomic_blender.gui import (
+from atmos_studio.gui import (
     GuiRenderConfig,
     build_render_cli_args,
     inspect_structure_summary,
@@ -35,7 +35,7 @@ from atomic_blender.gui import (
 )
 
 
-class TestAtomicBlender(unittest.TestCase):
+class TestAtmosStudio(unittest.TestCase):
     def test_default_style_values(self) -> None:
         style_path = resolve_style_path("default")
         style = json.loads(style_path.read_text(encoding="utf-8"))
@@ -120,8 +120,8 @@ class TestAtomicBlender(unittest.TestCase):
             self.assertTrue(root_style.is_file(), f"Missing root style {style_name}")
             self.assertEqual(pkg_style.read_text(encoding="utf-8"), root_style.read_text(encoding="utf-8"))
 
-        pkg_addon = package_dir() / "addon" / "atomic_blender_studio" / "__init__.py"
-        root_addon = repo_root / "addon" / "atomic_blender_studio" / "__init__.py"
+        pkg_addon = package_dir() / "addon" / "atmos_studio" / "__init__.py"
+        root_addon = repo_root / "addon" / "atmos_studio" / "__init__.py"
         self.assertTrue(pkg_addon.is_file())
         self.assertTrue(root_addon.is_file())
         self.assertEqual(pkg_addon.read_text(encoding="utf-8"), root_addon.read_text(encoding="utf-8"))
@@ -147,17 +147,17 @@ class TestAtomicBlender(unittest.TestCase):
 
         parser = build_parser()
         with tempfile.TemporaryDirectory() as tmp:
-            zip_path = Path(tmp) / "atomic_blender_studio.zip"
+            zip_path = Path(tmp) / "atmos_studio.zip"
             args_zip = parser.parse_args(["install-addon", "--zip", str(zip_path)])
             self.assertEqual(cmd_install_addon(args_zip), 0)
             self.assertTrue(zip_path.is_file())
             with zipfile.ZipFile(zip_path, "r") as zf:
                 names = set(zf.namelist())
-            self.assertIn("atomic_blender_studio/__init__.py", names)
-            self.assertIn("atomic_blender_studio/scene_builder.py", names)
-            self.assertIn("atomic_blender_studio/elements.py", names)
-            self.assertIn("atomic_blender_studio/styles/default.json", names)
-            self.assertIn("atomic_blender_studio/config.json", names)
+            self.assertIn("atmos_studio/__init__.py", names)
+            self.assertIn("atmos_studio/scene_builder.py", names)
+            self.assertIn("atmos_studio/elements.py", names)
+            self.assertIn("atmos_studio/styles/default.json", names)
+            self.assertIn("atmos_studio/config.json", names)
 
             addons_dir = Path(tmp) / "addons"
             args_dir = parser.parse_args([
@@ -169,8 +169,8 @@ class TestAtomicBlender(unittest.TestCase):
                 __file__,
             ])
             self.assertEqual(cmd_install_addon(args_dir), 0)
-            self.assertTrue((addons_dir / "atomic_blender_studio" / "__init__.py").is_file())
-            self.assertTrue((addons_dir / "atomic_blender_studio" / "styles" / "default.json").is_file())
+            self.assertTrue((addons_dir / "atmos_studio" / "__init__.py").is_file())
+            self.assertTrue((addons_dir / "atmos_studio" / "styles" / "default.json").is_file())
 
     def test_gui_cli_subcommand_and_config_builder(self) -> None:
         parser = build_parser()
@@ -229,7 +229,7 @@ class TestAtomicBlender(unittest.TestCase):
             self.assertTrue(parsed.no_cell)
 
     def test_classify_dropped_file_and_gui_drop_handler(self) -> None:
-        from atomic_blender.gui import AtomicBlenderApp
+        from atmos_studio.gui import AtmosTkApp
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -247,7 +247,7 @@ class TestAtomicBlender(unittest.TestCase):
             self.assertEqual(classify_dropped_file(view_json), "view")
             self.assertEqual(classify_dropped_file(style_json), "style")
 
-            app = AtomicBlenderApp()
+            app = AtmosTkApp()
             app.withdraw()
             try:
                 app.handle_dropped_files([str(cif), str(view_json), str(style_json)])
@@ -270,9 +270,9 @@ class TestAtomicBlender(unittest.TestCase):
                 raise
 
     def test_viewport3d_and_interactive_camera_export(self) -> None:
-        from atomic_blender.cli import resolve_style_path
-        from atomic_blender.gui import AtomicBlenderApp
-        from atomic_blender.viewport3d import ViewportScene, orbit_quat, preset_to_quat
+        from atmos_studio.cli import resolve_style_path
+        from atmos_studio.gui import AtmosTkApp
+        from atmos_studio.viewport3d import ViewportScene, orbit_quat, preset_to_quat
 
         style = json.loads(resolve_style_path("studio").read_text(encoding="utf-8"))
         structure = {
@@ -296,7 +296,7 @@ class TestAtomicBlender(unittest.TestCase):
         self.assertFalse(view_dict["fit_to_scene"])
         self.assertAlmostEqual(view_dict["ortho_scale"], vp.ortho_scale)
 
-        app = AtomicBlenderApp()
+        app = AtmosTkApp()
         app.withdraw()
         try:
             app.canvas.configure(width=600, height=600)
@@ -327,9 +327,9 @@ class TestAtomicBlender(unittest.TestCase):
     def test_h_outline_bonds_and_auto_preview_dispatch(self) -> None:
         from PIL import Image
         import numpy as np
-        from atomic_blender.cli import resolve_style_path
-        from atomic_blender.gui import AtomicBlenderApp, compute_preview_resolution
-        from atomic_blender.viewport3d import ViewportScene
+        from atmos_studio.cli import resolve_style_path
+        from atmos_studio.gui import AtmosTkApp, compute_preview_resolution
+        from atmos_studio.viewport3d import ViewportScene
 
         self.assertEqual(compute_preview_resolution(1400, 1200, max_side=400), (400, 343))
         self.assertEqual(compute_preview_resolution(800, 1400, max_side=400), (229, 400))
@@ -370,7 +370,7 @@ class TestAtomicBlender(unittest.TestCase):
             fake_png = Path(tmp) / "preview.png"
             Image.new("RGBA", (64, 64), (200, 220, 240, 255)).save(fake_png)
 
-            app = AtomicBlenderApp()
+            app = AtmosTkApp()
             app.withdraw()
             try:
                 recorder = _RecorderWorker()
@@ -421,9 +421,9 @@ class TestAtomicBlender(unittest.TestCase):
     def test_display_types_draggable_axes_and_dark_theme(self) -> None:
         from PIL import Image
         import numpy as np
-        from atomic_blender.cli import resolve_style_path
-        from atomic_blender.gui import AtomicBlenderApp
-        from atomic_blender.viewport3d import render_reference_axes_overlay
+        from atmos_studio.cli import resolve_style_path
+        from atmos_studio.gui import AtmosTkApp
+        from atmos_studio.viewport3d import render_reference_axes_overlay
 
         img_with_lbl = Image.new("RGBA", (400, 400), (24, 26, 32, 255))
         cx, cy, hit_r = render_reference_axes_overlay(
@@ -460,7 +460,7 @@ class TestAtomicBlender(unittest.TestCase):
             "has_cell": True,
             "origin": [0.0, 0.0, 0.0],
         }
-        app = AtomicBlenderApp()
+        app = AtmosTkApp()
         app.withdraw()
         try:
             app.var_blender.set("")
@@ -550,7 +550,7 @@ class TestAtomicBlender(unittest.TestCase):
     def test_dark_widgets_type_map_visibility_and_nonperiodic_replicate(self) -> None:
         import time
         import numpy as np
-        from atomic_blender.gui import AtomicBlenderApp, DarkCheckbutton, DarkSpinbox
+        from atmos_studio.gui import AtmosTkApp, DarkCheckbutton, DarkSpinbox
 
         with tempfile.TemporaryDirectory() as tmp:
             xyz = Path(tmp) / "mol.xyz"
@@ -558,7 +558,7 @@ class TestAtomicBlender(unittest.TestCase):
             lmp = Path(tmp) / "atoms.data"
             lmp.write_text("", encoding="utf-8")
 
-            app = AtomicBlenderApp()
+            app = AtmosTkApp()
             app.withdraw()
             try:
                 app.var_blender.set("")
@@ -647,7 +647,7 @@ class TestAtomicBlender(unittest.TestCase):
 
     def test_selection_tab_double_click_opacity_and_dark_slider(self) -> None:
         import numpy as np
-        from atomic_blender.gui import AtomicBlenderApp, DarkSlider, compute_atom_alphas
+        from atmos_studio.gui import AtmosTkApp, DarkSlider, compute_atom_alphas
 
         self.assertEqual(compute_atom_alphas(3, set(), 0.3, False), [1.0, 1.0, 1.0])
         self.assertEqual(compute_atom_alphas(3, {0}, 0.3, False), [0.3, 1.0, 1.0])
@@ -665,7 +665,7 @@ class TestAtomicBlender(unittest.TestCase):
             xyz = Path(tmp) / "h2o.xyz"
             xyz.write_text("3\n\nO 0 0 0\nH 1.8 0 0\nH -1.8 0 0\n", encoding="utf-8")
 
-            app = AtomicBlenderApp()
+            app = AtmosTkApp()
             app.withdraw()
             try:
                 app.var_blender.set("")
@@ -733,7 +733,7 @@ class TestAtomicBlender(unittest.TestCase):
 
     def test_qol_measurements_chips_z_range_recent_and_shortcuts(self) -> None:
         import math
-        from atomic_blender.gui import AtomicBlenderApp, compute_selection_measurement
+        from atmos_studio.gui import AtmosTkApp, compute_selection_measurement
 
         # 1. Pure measurement calculations (1-atom, 2-atom, 3-atom, 4-atom dihedral)
         syms4 = ["C", "O", "H", "H"]
@@ -775,7 +775,7 @@ class TestAtomicBlender(unittest.TestCase):
             xyz.write_text("4\n\nC 0 0 0\nH 1 0 0\nH -1 0 0\nO 0 0 3.5\n", encoding="utf-8")
             prefs_file = Path(tmp) / "prefs.json"
 
-            app = AtomicBlenderApp()
+            app = AtmosTkApp()
             app.withdraw()
             try:
                 app._recent_prefs_path = lambda: prefs_file  # type: ignore[method-assign]
@@ -830,8 +830,8 @@ class TestAtomicBlender(unittest.TestCase):
 
     def test_stage2_colormaps_hbonds_material_presets_and_ghost_overlay(self) -> None:
         from PIL import Image
-        from atomic_blender.gui import AtomicBlenderApp, MATERIAL_FINISH_PRESETS
-        from atomic_blender.viewport3d import (
+        from atmos_studio.gui import AtmosTkApp, MATERIAL_FINISH_PRESETS
+        from atmos_studio.viewport3d import (
             ViewportScene,
             _find_bonds,
             compute_z_colormap_colors,
@@ -894,7 +894,7 @@ class TestAtomicBlender(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             xyz = Path(tmp) / "hb.xyz"
             xyz.write_text("4\n\nO 0 0 0\nH 0.98 0 0\nO 2.8 0 0\nH 3.78 0 0\n", encoding="utf-8")
-            app = AtomicBlenderApp()
+            app = AtmosTkApp()
             app.withdraw()
             try:
                 app.var_blender.set("")
@@ -949,15 +949,15 @@ class TestAtomicBlender(unittest.TestCase):
 
     def test_turnkey_recipes_overlays_hybrid_scales_and_dual_panel(self) -> None:
         from PIL import Image
-        from atomic_blender.gui import (
-            AtomicBlenderApp,
+        from atmos_studio.gui import (
+            AtmosTkApp,
             auto_detect_adsorbate_indices,
             compute_adsorbate_spotlight_alphas,
             compute_atom_radius_scales,
             compute_depth_fade_alphas,
             find_neighbor_atoms,
         )
-        from atomic_blender.viewport3d import (
+        from atmos_studio.viewport3d import (
             ViewportScene,
             choose_scale_bar_angstrom,
             compose_dual_view_panel,
@@ -1029,7 +1029,7 @@ class TestAtomicBlender(unittest.TestCase):
                 "5\n\nCu 0 0 0\nCu 2.5 0 0\nCu 0 2.5 2\nC 0 2.5 4\nO 0 2.5 5.2\n",
                 encoding="utf-8",
             )
-            app = AtomicBlenderApp()
+            app = AtmosTkApp()
             app.withdraw()
             try:
                 app.var_blender.set("")
@@ -1070,10 +1070,10 @@ class TestAtomicBlender(unittest.TestCase):
         import math
         import numpy as np
         from PIL import Image
-        from atomic_blender.convert import read_structure_frames
-        from atomic_blender.elements import VIEW_PRESETS, classify_dropped_file
-        from atomic_blender.gui import AtomicBlenderApp
-        from atomic_blender.viewport3d import (
+        from atmos_studio.convert import read_structure_frames
+        from atmos_studio.elements import VIEW_PRESETS, classify_dropped_file
+        from atmos_studio.gui import AtmosTkApp
+        from atmos_studio.viewport3d import (
             ViewportScene,
             compose_multi_panel_strip,
             compute_cell_parameters,
@@ -1171,7 +1171,7 @@ class TestAtomicBlender(unittest.TestCase):
             self.assertEqual(len(frames[0]["symbols"]), 7)
 
             recipe_path = tmp_path / "fig.recipe.json"
-            app = AtomicBlenderApp()
+            app = AtmosTkApp()
             app.withdraw()
             try:
                 app.var_blender.set("")
@@ -1225,17 +1225,17 @@ class TestAtomicBlender(unittest.TestCase):
 
     def test_missing_blender_detection_and_download_prompt(self) -> None:
         from unittest.mock import patch
-        from atomic_blender.cli import BLENDER_DOWNLOAD_URL
-        from atomic_blender.gui import AtomicBlenderApp
+        from atmos_studio.cli import BLENDER_DOWNLOAD_URL
+        from atmos_studio.gui import AtmosTkApp
 
-        with patch("atomic_blender.gui.find_blender_executable", side_effect=FileNotFoundError("not found")):
-            app = AtomicBlenderApp(prompt_missing_blender=False)
+        with patch("atmos_studio.gui.find_blender_executable", side_effect=FileNotFoundError("not found")):
+            app = AtmosTkApp(prompt_missing_blender=False)
             app.withdraw()
             try:
                 self.assertEqual(app.var_blender.get(), "")
                 with (
-                    patch("atomic_blender.gui.messagebox.askyesno", return_value=False) as mock_ask,
-                    patch("atomic_blender.gui.webbrowser.open") as mock_open,
+                    patch("atmos_studio.gui.messagebox.askyesno", return_value=False) as mock_ask,
+                    patch("atmos_studio.gui.webbrowser.open") as mock_open,
                 ):
                     app._check_blender_on_startup()
                     mock_ask.assert_called_once()
@@ -1243,8 +1243,8 @@ class TestAtomicBlender(unittest.TestCase):
 
                 # Startup prompt only fires once automatically; render action forces prompt again
                 with (
-                    patch("atomic_blender.gui.messagebox.askyesno", return_value=True) as mock_ask,
-                    patch("atomic_blender.gui.webbrowser.open") as mock_open,
+                    patch("atmos_studio.gui.messagebox.askyesno", return_value=True) as mock_ask,
+                    patch("atmos_studio.gui.webbrowser.open") as mock_open,
                 ):
                     app._on_render()
                     mock_ask.assert_called_once()
@@ -1254,8 +1254,8 @@ class TestAtomicBlender(unittest.TestCase):
 
     def test_desktop_icon_shortcut_and_frozen_cli_dispatch(self) -> None:
         import os
-        from atomic_blender.cli import build_parser, ensure_app_icon, install_desktop_shortcut
-        from atomic_blender.gui import main as gui_main
+        from atmos_studio.cli import build_parser, ensure_app_icon, install_desktop_shortcut
+        from atmos_studio.gui import main as gui_main
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1263,7 +1263,7 @@ class TestAtomicBlender(unittest.TestCase):
             self.assertTrue(ico.is_file())
             self.assertGreater(ico.stat().st_size, 500)
 
-            self.assertEqual(gui_main(["-m", "atomic_blender.cli", "styles"]), 0)
+            self.assertEqual(gui_main(["-m", "atmos_studio.cli", "styles"]), 0)
             parsed = build_parser().parse_args(["install-desktop", "--no-start-menu"])
             self.assertTrue(parsed.no_start_menu)
             self.assertFalse(parsed.no_desktop)
@@ -1308,14 +1308,14 @@ class TestAtomicBlender(unittest.TestCase):
         import numpy as np
         from PIL import Image
         from ase import Atoms
-        from atomic_blender.convert import atoms_to_neutral_dict, read_structure
-        from atomic_blender.gui import (
-            AtomicBlenderApp,
+        from atmos_studio.convert import atoms_to_neutral_dict, read_structure
+        from atmos_studio.gui import (
+            AtmosTkApp,
             compute_selection_measurement,
             resolve_batch_output_paths,
             select_path_strip_indices,
         )
-        from atomic_blender.viewport3d import (
+        from atmos_studio.viewport3d import (
             ViewportScene,
             find_coordination_polyhedra,
             find_dashed_contacts,
@@ -1390,7 +1390,7 @@ class TestAtomicBlender(unittest.TestCase):
 
         # 7. GUI integration: Compare reference persists across trajectory frames, thumbnails keep atoms visible,
         # Frame mask & Contact cache work cleanly
-        app = AtomicBlenderApp()
+        app = AtmosTkApp()
         app.withdraw()
         try:
             app.var_blender.set("")
@@ -1455,9 +1455,9 @@ class TestAtomicBlender(unittest.TestCase):
 
     def test_welcome_screen_layout_and_animation_loop(self) -> None:
         from PIL import Image
-        from atomic_blender.cli import package_dir
-        from atomic_blender.gui import (
-            AtomicBlenderApp,
+        from atmos_studio.cli import package_dir
+        from atmos_studio.gui import (
+            AtmosTkApp,
             WELCOME_FRAME_INTERVAL_MS,
             _blend_hex_color,
             _welcome_header_fade_alpha,
@@ -1489,7 +1489,7 @@ class TestAtomicBlender(unittest.TestCase):
             self.assertGreaterEqual(getattr(im, "n_frames", 1), 72)
             self.assertEqual(im.size, (360, 360))
 
-        app = AtomicBlenderApp()
+        app = AtmosTkApp()
         app.withdraw()
         try:
             self.assertFalse(hasattr(app, "_repr_thumb_cards"))
@@ -1603,9 +1603,9 @@ class TestAtomicBlender(unittest.TestCase):
         import importlib.util
         import subprocess
         from types import SimpleNamespace
-        from atomic_blender.cli import find_blender_executable
-        from atomic_blender.convert import convert_file, read_structure_frames
-        from atomic_blender.gui import AtomicBlenderApp, BlenderPreviewWorker
+        from atmos_studio.cli import find_blender_executable
+        from atmos_studio.convert import convert_file, read_structure_frames
+        from atmos_studio.gui import AtmosTkApp, BlenderPreviewWorker
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
@@ -1640,7 +1640,7 @@ class TestAtomicBlender(unittest.TestCase):
             import math
             from typing import Any
             repo_root = Path(__file__).resolve().parent.parent
-            addon_path = repo_root / "atomic_blender" / "addon" / "atomic_blender_studio" / "__init__.py"
+            addon_path = repo_root / "atmos_studio" / "addon" / "atmos_studio" / "__init__.py"
             addon_src = addon_path.read_text(encoding="utf-8")
             tree = ast.parse(addon_src, filename=str(addon_path))
             selected_nodes = [
@@ -1662,7 +1662,7 @@ class TestAtomicBlender(unittest.TestCase):
             self.assertAlmostEqual(addon_rep["positions"][0][0], 3.5, places=6)
 
             # 3. Stale async inspect results are discarded when a newer sequence/path is active
-            app = AtomicBlenderApp()
+            app = AtmosTkApp()
             app.withdraw()
             try:
                 old_p = tmp_p / "old.json"
@@ -1717,7 +1717,7 @@ class TestAtomicBlender(unittest.TestCase):
                 drv.write_text(
                     "import bpy, importlib.util, pathlib, sys\n"
                     f"sys.path.insert(0, {str(repo_root)!r})\n"
-                    "from atomic_blender import scene_builder\n"
+                    "from atmos_studio import scene_builder\n"
                     f"addon_spec = importlib.util.spec_from_file_location('ab_addon_real', {str(addon_path)!r})\n"
                     "addon_mod = importlib.util.module_from_spec(addon_spec)\n"
                     "addon_spec.loader.exec_module(addon_mod)\n"
@@ -1749,8 +1749,8 @@ class TestAtomicBlender(unittest.TestCase):
     def test_lazy_ase_import_and_vectorized_viewport_and_instanced_bonds(self) -> None:
         import subprocess
         import sys
-        from atomic_blender.cli import find_blender_executable, resolve_style_path
-        from atomic_blender.viewport3d import ViewportScene, quat_to_axes
+        from atmos_studio.cli import find_blender_executable, resolve_style_path
+        from atmos_studio.viewport3d import ViewportScene, quat_to_axes
 
         # 1. Importing cli and gui must NOT eagerly load heavy ASE modules
         repo_root = Path(__file__).resolve().parent.parent
@@ -1758,7 +1758,7 @@ class TestAtomicBlender(unittest.TestCase):
             [
                 sys.executable,
                 "-c",
-                "import sys, atomic_blender.cli, atomic_blender.gui; "
+                "import sys, atmos_studio.cli, atmos_studio.gui; "
                 "loaded = [m for m in sys.modules if m == 'ase' or m.startswith('ase.')]; "
                 "assert not loaded, f'Eager ASE imports found: {loaded}'; "
                 "print('LAZY_OK')",
@@ -1811,7 +1811,7 @@ class TestAtomicBlender(unittest.TestCase):
                 drv.write_text(
                     "import bpy, sys\n"
                     f"sys.path.insert(0, {str(repo_root)!r})\n"
-                    "from atomic_blender import scene_builder\n"
+                    "from atmos_studio import scene_builder\n"
                     f"st = {st!r}\n"
                     "style = {'material': {'roughness': 0.35}, 'bonds': {'enabled': True, 'mode': 'auto', 'color_mode': 'bicolor'}, 'cell': {'enabled': False}}\n"
                     "scene_builder.build_scene(st, style, view='iso', reset_factory=True)\n"
@@ -1831,8 +1831,8 @@ class TestAtomicBlender(unittest.TestCase):
 
     def test_interactive_lod_coalesced_drag_preview_and_cycles_optimizations(self) -> None:
         import subprocess
-        from atomic_blender.gui import AtomicBlenderApp, find_blender_executable
-        from atomic_blender.viewport3d import ViewportScene, _interactive_lod_scale
+        from atmos_studio.gui import AtmosTkApp, find_blender_executable
+        from atmos_studio.viewport3d import ViewportScene, _interactive_lod_scale
 
         # 1. Interactive LOD scale tiers & exact output canvas dimensions on 500-atom structure
         self.assertEqual(_interactive_lod_scale(50), 0.75)
@@ -1871,7 +1871,7 @@ class TestAtomicBlender(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake_blender = Path(tmp) / "blender.exe"
             fake_blender.write_text("", encoding="utf-8")
-            app = AtomicBlenderApp()
+            app = AtmosTkApp()
             app.withdraw()
             try:
                 rec = _RecorderWorker()
@@ -1921,7 +1921,7 @@ class TestAtomicBlender(unittest.TestCase):
                 drv.write_text(
                     "import bpy, sys\n"
                     f"sys.path.insert(0, {str(repo_root)!r})\n"
-                    "from atomic_blender import scene_builder\n"
+                    "from atmos_studio import scene_builder\n"
                     f"st = {big_struct!r}\n"
                     "st = {'symbols': ['Cu', 'O'], 'positions': [[0,0,0],[0,0,2]], 'cell': [[6,0,0],[0,6,0],[0,0,6]], 'pbc': [True,True,True], 'has_cell': True, 'origin': [0,0,0]}\n"
                     "style = {'material': {'roughness': 0.35, 'ao_factor': 0.15}, 'bonds': {'enabled': False}, 'cell': {'enabled': False}}\n"
@@ -1948,7 +1948,7 @@ class TestAtomicBlender(unittest.TestCase):
                 self.assertIn("CYCLES_PERF_OK", b_proc.stdout)
 
     def test_commercial_ux_undo_redo_progress_cancel_hud_and_builtin_samples(self) -> None:
-        from atomic_blender.gui import AtomicBlenderApp, JOURNAL_PRESETS
+        from atmos_studio.gui import AtmosTkApp, JOURNAL_PRESETS
 
         st = {
             "symbols": ["Cu", "Cu"],
@@ -1958,7 +1958,7 @@ class TestAtomicBlender(unittest.TestCase):
             "has_cell": True,
             "origin": [0.0, 0.0, 0.0],
         }
-        app = AtomicBlenderApp()
+        app = AtmosTkApp()
         app.withdraw()
         try:
             app.var_blender.set("")
@@ -2024,10 +2024,10 @@ class TestAtomicBlender(unittest.TestCase):
         import subprocess
         from PIL import Image
         import numpy as np
-        from atomic_blender.cli import _postprocess_rendered_png, build_parser, find_blender_executable
-        from atomic_blender.convert import read_structure, atoms_to_neutral_dict, transform_neutral_dict
-        from atomic_blender.elements import resolve_element_color, resolve_element_radius, resolve_style_light_sources
-        from atomic_blender.viewport3d import ViewportScene, find_coordination_polyhedra
+        from atmos_studio.cli import _postprocess_rendered_png, build_parser, find_blender_executable
+        from atmos_studio.convert import read_structure, atoms_to_neutral_dict, transform_neutral_dict
+        from atmos_studio.elements import resolve_element_color, resolve_element_radius, resolve_style_light_sources
+        from atmos_studio.viewport3d import ViewportScene, find_coordination_polyhedra
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -2185,7 +2185,7 @@ class TestAtomicBlender(unittest.TestCase):
                 drv.write_text(
                     "import bpy, sys\n"
                     f"sys.path.insert(0, {str(repo_root)!r})\n"
-                    "from atomic_blender import scene_builder\n"
+                    "from atmos_studio import scene_builder\n"
                     "st = {\n"
                     "  'symbols': ['Mn', 'O', 'O', 'O', 'O', 'O', 'O', 'Li'],\n"
                     "  'site_labels': ['Mn_4g', 'O_4i', 'O_4i', 'O_8j', 'O_8j', 'O_8j', 'O_8j', 'Li_4h'],\n"
@@ -2256,7 +2256,7 @@ class TestAtomicBlender(unittest.TestCase):
         self.assertAlmostEqual(resolve_element_radius("H", vdw_style), 1.10)
 
     def test_dilab_homepage_specimen_packs_parse_and_build_viewport(self) -> None:
-        from atomic_blender.viewport3d import ViewportScene
+        from atmos_studio.viewport3d import ViewportScene
 
         spec_root = Path(__file__).resolve().parent.parent / "examples" / "dilab_specimens"
         packs = (
@@ -2283,7 +2283,7 @@ class TestAtomicBlender(unittest.TestCase):
                 self.assertGreater(len(vp.positions), 10)
 
     def test_install_skill_antigravity_claude_codex(self) -> None:
-        from atomic_blender.cli import install_agent_skills
+        from atmos_studio.cli import install_agent_skills
 
         parser = build_parser()
         args = parser.parse_args(["install-skill", "--target", "codex"])
@@ -2320,7 +2320,7 @@ class TestAtomicBlender(unittest.TestCase):
     def test_inspect_command_and_extended_render_cli_flags(self) -> None:
         import io
         from contextlib import redirect_stdout
-        from atomic_blender.cli import cmd_inspect
+        from atmos_studio.cli import cmd_inspect
 
         parser = build_parser()
         args = parser.parse_args([
@@ -2363,7 +2363,7 @@ class TestAtomicBlender(unittest.TestCase):
         self.assertTrue(str(info["companion_view"]).endswith("01_li2mno3_c2m.view.json"))
 
     def test_per_atom_element_helpers_and_cli_override_flags(self) -> None:
-        from atomic_blender.elements import (
+        from atmos_studio.elements import (
             parse_atom_spec_assignments,
             resolve_atom_material_kwargs,
             resolve_atom_radius_for_style,
@@ -2494,8 +2494,8 @@ class TestAtomicBlender(unittest.TestCase):
         )
 
         with mock.patch.dict(sys.modules, {"bpy": fake_bpy, "mathutils": fake_mathutils}):
-            sys.modules.pop("atomic_blender.scene_builder", None)
-            import atomic_blender.scene_builder as sb
+            sys.modules.pop("atmos_studio.scene_builder", None)
+            import atmos_studio.scene_builder as sb
 
             with mock.patch.object(sb.sys, "platform", "darwin"):
                 sb.configure_render_and_world(scene_mac, {"render": {"device_priority": ["OPTIX", "CUDA", "CPU"]}})
@@ -2519,8 +2519,8 @@ class TestAtomicBlender(unittest.TestCase):
             preferences=types.SimpleNamespace(addons={"cycles": types.SimpleNamespace(preferences=prefs_win)}),
         )
         with mock.patch.dict(sys.modules, {"bpy": fake_bpy, "mathutils": fake_mathutils}):
-            sys.modules.pop("atomic_blender.scene_builder", None)
-            import atomic_blender.scene_builder as sb2
+            sys.modules.pop("atmos_studio.scene_builder", None)
+            import atmos_studio.scene_builder as sb2
 
             with mock.patch.object(sb2.sys, "platform", "win32"):
                 sb2.configure_render_and_world(scene_win, {"render": {"device_priority": ["OPTIX", "CUDA", "METAL", "CPU"]}})
@@ -2529,30 +2529,30 @@ class TestAtomicBlender(unittest.TestCase):
         self.assertTrue(devs_win[0].use)
         self.assertFalse(devs_win[1].use)
         self.assertTrue(scene_win.cycles.denoising_use_gpu)
-        sys.modules.pop("atomic_blender.scene_builder", None)
+        sys.modules.pop("atmos_studio.scene_builder", None)
 
     def test_gui_main_dispatches_qt_without_importing_tkinter(self) -> None:
         import sys
         import types
         from unittest import mock
-        from atomic_blender import cli as ab_cli
+        from atmos_studio import cli as ab_cli
 
         called: list[tuple[Any, Any, Any]] = []
-        fake_qt = types.ModuleType("atomic_blender.qt_gui")
+        fake_qt = types.ModuleType("atmos_studio.qt_gui")
         fake_qt.HAS_PYSIDE6 = True  # type: ignore[attr-defined]
         fake_qt.launch_qt_gui = lambda initial_input=None, initial_style=None, initial_view=None: (  # type: ignore[attr-defined]
             called.append((initial_input, initial_style, initial_view)) or 0
         )
 
         # Block tkinter imports to mirror headless macOS Homebrew Python without python-tk
-        with mock.patch.dict(sys.modules, {"atomic_blender.qt_gui": fake_qt, "atomic_blender.gui": None}):
+        with mock.patch.dict(sys.modules, {"atmos_studio.qt_gui": fake_qt, "atmos_studio.gui": None}):
             rc = ab_cli.gui_main(["mol.xyz", "--style", "studio", "--view", "cam.view.json"])
         self.assertEqual(rc, 0)
         self.assertEqual(called, [("mol.xyz", "studio", "cam.view.json")])
 
     def test_preview_worker_render_final_protocol(self) -> None:
         import io
-        from atomic_blender.core.preview_worker import BlenderPreviewWorker
+        from atmos_studio.core.preview_worker import BlenderPreviewWorker
 
         class _FakeProc:
             def __init__(self) -> None:

@@ -3,8 +3,14 @@
   "environment": {
     "platform": "Windows-10-10.0.26300-SP0",
     "machine": "AMD64",
-    "processor": "AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD",
-    "cpu_count": 16,
+    "processor": "AMD Ryzen 7 7800X3D 8-Core Processor",
+    "physical_cores": 8,
+    "logical_threads": 16,
+    "gpus": [
+      "Virtual Display Driver",
+      "AMD Radeon(TM) Graphics",
+      "NVIDIA GeForce RTX 5070 Ti"
+    ],
     "python": "3.10.0",
     "numpy": "2.2.6",
     "ase": "3.29.0",
@@ -16,41 +22,41 @@
       "supercell": "3x3x3",
       "n_atoms": 108,
       "n_bonds": 450,
-      "convert_ms": 0.124,
-      "bonds_ms": 5.505,
-      "viewport_scene_ms": 6.958
+      "convert_ms": 0.155,
+      "bonds_ms": 5.714,
+      "viewport_scene_ms": 6.329
     },
     {
       "supercell": "6x6x6",
       "n_atoms": 864,
       "n_bonds": 4356,
-      "convert_ms": 0.622,
-      "bonds_ms": 52.967,
-      "viewport_scene_ms": 57.431
+      "convert_ms": 0.605,
+      "bonds_ms": 53.205,
+      "viewport_scene_ms": 58.067
     },
     {
       "supercell": "9x9x9",
       "n_atoms": 2916,
       "n_bonds": 15606,
-      "convert_ms": 1.886,
-      "bonds_ms": 193.479,
-      "viewport_scene_ms": 228.777
+      "convert_ms": 1.857,
+      "bonds_ms": 190.972,
+      "viewport_scene_ms": 216.474
     },
     {
       "supercell": "12x12x12",
       "n_atoms": 6912,
       "n_bonds": 38088,
-      "convert_ms": 7.497,
-      "bonds_ms": 508.118,
-      "viewport_scene_ms": 578.725
+      "convert_ms": 4.428,
+      "bonds_ms": 487.639,
+      "viewport_scene_ms": 547.42
     },
     {
       "supercell": "15x15x15",
       "n_atoms": 13500,
       "n_bonds": 75690,
-      "convert_ms": 8.524,
-      "bonds_ms": 1057.132,
-      "viewport_scene_ms": 1156.256
+      "convert_ms": 8.675,
+      "bonds_ms": 1033.525,
+      "viewport_scene_ms": 1120.76
     }
   ],
   "polyhedra_scaling": [
@@ -58,25 +64,25 @@
       "repeat": "1x1x1",
       "n_atoms": 40,
       "n_polyhedra": 8,
-      "polyhedra_ms": 6.054
+      "polyhedra_ms": 6.317
     },
     {
       "repeat": "2x2x2",
       "n_atoms": 320,
       "n_polyhedra": 64,
-      "polyhedra_ms": 52.977
+      "polyhedra_ms": 50.92
     },
     {
       "repeat": "3x3x3",
       "n_atoms": 1080,
       "n_polyhedra": 216,
-      "polyhedra_ms": 221.107
+      "polyhedra_ms": 173.292
     },
     {
       "repeat": "4x4x4",
       "n_atoms": 2560,
       "n_polyhedra": 512,
-      "polyhedra_ms": 735.317
+      "polyhedra_ms": 418.385
     }
   ],
   "blender_cycles": {
@@ -87,28 +93,38 @@
       360
     ],
     "samples": 8,
+    "cycles_backend": "OPTIX (NVIDIA GeForce RTX 5070 Ti)",
+    "preview_settings": "max_bounces=2, adaptive_threshold=0.06, geom_key cached",
     "cold_cli_runs_ms": [
-      2408.98,
-      2688.12,
-      2445.9
+      2114.7,
+      2221.47,
+      2120.38,
+      2109.91,
+      2130.59
     ],
-    "cold_cli_median_ms": 2445.9,
+    "cold_cli_median_ms": 2120.38,
+    "cold_cli_sd_ms": 46.51,
     "warm_final_runs_ms": [
-      538.25,
-      610.85,
-      395.56
+      273.81,
+      278.72,
+      282.81,
+      264.87,
+      264.87
     ],
-    "warm_final_median_ms": 538.25,
-    "warm_final_speedup": 4.54,
-    "warm_preview_first_build_ms": 2084.75,
+    "warm_final_median_ms": 273.81,
+    "warm_final_sd_ms": 8.09,
+    "warm_final_speedup": 7.74,
+    "warm_preview_first_build_ms": 1967.87,
     "warm_preview_orbit_runs_ms": [
-      32.21,
-      30.8,
-      29.7,
-      30.68,
-      30.58
+      32.01,
+      32.55,
+      30.33,
+      29.87,
+      29.55
     ],
-    "warm_preview_orbit_median_ms": 30.68,
-    "warm_preview_orbit_speedup": 79.73
+    "warm_preview_orbit_median_ms": 30.33,
+    "warm_preview_orbit_sd_ms": 1.34,
+    "warm_preview_orbit_speedup_vs_cold": 69.92,
+    "warm_preview_orbit_speedup_vs_warm_final": 9.03
   }
 }

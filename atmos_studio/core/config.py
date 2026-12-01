@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from atomic_blender.viewport3d import compute_cell_parameters
+from atmos_studio.viewport3d import compute_cell_parameters
 
 JOURNAL_PRESETS: dict[str, tuple[int, int, int]] = {
     "1400×1400": (1400, 1400, 300),
@@ -18,8 +18,8 @@ JOURNAL_PRESETS: dict[str, tuple[int, int, int]] = {
     "1920×1080": (1920, 1080, 300),
     "Nature 1-Col (300 DPI)": (1051, 1051, 300),
     "Nature 2-Col (300 DPI)": (2161, 1440, 300),
-    "ACS 1-Col (600 DPI)": (2008, 2008, 600),
-    "ACS 2-Col (600 DPI)": (4205, 2400, 600),
+    "ACS 1-Col (600 DPI)": (1950, 1950, 600),
+    "ACS 2-Col (600 DPI)": (4200, 2400, 600),
 }
 
 
@@ -185,7 +185,7 @@ def build_render_cli_args(
     out_png: Path | None = None,
     save_blend: Path | None = None,
 ) -> list[str]:
-    """Translate ``GuiRenderConfig`` into arguments for ``python -m atomic_blender.cli``."""
+    """Translate ``GuiRenderConfig`` into arguments for ``python -m atmos_studio.cli``."""
     view_arg = cfg.view_file.strip() if cfg.view_mode == "file" else cfg.view_preset
     args: list[str] = [
         "render",
@@ -331,7 +331,7 @@ def inspect_structure_summary(
         return f"{p.name} | {n_atoms} atoms ({elems}) | no periodic cell"
 
     # Defer importing convert (and ASE) until reading non-JSON structure files.
-    from atomic_blender.convert import read_structure
+    from atmos_studio.convert import read_structure
 
     atoms = read_structure(p, type_map=type_map.strip() or None)
     if replicate != (1, 1, 1) and atoms.cell.rank == 3:

@@ -23,7 +23,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from atomic_blender.elements import normalize_atom_style_name, parse_atom_spec_assignments
+from atmos_studio.elements import normalize_atom_style_name, parse_atom_spec_assignments
 
 
 _SKILL_CACHE: str | None = None
@@ -51,11 +51,11 @@ class AiProviderInfo:
 
 
 def _ai_keys_file() -> Path:
-    return Path.home() / ".atomic_blender" / "ai_keys.json"
+    return Path.home() / ".atmos" / "ai_keys.json"
 
 
 def load_saved_ai_keys() -> dict[str, str]:
-    """Load user-saved free-tier API keys from ``~/.atomic_blender/ai_keys.json``."""
+    """Load user-saved free-tier API keys from ``~/.atmos/ai_keys.json``."""
     kf = _ai_keys_file()
     if not kf.is_file():
         return {}
@@ -69,7 +69,7 @@ def load_saved_ai_keys() -> dict[str, str]:
 
 
 def save_ai_key(provider_id: str, api_key: str) -> None:
-    """Persist (or remove when blank) a provider's free API key locally under ``~/.atomic_blender``."""
+    """Persist (or remove when blank) a provider's free API key locally under ``~/.atmos``."""
     pid = str(provider_id or "").strip().lower()
     if not pid:
         return
@@ -82,6 +82,10 @@ def save_ai_key(provider_id: str, api_key: str) -> None:
     kf = _ai_keys_file()
     kf.parent.mkdir(parents=True, exist_ok=True)
     kf.write_text(json.dumps(keys, indent=2), encoding="utf-8")
+    try:
+        os.chmod(kf, 0o600)
+    except OSError:
+        pass
 
 
 def _resolve_provider_api_key(provider_id: str) -> str:
@@ -207,7 +211,8 @@ def _probe_gemini_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
         return defaults
     try:
         req = urllib.request.Request(
-            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": api_key},
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -229,7 +234,6 @@ def _probe_gemini_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
             "learnlm",
             "gemini-1.",
             "gemini-2.0",
-            "gemini-2.5",
         )
         for entry in payload.get("models", []):
             if not isinstance(entry, dict):
@@ -448,12 +452,10 @@ def load_studio_agent_skill() -> str:
     candidates = [
         Path(__file__).resolve().parent.parent / "skills" / "atmos" / "SKILL.md",
         Path(__file__).resolve().parent.parent.parent / "skills" / "atmos" / "SKILL.md",
-        Path(__file__).resolve().parent.parent / "skills" / "atomic-blender" / "SKILL.md",
-        Path(__file__).resolve().parent.parent.parent / "skills" / "atomic-blender" / "SKILL.md",
     ]
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        candidates.insert(0, Path(meipass) / "atomic_blender" / "skills" / "atmos" / "SKILL.md")
+        candidates.insert(0, Path(meipass) / "atmos_studio" / "skills" / "atmos" / "SKILL.md")
     for p in candidates:
         if p.is_file():
             try:
@@ -480,24 +482,20 @@ def _strip_cli_prefix(tokens: list[str]) -> list[str]:
         "atmos-gui.exe",
         "atmosstudio",
         "atmosstudio.exe",
-        "atomic-blender",
-        "atomic-blender.exe",
-        "atomic-blender-gui",
-        "atomic-blender-gui.exe",
     ):
         return tokens[1:]
     if (
         len(tokens) >= 3
         and first.startswith("python")
         and tokens[1] == "-m"
-        and tokens[2].startswith(("atmos_studio", "atomic_blender"))
+        and tokens[2].startswith("atmos_studio")
     ):
         return tokens[3:]
     return tokens
 
 
 def translate_cli_to_actions(cmd: str | list[str]) -> list[dict[str, Any]]:
-    """Translate an ``atmos ...`` or ``atomic-blender ...`` CLI command into Studio GUI action dicts."""
+    """Translate an ``atmos ...`` CLI command into Studio GUI action dicts."""
     if isinstance(cmd, (list, tuple)):
         tokens = [str(t) for t in cmd if str(t).strip()]
     else:
@@ -515,7 +513,7 @@ def translate_cli_to_actions(cmd: str | list[str]) -> list[dict[str, Any]]:
     sub = argv[0].lower()
     rest = argv[1:]
     if sub not in ("render", "gui"):
-        if sub in ("convert", "install-skill", "install-addon", "install-desktop", "inspect"):
+        if sub in ("convert", "inspect"):
             return [{"action": "run_cli_raw", "argv": argv}]
         return []
 
@@ -884,9 +882,9 @@ def parse_ai_response(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
     if parsed_fallback is not None:
         return parsed_fallback
 
-    # Fallback: extract atmos / atomic-blender CLI commands from markdown bash blocks or bare lines
+    # Fallback: extract atmos / atmos CLI commands from markdown bash blocks or bare lines
     cli_cmds: list[str] = []
-    prefixes = ("atmos ", "atmos.exe ", "atmos-studio ", "atomic-blender ", "atomic-blender.exe ")
+    prefixes = ("atmos ", "atmos.exe ", "atmos-studio ", "atmos ", "atmos.exe ")
     for m in re.finditer(r"```(?:bash|sh|shell|powershell)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE):
         blk = m.group(1).replace("\\\n", " ").replace("\\\r\n", " ")
         for line in blk.splitlines():
@@ -956,8 +954,13 @@ def run_ai_copilot_turn(
                 ).encode("utf-8")
                 data = None
                 for attempt_idx in range(2):
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-                    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                    req = urllib.request.Request(
+                        url,
+                        data=body,
+                        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                        method="POST",
+                    )
                     try:
                         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                             data = json.loads(resp.read().decode("utf-8", errors="replace"))
