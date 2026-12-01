@@ -1,8 +1,9 @@
 include LICENSE
+include THIRD_PARTY_NOTICES.md
 include CITATION.cff
 include .zenodo.json
 include plugin.json
-recursive-include atomic_blender/styles *.json
-recursive-include atomic_blender/addon *.py
-recursive-include atomic_blender/assets *
-recursive-include atomic_blender/skills *.md *.yaml
+recursive-include atmos_studio/styles *.json
+recursive-include atmos_studio/addon *.py
+recursive-include atmos_studio/assets *
+recursive-include atmos_studio/skills *.md *.yaml

@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from atomic_blender.elements import (
+from atmos_studio.elements import (
     ALKALI_ALKALINE_METALS,
     COVALENT_RADII,
     METAL_ELEMENTS,
@@ -1093,7 +1093,13 @@ class ViewportScene:
         self.target = self.target - right * dx_angstrom + up * dy_angstrom
 
     def zoom(self, factor: float) -> None:
-        self.ortho_scale = max(0.5, min(2000.0, self.ortho_scale * factor))
+        prev_scale = float(self.ortho_scale)
+        self.ortho_scale = max(0.5, min(2000.0, prev_scale * factor))
+        if self.camera_type == "PERSP" and self.camera_location is not None and prev_scale > 1e-8:
+            _, _, back = quat_to_axes(self.quat)
+            cur_dist = max(0.5, float(np.dot(self.camera_location - self.target, back)))
+            new_dist = max(0.5, min(4000.0, cur_dist * (self.ortho_scale / prev_scale)))
+            self.camera_location = self.target + back * new_dist
 
     def pick_atom_at(
         self,
@@ -2536,21 +2542,46 @@ def find_coordination_polyhedra(
     if len(all_lig_pts) < min_verts:
         return []
 
+    cell_size = max(eff_cutoff, 0.5)
+    lig_grid: dict[tuple[int, int, int], list[int]] = defaultdict(list)
+    for li, pt in enumerate(all_lig_pts):
+        gkey = (
+            math.floor(float(pt[0]) / cell_size),
+            math.floor(float(pt[1]) / cell_size),
+            math.floor(float(pt[2]) / cell_size),
+        )
+        lig_grid[gkey].append(li)
+
     poly_col_map = poly_cfg.get("colors", {}) if isinstance(poly_cfg.get("colors"), dict) else {}
     out: list[dict[str, Any]] = []
     for i in range(n):
         sym = symbols[i]
         if sym not in poly_centers:
             continue
-        dists = np.linalg.norm(all_lig_pts - pos[i], axis=1)
-        cand_idx = np.flatnonzero((dists >= 0.4) & (dists <= eff_cutoff))
-        if len(cand_idx) < min_verts:
+        pi = pos[i]
+        gx = math.floor(float(pi[0]) / cell_size)
+        gy = math.floor(float(pi[1]) / cell_size)
+        gz = math.floor(float(pi[2]) / cell_size)
+        nbr_indices: list[int] = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    bucket = lig_grid.get((gx + dx, gy + dy, gz + dz))
+                    if bucket:
+                        nbr_indices.extend(bucket)
+        if len(nbr_indices) < min_verts:
             continue
-        order = cand_idx[np.argsort(dists[cand_idx])]
+        nbr_arr = np.asarray(nbr_indices, dtype=np.int32)
+        nbr_pts = all_lig_pts[nbr_arr]
+        dists = np.linalg.norm(nbr_pts - pi, axis=1)
+        cand_mask = np.flatnonzero((dists >= 0.4) & (dists <= eff_cutoff))
+        if len(cand_mask) < min_verts:
+            continue
+        order = cand_mask[np.argsort(dists[cand_mask])]
         uniq_pts: list[np.ndarray] = []
         seen_keys: set[tuple[int, int, int]] = set()
         for ci in order:
-            pt = all_lig_pts[ci]
+            pt = nbr_pts[ci]
             k = (int(round(float(pt[0]) * 1000)), int(round(float(pt[1]) * 1000)), int(round(float(pt[2]) * 1000)))
             if k not in seen_keys:
                 seen_keys.add(k)

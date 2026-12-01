@@ -1,4 +1,4 @@
-"""PySide6 + OpenGL GPU viewport desktop UI for Atomic Blender Studio."""
+"""PySide6 + OpenGL GPU viewport desktop UI for ATMOS Studio."""
 
 from __future__ import annotations
 
@@ -21,8 +21,8 @@ except Exception:
     HAS_PYSIDE6 = False
 
 if HAS_PYSIDE6:
-    from atomic_blender.qt_gui.gl_viewport import AtomicGLViewport
-    from atomic_blender.qt_gui.window import AtomicStudioQtWindow
+    from atmos_studio.qt_gui.gl_viewport import AtomicGLViewport
+    from atmos_studio.qt_gui.window import AtomicStudioQtWindow
 else:
     AtomicGLViewport = None  # type: ignore[assignment,misc]
     AtomicStudioQtWindow = None  # type: ignore[assignment,misc]
@@ -58,8 +58,8 @@ def launch_qt_gui(
     from PySide6.QtGui import QIcon, QSurfaceFormat
     from PySide6.QtWidgets import QApplication
 
-    from atomic_blender.cli import ensure_app_icon
-    from atomic_blender.qt_gui.theme import apply_studio_theme
+    from atmos_studio.cli import ensure_app_icon
+    from atmos_studio.qt_gui.theme import apply_studio_theme
 
     fmt = QSurfaceFormat()
     fmt.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)

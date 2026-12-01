@@ -7,9 +7,9 @@ import sys
 import time
 import unittest
 
-from atomic_blender.cli import build_parser
-from atomic_blender.core import JOURNAL_PRESETS
-from atomic_blender.qt_gui import HAS_PYSIDE6
+from atmos_studio.cli import build_parser
+from atmos_studio.core import JOURNAL_PRESETS
+from atmos_studio.qt_gui import HAS_PYSIDE6
 
 
 def _process_until(app, predicate, timeout_s: float = 5.0) -> bool:
@@ -28,14 +28,14 @@ class TestQtGui(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PySide6.QtWidgets import QApplication
-        from atomic_blender.qt_gui.theme import apply_studio_theme
+        from atmos_studio.qt_gui.theme import apply_studio_theme
 
         cls.app = QApplication.instance() or QApplication([])
         apply_studio_theme(cls.app)
 
     def test_qt_window_welcome_orbit_preview_undo_journal_and_clipping(self) -> None:
         from PySide6.QtCore import QPointF, Qt
-        from atomic_blender.qt_gui import AtomicStudioQtWindow
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
 
         repo_root = Path(__file__).resolve().parents[1]
         cu_cif = repo_root / "examples" / "fcc_cu_bulk.cif"
@@ -161,7 +161,7 @@ class TestQtGui(unittest.TestCase):
     def test_hybrid_welcome_cycles_upgrade_and_save_bg_compositing(self) -> None:
         import tempfile
         from PIL import Image
-        from atomic_blender.qt_gui.window import AtomicStudioQtWindow, N_WELCOME_FRAMES, composite_export_background
+        from atmos_studio.qt_gui.window import AtomicStudioQtWindow, N_WELCOME_FRAMES, composite_export_background
 
         # 1. Export background compositing preserves alpha on transparent, fills dark/white cleanly
         rgba = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
@@ -196,8 +196,8 @@ class TestQtGui(unittest.TestCase):
     def test_camera_presets_preserve_cell_vectors_and_fit_atoms(self) -> None:
         import json
         import numpy as np
-        from atomic_blender.cli import resolve_style_path
-        from atomic_blender.viewport3d import ViewportScene, preset_to_quat
+        from atmos_studio.cli import resolve_style_path
+        from atmos_studio.viewport3d import ViewportScene, preset_to_quat
 
         style = json.loads(resolve_style_path("default").read_text(encoding="utf-8"))
         cu_unit = {
@@ -230,8 +230,8 @@ class TestQtGui(unittest.TestCase):
     def test_atom_light_source_and_radial_glow(self) -> None:
         from PIL import Image
         import numpy as np
-        from atomic_blender.qt_gui import AtomicStudioQtWindow
-        from atomic_blender.viewport3d import render_emitter_glow_underlay
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
+        from atmos_studio.viewport3d import render_emitter_glow_underlay
 
         repo_root = Path(__file__).resolve().parents[1]
         cu_cif = repo_root / "examples" / "fcc_cu_bulk.cif"
@@ -289,8 +289,8 @@ class TestQtGui(unittest.TestCase):
 
     def test_bokeh_dof_focus_and_aperture_controls(self) -> None:
         import numpy as np
-        from atomic_blender.qt_gui import AtomicStudioQtWindow
-        from atomic_blender.viewport3d import quat_to_axes
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
+        from atmos_studio.viewport3d import quat_to_axes
 
         repo_root = Path(__file__).resolve().parents[1]
         cu_cif = repo_root / "examples" / "fcc_cu_bulk.cif"
@@ -365,7 +365,7 @@ class TestQtGui(unittest.TestCase):
     def test_zero_hwnd_recreation_and_lazy_sprites_on_structure_load(self) -> None:
         from PIL import Image
         from PySide6.QtCore import QEvent, QObject
-        from atomic_blender.qt_gui import AtomicStudioQtWindow
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
 
         repo_root = Path(__file__).resolve().parents[1]
         cu_cif = repo_root / "examples" / "fcc_cu_bulk.cif"
@@ -435,7 +435,7 @@ class TestQtGui(unittest.TestCase):
         import tempfile
         from PySide6.QtCore import QMimeData, QPointF, QUrl, Qt
         from PySide6.QtGui import QDropEvent
-        from atomic_blender.qt_gui import AtomicStudioQtWindow
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
 
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
@@ -520,7 +520,7 @@ class TestQtGui(unittest.TestCase):
     def test_ai_tab_chat_live_control_and_single_step_undo(self) -> None:
         import tempfile
         from unittest import mock
-        from atomic_blender.qt_gui import AtomicStudioQtWindow
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
 
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
@@ -589,7 +589,7 @@ class TestQtGui(unittest.TestCase):
                     {"action": "set_camera", "zoom": 1.5, "center_elements": ["Mn"]},
                 ]
                 with mock.patch(
-                    "atomic_blender.qt_gui.window.run_ai_copilot_turn",
+                    "atmos_studio.qt_gui.window.run_ai_copilot_turn",
                     return_value=("Applied Li_4h color, MnO6 polyhedra, glow, and Bokeh.", mock_actions, ""),
                 ):
                     win.entry_ai_prompt.setText("Style crystal with Mn glow and white background")
@@ -627,7 +627,7 @@ class TestQtGui(unittest.TestCase):
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication
-        from atomic_blender.qt_gui import AtomicStudioQtWindow
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
 
         win = AtomicStudioQtWindow(
             prompt_missing_blender=False,
@@ -712,7 +712,7 @@ class TestQtGui(unittest.TestCase):
     def test_water_box_vdw_vs_ball_and_stick_and_explicit_style_radii(self) -> None:
         import json
         import tempfile
-        from atomic_blender.qt_gui import AtomicStudioQtWindow
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
 
         win = AtomicStudioQtWindow(
             prompt_missing_blender=False,
@@ -792,7 +792,7 @@ class TestQtGui(unittest.TestCase):
             self.app.processEvents()
 
     def test_in_app_agent_executes_unified_cli_and_style_json(self) -> None:
-        from atomic_blender.qt_gui import AtomicStudioQtWindow
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
 
         win = AtomicStudioQtWindow(
             prompt_missing_blender=False,
@@ -810,7 +810,7 @@ class TestQtGui(unittest.TestCase):
             applied = win.apply_ai_actions([
                 {
                     "action": "cli",
-                    "cmd": "atomic-blender render --radius-scale 1.2 --zoom 1.5 --focus-element O --dof-blur 0.7 --light-element O --light-halo 1.2",
+                    "cmd": "atmos render --radius-scale 1.2 --zoom 1.5 --focus-element O --dof-blur 0.7 --light-element O --light-halo 1.2",
                 },
                 {
                     "action": "apply_style_json",
@@ -834,7 +834,7 @@ class TestQtGui(unittest.TestCase):
             self.app.processEvents()
 
     def test_per_atom_appearance_custom_models_and_refresh_icon(self) -> None:
-        from atomic_blender.qt_gui import AtomicStudioQtWindow
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
 
         win = AtomicStudioQtWindow(
             prompt_missing_blender=False,

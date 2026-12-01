@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 polar2251
+Copyright (c) 2026 Huiyeol Lee and Joonhee Kang
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,3 +19,16 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+Licensing Scope for Blender Integration:
+
+The standalone ATMOS desktop studio, CLI orchestrator, OpenGL viewport, and
+file converters communicate with user-installed Blender exclusively via
+external subprocess execution and neutral JSON IPC files and are licensed
+under the MIT License above. Modules that execute inside Blender's Python
+interpreter via `import bpy` (`atmos_studio/scene_builder.py` and
+`addon/atmos_studio/__init__.py`) are dual-licensed under `MIT OR
+GPL-3.0-or-later`; when loaded into or redistributed as a Blender add-on,
+combined-work distribution is governed by GNU GPL-3.0-or-later. See
+`THIRD_PARTY_NOTICES.md` for runtime dependency notices.

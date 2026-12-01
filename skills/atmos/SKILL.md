@@ -10,7 +10,7 @@ description: >-
 
 # ATMOS — Unified CLI & Studio Agent Skill
 
-`atmos` (`atmos-studio`, legacy alias `atomic-blender`) combines **ASE** (universal structure parsing, supercell replication, periodic wrapping) with **Blender Cycles** (`AgX` tone mapping, GPU/OptiX acceleration, coordination polyhedra, emissive glow halos, Bokeh DOF) and a **60fps PySide6 + OpenGL 3.3** interactive desktop studio.
+`atmos` (`atmos-studio`) combines **ASE** (universal structure parsing, supercell replication, periodic wrapping) with **Blender Cycles** (`AgX` tone mapping, GPU/OptiX acceleration, coordination polyhedra, atom emitters with radial glow halos, Bokeh DOF) and a **60 Hz-targeted PySide6 + OpenGL 3.3** interactive desktop studio.
 
 **One CLI powers both worlds**: external terminal agents and the embedded Studio `Agent` tab both express scene operations with `atmos` commands and `.style.json` / `.view.json` schemas.
 
@@ -25,7 +25,7 @@ Inspects `.cif`, `POSCAR`/`CONTCAR`/`.vasp`, `.xyz`/`.extxyz`, LAMMPS `.data`, o
 | Flag | Values / Notes |
 |---|---|
 | `--style` | Built-in (`default`, `studio`, `matte`, `ball_and_stick`) or path to custom `.style.json`. |
-| `--atom-style` | `vdw` (physical Bondi/ASE Van der Waals space-filling, `bonds=none`), `ball-and-stick` (`table` bonds), `licorice` (`0.45x` + `table` bonds). |
+| `--atom-style` | `vdw` (Bondi/Mantina/Alvarez Van der Waals space-filling, `bonds=none`), `ball-and-stick` (`table` bonds), `licorice` (`0.45x` + `table` bonds). |
 | `--texture` | Surface finish: `studio`, `chalk`, `flat`, `metallic`, `glossy`. |
 | `--atom-color SPEC [...]` | Override per-element or per-atom colors, e.g. `Pt=#D0D0E0 0,1=#FF5500` or `0-3=#AABBCC`. |
 | `--atom-material SPEC [...]` | Override per-element or per-atom finish (`studio\|chalk\|flat\|metallic\|glossy`), e.g. `C=glossy 0=chalk`. |

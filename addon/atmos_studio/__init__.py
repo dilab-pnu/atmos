@@ -1,15 +1,16 @@
-"""Atomic Blender Studio — Interactive N-panel Blender addon.
+# SPDX-License-Identifier: MIT OR GPL-3.0-or-later
+"""ATMOS — Interactive N-panel add-on for Blender.
 
-Uses unique module/operator identifiers (``atomic_blender_studio`` / ``atomic_studio.*``)
-to avoid any collision with Blender's built-in ``io_mesh_atomic`` ("Atomic Blender (PDB/XYZ)").
+Uses unique module/operator identifiers (``atmos_studio`` / ``atmos_studio.*``)
+to avoid any collision with Blender's built-in ``io_mesh_atomic`` add-on.
 """
 
 from __future__ import annotations
 
 bl_info = {
-    "name": "ATMOS — Atomic Modeling Studio (Publication Renderer)",
-    "author": "polar2251",
-    "version": (0, 2, 0),
+    "name": "ATMOS — Atomic Modeling Studio (for Blender)",
+    "author": "Huiyeol Lee, Joonhee Kang",
+    "version": (0, 1, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > Atomic Studio",
     "description": "Load styled atomic structures, adjust representations, frame interactively, and render.",
@@ -51,10 +52,10 @@ def _import_scene_builder():
     if repo_root and repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     repo_candidate = _ADDON_DIR.parent.parent
-    if (repo_candidate / "atomic_blender" / "scene_builder.py").is_file():
+    if (repo_candidate / "atmos_studio" / "scene_builder.py").is_file():
         if str(repo_candidate) not in sys.path:
             sys.path.insert(0, str(repo_candidate))
-    from atomic_blender import scene_builder
+    from atmos_studio import scene_builder
     return scene_builder
 
 
@@ -67,10 +68,10 @@ def _import_elements():
     if repo_root and repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     repo_candidate = _ADDON_DIR.parent.parent
-    if (repo_candidate / "atomic_blender" / "elements.py").is_file():
+    if (repo_candidate / "atmos_studio" / "elements.py").is_file():
         if str(repo_candidate) not in sys.path:
             sys.path.insert(0, str(repo_candidate))
-    from atomic_blender import elements
+    from atmos_studio import elements
     return elements
 
 
@@ -83,14 +84,14 @@ def _resolve_style_file(style_preset: str, custom_path: str) -> Path | None:
     candidates = [
         _ADDON_DIR / "styles" / fname,
         _ADDON_DIR.parent.parent / "styles" / fname,
-        _ADDON_DIR.parent.parent / "atomic_blender" / "styles" / fname,
+        _ADDON_DIR.parent.parent / "atmos_studio" / "styles" / fname,
     ]
     cfg = _load_addon_config()
     repo_root = cfg.get("repo_root")
     if repo_root:
         candidates.extend([
             Path(repo_root) / "styles" / fname,
-            Path(repo_root) / "atomic_blender" / "styles" / fname,
+            Path(repo_root) / "atmos_studio" / "styles" / fname,
         ])
     for path in candidates:
         if path.is_file():
@@ -226,12 +227,12 @@ def _load_structure_any(
 
     cfg = _load_addon_config()
     repo_root = cfg.get("repo_root") or str(_ADDON_DIR.parent.parent)
-    with tempfile.TemporaryDirectory(prefix="atomic_studio_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="atmos_studio_") as tmpdir:
         out_json = Path(tmpdir) / "structure.json"
         cmd = [
             python_exe or "python",
             "-m",
-            "atomic_blender.convert",
+            "atmos_studio.convert",
             str(filepath),
             "-o",
             str(out_json),
@@ -262,7 +263,7 @@ def _store_scene_metadata(
     framing_data: dict[str, Any],
 ) -> None:
     """Persist structure JSON and framing bounds on the scene for style/preset updates."""
-    scene["atomic_studio_structure"] = json.dumps(structure)
+    scene["atmos_studio_structure"] = json.dumps(structure)
     payload = {
         "target": [float(v) for v in framing_data["target"]],
         "pts_frame": [[float(v) for v in p] for p in framing_data["pts_frame"]],
@@ -272,7 +273,7 @@ def _store_scene_metadata(
             else None
         ),
     }
-    scene["atomic_studio_framing"] = json.dumps(payload)
+    scene["atmos_studio_framing"] = json.dumps(payload)
 
     cell = structure.get("cell", [[0, 0, 0], [0, 0, 0], [0, 0, 0]])
     lengths = [Vector(v).length for v in cell]
@@ -282,11 +283,11 @@ def _store_scene_metadata(
         cell_str = f"{lengths[0]:.1f}×{lengths[1]:.1f}×{lengths[2]:.1f} Å"
     else:
         cell_str = "no cell"
-    scene["atomic_studio_summary"] = f"{n_atoms} atoms | {n_bonds} bonds | {cell_str}"
+    scene["atmos_studio_summary"] = f"{n_atoms} atoms | {n_bonds} bonds | {cell_str}"
 
 
 def _load_framing_metadata(scene: bpy.types.Scene) -> dict[str, Any] | None:
-    raw = scene.get("atomic_studio_framing")
+    raw = scene.get("atmos_studio_framing")
     if not raw:
         return None
     data = json.loads(raw)
@@ -304,7 +305,7 @@ def _build_from_props(
     preserve_camera: bool = False,
 ) -> dict[str, Any]:
     scene = context.scene
-    props = scene.atomic_studio
+    props = scene.atmos_studio
     sb = _import_scene_builder()
 
     saved_cam = None
@@ -363,7 +364,7 @@ class AtomicStudioProperties(PropertyGroup):
     style_preset: EnumProperty(
         name="Style",
         items=[
-            ("default", "Default (KANG-D3)", "Original flat Principled BSDF publication style"),
+            ("default", "Default (Publication)", "Original flat Principled BSDF publication style"),
             ("studio", "Studio (SSS + AO + Rim)", "Subsurface scattering, AO contact shadows, metallic slabs, bicolor bonds"),
             ("matte", "Matte Clay (AO)", "Soft illustrative clay finish with strong AO and even ambient lighting"),
             ("ball_and_stick", "Ball & Stick", "Compact sphere radii with auto covalent bicolor bonds"),
@@ -468,13 +469,13 @@ class AtomicStudioProperties(PropertyGroup):
 
 
 class ATOMIC_STUDIO_OT_load_structure(Operator):
-    bl_idname = "atomic_studio.load_structure"
+    bl_idname = "atmos_studio.load_structure"
     bl_label = "Load Structure"
     bl_description = "Load atomic structure with the selected style and representation"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        props = context.scene.atomic_studio
+        props = context.scene.atmos_studio
         struct_path = Path(bpy.path.abspath(props.structure_path))
         if not struct_path.is_file():
             self.report({"ERROR"}, f"Structure file not found: {struct_path}")
@@ -504,15 +505,15 @@ class ATOMIC_STUDIO_OT_load_structure(Operator):
 
 
 class ATOMIC_STUDIO_OT_update_style(Operator):
-    bl_idname = "atomic_studio.update_style"
+    bl_idname = "atmos_studio.update_style"
     bl_label = "Update Style / Representation"
     bl_description = "Rebuild loaded structure with the selected style, atom scale, bonds, and cell settings while keeping current camera"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         scene = context.scene
-        props = scene.atomic_studio
-        raw_struct = scene.get("atomic_studio_structure")
+        props = scene.atmos_studio
+        raw_struct = scene.get("atmos_studio_structure")
         if not raw_struct:
             self.report({"ERROR"}, "Load a structure first before updating style.")
             return {"CANCELLED"}
@@ -530,14 +531,14 @@ class ATOMIC_STUDIO_OT_update_style(Operator):
 
 
 class ATOMIC_STUDIO_OT_apply_preset(Operator):
-    bl_idname = "atomic_studio.apply_preset"
+    bl_idname = "atmos_studio.apply_preset"
     bl_label = "Apply Preset"
     bl_description = "Snap scene camera to the chosen view preset"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         scene = context.scene
-        props = scene.atomic_studio
+        props = scene.atmos_studio
         cam = scene.camera
         if cam is None:
             self.report({"ERROR"}, "No active camera in scene.")
@@ -556,7 +557,7 @@ class ATOMIC_STUDIO_OT_apply_preset(Operator):
 
 
 class ATOMIC_STUDIO_OT_quick_preset(Operator):
-    bl_idname = "atomic_studio.quick_preset"
+    bl_idname = "atmos_studio.quick_preset"
     bl_label = "Quick View Preset"
     bl_description = "Immediately snap camera to this preset"
     bl_options = {"REGISTER", "UNDO"}
@@ -564,12 +565,12 @@ class ATOMIC_STUDIO_OT_quick_preset(Operator):
     preset_name: StringProperty(default="iso")
 
     def execute(self, context):
-        context.scene.atomic_studio.preset = self.preset_name
-        return bpy.ops.atomic_studio.apply_preset()
+        context.scene.atmos_studio.preset = self.preset_name
+        return bpy.ops.atmos_studio.apply_preset()
 
 
 class ATOMIC_STUDIO_OT_set_resolution(Operator):
-    bl_idname = "atomic_studio.set_resolution"
+    bl_idname = "atmos_studio.set_resolution"
     bl_label = "Set Resolution"
     bl_description = "Set render width and height"
 
@@ -577,7 +578,7 @@ class ATOMIC_STUDIO_OT_set_resolution(Operator):
     height: IntProperty(default=1400)
 
     def execute(self, context):
-        props = context.scene.atomic_studio
+        props = context.scene.atmos_studio
         props.res_x = int(self.width)
         props.res_y = int(self.height)
         context.scene.render.resolution_x = int(self.width)
@@ -586,7 +587,7 @@ class ATOMIC_STUDIO_OT_set_resolution(Operator):
 
 
 class ATOMIC_STUDIO_OT_camera_to_view(Operator):
-    bl_idname = "atomic_studio.camera_to_view"
+    bl_idname = "atmos_studio.camera_to_view"
     bl_label = "Camera to Current View"
     bl_description = "Align active camera (direction, position, and ortho zoom) to the current 3D Viewport"
     bl_options = {"REGISTER", "UNDO"}
@@ -624,13 +625,13 @@ class ATOMIC_STUDIO_OT_camera_to_view(Operator):
 
 
 class ATOMIC_STUDIO_OT_save_view(Operator):
-    bl_idname = "atomic_studio.save_view"
+    bl_idname = "atmos_studio.save_view"
     bl_label = "Save View"
     bl_description = "Save active camera state and resolution to view.json for headless CLI reuse"
 
     def execute(self, context):
         scene = context.scene
-        props = scene.atomic_studio
+        props = scene.atmos_studio
         cam = scene.camera
         if cam is None:
             self.report({"ERROR"}, "No active camera in scene.")
@@ -646,14 +647,14 @@ class ATOMIC_STUDIO_OT_save_view(Operator):
 
 
 class ATOMIC_STUDIO_OT_load_view(Operator):
-    bl_idname = "atomic_studio.load_view"
+    bl_idname = "atmos_studio.load_view"
     bl_label = "Load View"
     bl_description = "Apply a saved view.json to the active camera"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         scene = context.scene
-        props = scene.atomic_studio
+        props = scene.atmos_studio
         cam = scene.camera
         if cam is None:
             self.report({"ERROR"}, "No active camera in scene.")
@@ -673,13 +674,13 @@ class ATOMIC_STUDIO_OT_load_view(Operator):
 
 
 class ATOMIC_STUDIO_OT_render(Operator):
-    bl_idname = "atomic_studio.render"
+    bl_idname = "atmos_studio.render"
     bl_label = "Render"
     bl_description = "Render the current camera view to PNG"
 
     def execute(self, context):
         scene = context.scene
-        props = scene.atomic_studio
+        props = scene.atmos_studio
         if scene.camera is None:
             self.report({"ERROR"}, "No active camera in scene.")
             return {"CANCELLED"}
@@ -696,7 +697,7 @@ class ATOMIC_STUDIO_OT_render(Operator):
 
 
 class ATOMIC_STUDIO_PT_panel(Panel):
-    bl_label = "Atomic Blender Studio"
+    bl_label = "ATMOS Studio"
     bl_idname = "ATOMIC_STUDIO_PT_panel"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -705,9 +706,9 @@ class ATOMIC_STUDIO_PT_panel(Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        props = scene.atomic_studio
+        props = scene.atmos_studio
 
-        summary = scene.get("atomic_studio_summary")
+        summary = scene.get("atmos_studio_summary")
         if summary:
             badge = layout.box()
             badge.label(text=str(summary), icon="INFO")
@@ -726,7 +727,7 @@ class ATOMIC_STUDIO_PT_panel(Panel):
             row_z = box_in.row(align=True)
             row_z.prop(props, "crop_z_bot")
             row_z.prop(props, "crop_z_top")
-        box_in.operator("atomic_studio.load_structure", icon="FILE_REFRESH")
+        box_in.operator("atmos_studio.load_structure", icon="FILE_REFRESH")
 
         # 2. Style & Representation
         box_st = layout.box()
@@ -738,23 +739,23 @@ class ATOMIC_STUDIO_PT_panel(Panel):
         box_st.prop(props, "bonds_mode")
         box_st.prop(props, "bond_color")
         box_st.prop(props, "show_cell")
-        if scene.get("atomic_studio_structure"):
-            box_st.operator("atomic_studio.update_style", icon="MATERIAL")
+        if scene.get("atmos_studio_structure"):
+            box_st.operator("atmos_studio.update_style", icon="MATERIAL")
 
         # 3. View & Framing
         box_cam = layout.box()
         box_cam.label(text="View & Framing", icon="CAMERA_DATA")
         row_q = box_cam.row(align=True)
         for label, pname in (("Iso", "iso"), ("Side", "side-oblique"), ("a", "a"), ("b", "b"), ("c", "c")):
-            op = row_q.operator("atomic_studio.quick_preset", text=label)
+            op = row_q.operator("atmos_studio.quick_preset", text=label)
             op.preset_name = pname
-        box_cam.operator("atomic_studio.camera_to_view", icon="OUTLINER_OB_CAMERA")
+        box_cam.operator("atmos_studio.camera_to_view", icon="OUTLINER_OB_CAMERA")
         if context.space_data and context.space_data.type == "VIEW_3D":
             box_cam.prop(context.space_data, "lock_camera", text="Lock Camera to View")
         box_cam.prop(props, "view_json_path")
         row_v = box_cam.row(align=True)
-        row_v.operator("atomic_studio.save_view", icon="FILE_TICK")
-        row_v.operator("atomic_studio.load_view", icon="FILE_FOLDER")
+        row_v.operator("atmos_studio.save_view", icon="FILE_TICK")
+        row_v.operator("atmos_studio.load_view", icon="FILE_FOLDER")
 
         # 4. Render
         box_ren = layout.box()
@@ -764,16 +765,16 @@ class ATOMIC_STUDIO_PT_panel(Panel):
         row_r.prop(props, "res_y")
         row_rp = box_ren.row(align=True)
         for label, rw, rh in (("700²", 700, 700), ("1400²", 1400, 1400), ("Slab", 1400, 1200)):
-            op = row_rp.operator("atomic_studio.set_resolution", text=label)
+            op = row_rp.operator("atmos_studio.set_resolution", text=label)
             op.width = rw
             op.height = rh
         box_ren.prop(props, "samples")
         box_ren.prop(props, "render_out_path")
-        box_ren.operator("atomic_studio.render", icon="RENDER_STILL")
+        box_ren.operator("atmos_studio.render", icon="RENDER_STILL")
 
 
 class ATOMIC_STUDIO_OT_drop_file(Operator):
-    bl_idname = "atomic_studio.drop_file"
+    bl_idname = "atmos_studio.drop_file"
     bl_label = "Drop Atomic Structure / View / Style"
     bl_description = "Load a structure, view.json, or style.json dropped into the 3D Viewport"
     bl_options = {"REGISTER", "UNDO"}
@@ -788,21 +789,21 @@ class ATOMIC_STUDIO_OT_drop_file(Operator):
 
         elems = _import_elements()
         kind = elems.classify_dropped_file(path)
-        props = context.scene.atomic_studio
+        props = context.scene.atmos_studio
 
         if kind == "view":
             props.view_json_path = str(path)
-            return bpy.ops.atomic_studio.load_view()
+            return bpy.ops.atmos_studio.load_view()
         if kind == "style":
             props.style_preset = "CUSTOM"
             props.style_path = str(path)
-            if context.scene.get("atomic_studio_structure"):
-                return bpy.ops.atomic_studio.update_style()
+            if context.scene.get("atmos_studio_structure"):
+                return bpy.ops.atmos_studio.update_style()
             self.report({"INFO"}, f"Selected custom style: {path.name}")
             return {"FINISHED"}
 
         props.structure_path = str(path)
-        return bpy.ops.atomic_studio.load_structure()
+        return bpy.ops.atmos_studio.load_structure()
 
 
 _CLASSES: tuple[type, ...] = (
@@ -824,8 +825,8 @@ if hasattr(bpy.types, "FileHandler"):
 
     class ATOMIC_STUDIO_FH_drop(bpy.types.FileHandler):
         bl_idname = "ATOMIC_STUDIO_FH_drop"
-        bl_label = "Atomic Blender Studio Drop Handler"
-        bl_import_operator = "atomic_studio.drop_file"
+        bl_label = "ATMOS Drop Handler"
+        bl_import_operator = "atmos_studio.drop_file"
         bl_file_extensions = ".cif;.vasp;.poscar;.contcar;.xyz;.extxyz;.data;.lmp;.json"
 
         @classmethod
@@ -838,12 +839,12 @@ if hasattr(bpy.types, "FileHandler"):
 def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
-    bpy.types.Scene.atomic_studio = bpy.props.PointerProperty(type=AtomicStudioProperties)
+    bpy.types.Scene.atmos_studio = bpy.props.PointerProperty(type=AtomicStudioProperties)
 
 
 def unregister():
-    if hasattr(bpy.types.Scene, "atomic_studio"):
-        del bpy.types.Scene.atomic_studio
+    if hasattr(bpy.types.Scene, "atmos_studio"):
+        del bpy.types.Scene.atmos_studio
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
 

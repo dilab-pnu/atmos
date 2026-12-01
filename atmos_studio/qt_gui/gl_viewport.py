@@ -21,8 +21,8 @@ from PySide6.QtGui import (
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QWidget
 
-from atomic_blender.core import compute_selection_measurement
-from atomic_blender.viewport3d import (
+from atmos_studio.core import compute_selection_measurement
+from atmos_studio.viewport3d import (
     ViewportScene,
     atom_label,
     choose_scale_bar_angstrom,

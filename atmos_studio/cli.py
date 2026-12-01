@@ -1,7 +1,1893 @@
-"""CLI entry wrapper delegating to ``atomic_blender.cli``."""
+"""Headless CLI for atmos."""
 
-from atomic_blender.cli import *  # noqa: F401, F403
-from atomic_blender.cli import main
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import glob
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import zipfile
+from pathlib import Path
+
+BLENDER_DOWNLOAD_URL = "https://www.blender.org/download/"
+
+
+def package_dir() -> Path:
+    """Return the installed or PyInstaller-bundled ``atmos_studio`` package directory."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(getattr(sys, "_MEIPASS")) / "atmos_studio"
+        if bundled.is_dir():
+            return bundled.resolve()
+    return Path(__file__).resolve().parent
+
+
+def package_root() -> Path:
+    """Return parent directory of the ``atmos_studio`` package (repo root or site-packages)."""
+    return package_dir().parent
+
+
+def _subprocess_no_window_kwargs() -> dict[str, int]:
+    """Hide console windows on Windows when invoked from a GUI process."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return {"creationflags": flags} if flags else {}
+
+
+def _style_search_dirs() -> list[Path]:
+    """Return candidate directories containing style JSON files (packaged first, then repo)."""
+    candidates = [
+        package_dir() / "styles",
+        package_root() / "styles",
+    ]
+    seen: set[Path] = set()
+    dirs: list[Path] = []
+    for d in candidates:
+        resolved = d.resolve()
+        if resolved not in seen and d.is_dir():
+            seen.add(resolved)
+            dirs.append(d)
+    return dirs
+
+
+def _collect_style_files() -> dict[str, Path]:
+    """Map style stem name -> path across packaged and repo style directories."""
+    styles: dict[str, Path] = {}
+    for d in _style_search_dirs():
+        for p in sorted(d.glob("*.json")):
+            styles.setdefault(p.stem, p.resolve())
+    return styles
+
+
+def resolve_style_path(style_arg: str) -> Path:
+    """Resolve a style name (e.g. ``default``) or explicit ``.json`` path."""
+    candidate = Path(style_arg)
+    if candidate.is_file():
+        return candidate.resolve()
+    for d in _style_search_dirs():
+        for path in (d / f"{style_arg}.json", d / style_arg):
+            if path.is_file():
+                return path.resolve()
+    raise FileNotFoundError(f"Style not found: {style_arg!r}")
+
+
+def _candidate_blender_paths() -> list[Path]:
+    """Return OS-specific standard Blender installation paths (newest version first)."""
+    candidates: list[Path] = []
+    if sys.platform.startswith("win") or os.name == "nt":
+        patterns = [
+            r"C:\Program Files\Blender Foundation\Blender*\blender.exe",
+        ]
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            patterns.append(os.path.join(local_app, "Programs", "Blender Foundation", "Blender*", "blender.exe"))
+        for pat in patterns:
+            for match in sorted(glob.glob(pat), reverse=True):
+                candidates.append(Path(match))
+    elif sys.platform == "darwin":
+        for pat in (
+            "/Applications/Blender*.app/Contents/MacOS/Blender",
+            str(Path.home() / "Applications/Blender*.app/Contents/MacOS/Blender"),
+        ):
+            for match in sorted(glob.glob(pat), reverse=True):
+                candidates.append(Path(match))
+        candidates.extend([
+            Path("/Applications/Blender.app/Contents/MacOS/Blender"),
+            Path.home() / "Applications/Blender.app/Contents/MacOS/Blender",
+            Path("/opt/homebrew/bin/blender"),
+            Path("/usr/local/bin/blender"),
+        ])
+    else:
+        candidates.extend([
+            Path("/usr/bin/blender"),
+            Path("/usr/local/bin/blender"),
+            Path("/snap/bin/blender"),
+        ])
+        for match in sorted(glob.glob("/opt/blender*/blender"), reverse=True):
+            candidates.append(Path(match))
+    return candidates
+
+
+def find_blender_executable(explicit: str | None = None) -> Path:
+    """Locate the Blender executable from CLI flag, env var, PATH, or OS install paths."""
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return p
+        found = shutil.which(explicit)
+        if found:
+            return Path(found)
+        raise FileNotFoundError(f"Blender executable not found: {explicit}")
+
+    env_exe = os.environ.get("BLENDER_EXE", "").strip()
+    if env_exe:
+        p = Path(env_exe)
+        if p.is_file():
+            return p
+        found = shutil.which(env_exe)
+        if found:
+            return Path(found)
+
+    found = shutil.which("blender")
+    if found:
+        return Path(found)
+
+    for candidate in _candidate_blender_paths():
+        if candidate.is_file():
+            return candidate
+
+    raise FileNotFoundError(
+        "Could not locate Blender executable. "
+        f"Install Blender from {BLENDER_DOWNLOAD_URL}, pass --blender <path>, add blender to PATH, or set BLENDER_EXE."
+    )
+
+
+def _find_addon_init() -> Path:
+    """Locate the ``atmos_studio/__init__.py`` template from package or repo."""
+    candidates = [
+        package_dir() / "addon" / "atmos_studio" / "__init__.py",
+        package_root() / "addon" / "atmos_studio" / "__init__.py",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError("Could not locate bundled atmos_studio/__init__.py.")
+
+
+def _parse_crop_z_opt(val: str | None) -> tuple[float, float] | None:
+    if not val or val.lower() == "none":
+        return None
+    if val.lower() == "auto":
+        return (2.0, 4.0)
+    parts = [float(x.strip()) for x in val.split(",")]
+    if len(parts) == 1:
+        return (parts[0], parts[0])
+    if len(parts) == 2:
+        return (parts[0], parts[1])
+    raise ValueError(f"Invalid --crop-z value: {val!r}")
+
+
+def _postprocess_rendered_png(
+    out_png: Path,
+    payload: dict[str, Any],
+    style_dict: dict[str, Any],
+    args: argparse.Namespace,
+) -> None:
+    """Apply emitter optical halos and background compositing after a CLI Blender render."""
+    if not out_png.is_file():
+        return
+    eff_bg = str(getattr(args, "background", None) or (style_dict.get("render", {}) or {}).get("background", "transparent") or "transparent").strip()
+
+    from atmos_studio.viewport3d import ViewportScene, preset_to_quat, render_emitter_glow_underlay
+
+    vp = ViewportScene.from_neutral_dict(
+        payload,
+        style=style_dict,
+        radius_scale=float(getattr(args, "radius_scale", 1.0)),
+        bonds_mode=getattr(args, "bonds", None),
+        bond_color=getattr(args, "bond_color", None),
+        show_cell=not bool(getattr(args, "no_cell", False)),
+    )
+    has_halos = any(float(lc.get("halo", 0.0)) > 0.01 for lc in vp.light_sources)
+    if not has_halos and eff_bg.lower() == "transparent":
+        return
+
+    from PIL import Image
+    from atmos_studio.core.config import composite_rgba_background
+
+    with Image.open(out_png) as im_in:
+        dpi_meta = im_in.info.get("dpi")
+        img = im_in.convert("RGBA")
+
+    if has_halos:
+        res_x, res_y = img.size
+        aspect = res_x / max(1, res_y)
+        crop_z = _parse_crop_z_opt(getattr(args, "crop_z", None))
+        view_raw = str(getattr(args, "view", "iso"))
+        vp_path = Path(view_raw)
+        if vp_path.is_file():
+            vd = json.loads(vp_path.read_text(encoding="utf-8"))
+            vp.apply_view_dict(vd, aspect=aspect, crop_z=crop_z, fit_override=bool(getattr(args, "fit_view", False)))
+        else:
+            q = preset_to_quat(view_raw, vp.cell_vecs if vp.has_cell else None)
+            vp.fit_camera(quat=q, aspect=aspect, crop_z=crop_z)
+        img = render_emitter_glow_underlay(img, vp, res_x, res_y)
+
+    if eff_bg.lower() != "transparent":
+        img = composite_rgba_background(img, eff_bg)
+
+    save_kwargs: dict[str, Any] = {"format": "PNG"}
+    if dpi_meta is not None:
+        save_kwargs["dpi"] = dpi_meta
+    img.save(out_png, **save_kwargs)
+
+
+def cmd_render(args: argparse.Namespace) -> int:
+    style_path = resolve_style_path(args.style)
+    style_dict = copy.deepcopy(json.loads(style_path.read_text(encoding="utf-8")))
+    blender_exe = find_blender_executable(args.blender)
+    scene_script = package_dir() / "scene_builder.py"
+
+    with tempfile.TemporaryDirectory(prefix="atmos_studio_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        is_plain_json = (
+            args.input.suffix.lower() == ".json"
+            and tuple(args.replicate) == (1, 1, 1)
+            and not args.no_wrap
+            and not args.format
+        )
+        if is_plain_json:
+            neutral_json = args.input.resolve()
+            payload = dict(json.loads(neutral_json.read_text(encoding="utf-8")))
+        else:
+            from atmos_studio.convert import convert_file
+
+            neutral_json = tmp_path / "structure.json"
+            payload = dict(
+                convert_file(
+                    input_path=args.input,
+                    output_json=neutral_json,
+                    fmt=args.format,
+                    type_map=args.type_map,
+                    lammps_style=args.lammps_style,
+                    replicate=tuple(args.replicate),
+                    wrap=not args.no_wrap,
+                    index=int(args.index) if args.index.lstrip("-").isdigit() else args.index,
+                )
+            )
+
+        eff_style_path = style_path
+        style_dirty = False
+        eff_radius_scale = float(args.radius_scale)
+        eff_bonds = args.bonds
+
+        atom_style = getattr(args, "atom_style", None)
+        if atom_style == "vdw":
+            style_dict.setdefault("elements", {})["radius_mode"] = "vdw"
+            style_dirty = True
+            if eff_bonds is None:
+                eff_bonds = "none"
+        elif atom_style == "ball-and-stick":
+            elems_cfg = style_dict.get("elements")
+            if isinstance(elems_cfg, dict) and "radius_mode" in elems_cfg:
+                elems_cfg.pop("radius_mode", None)
+                style_dirty = True
+            if eff_bonds is None:
+                eff_bonds = "table"
+        elif atom_style == "licorice":
+            elems_cfg = style_dict.get("elements")
+            if isinstance(elems_cfg, dict) and "radius_mode" in elems_cfg:
+                elems_cfg.pop("radius_mode", None)
+                style_dirty = True
+            eff_radius_scale *= 0.45
+            if eff_bonds is None:
+                eff_bonds = "table"
+
+        tex_name = getattr(args, "texture", None)
+        if tex_name:
+            from atmos_studio.core.config import MATERIAL_FINISH_PRESETS
+
+            fin_overrides = MATERIAL_FINISH_PRESETS.get(str(tex_name).lower())
+            if fin_overrides:
+                mat = style_dict.setdefault("material", {})
+                mat.update(fin_overrides)
+                for sub_key in ("metal", "nonmetal"):
+                    if isinstance(mat.get(sub_key), dict):
+                        for k_fin, v_fin in fin_overrides.items():
+                            if k_fin != "ao_factor":
+                                mat[sub_key][k_fin] = v_fin
+                style_dirty = True
+
+        payload_dirty = False
+        atom_color_specs = getattr(args, "atom_color", None)
+        atom_mat_specs = getattr(args, "atom_material", None)
+        atom_style_specs = getattr(args, "atom_style_override", None)
+        if atom_color_specs or atom_mat_specs or atom_style_specs:
+            from atmos_studio.elements import (
+                normalize_atom_style_name,
+                parse_atom_spec_assignments,
+            )
+
+            syms = list(payload.get("symbols", []))
+            n_at = len(syms)
+            if atom_color_specs:
+                by_el, by_idx = parse_atom_spec_assignments(atom_color_specs, num_atoms=n_at)
+                if by_el:
+                    elem_cols = style_dict.setdefault("elements", {}).setdefault("colors", {})
+                    elem_cols.update(by_el)
+                    style_dirty = True
+                if by_idx:
+                    cur_ac = list(payload.get("atom_colors") or [""] * n_at)
+                    if len(cur_ac) != n_at:
+                        cur_ac = [""] * n_at
+                    for idx_k, val_c in by_idx.items():
+                        cur_ac[idx_k] = val_c
+                    payload["atom_colors"] = cur_ac
+                    payload_dirty = True
+            if atom_mat_specs:
+                by_el, by_idx = parse_atom_spec_assignments(atom_mat_specs, num_atoms=n_at)
+                if by_el:
+                    by_el_mat = style_dict.setdefault("material", {}).setdefault("by_element", {})
+                    for el_k, val_m in by_el.items():
+                        by_el_mat[el_k] = val_m.lower()
+                    style_dirty = True
+                if by_idx:
+                    cur_am = list(payload.get("atom_materials") or [""] * n_at)
+                    if len(cur_am) != n_at:
+                        cur_am = [""] * n_at
+                    for idx_k, val_m in by_idx.items():
+                        cur_am[idx_k] = val_m.lower()
+                    payload["atom_materials"] = cur_am
+                    payload_dirty = True
+            if atom_style_specs:
+                by_el, by_idx = parse_atom_spec_assignments(atom_style_specs, num_atoms=n_at)
+                cur_as = list(payload.get("atom_styles") or [""] * n_at)
+                if len(cur_as) != n_at:
+                    cur_as = [""] * n_at
+                for i_at, sym_at in enumerate(syms):
+                    if sym_at in by_el:
+                        cur_as[i_at] = normalize_atom_style_name(by_el[sym_at])
+                for idx_k, val_s in by_idx.items():
+                    cur_as[idx_k] = normalize_atom_style_name(val_s)
+                payload["atom_styles"] = cur_as
+                payload_dirty = True
+
+        light_els = getattr(args, "light_element", None)
+        if light_els:
+            from atmos_studio.elements import resolve_style_light_sources
+
+            style_dict.setdefault("light_sources", []).append(
+                {
+                    "element": list(light_els),
+                    "color": getattr(args, "light_color", None) or "auto",
+                    "intensity": float(args.light_power if getattr(args, "light_power", None) is not None else 1.0),
+                    "halo": float(args.light_halo if getattr(args, "light_halo", None) is not None else 1.0),
+                }
+            )
+            style_dict_lights = resolve_style_light_sources(
+                payload.get("symbols", []),
+                style_dict,
+                payload.get("light_sources"),
+                payload.get("site_labels"),
+                payload.get("colors"),
+            )
+            payload["light_sources"] = style_dict_lights
+            style_dirty = True
+            payload_dirty = True
+
+        poly_mode = str(getattr(args, "polyhedra", "style") or "style").lower()
+        poly_cfg = style_dict.get("polyhedra", {})
+        style_poly_enabled = isinstance(poly_cfg, dict) and bool(poly_cfg.get("enabled", False))
+        need_poly_compute = (
+            poly_mode == "auto"
+            or (poly_mode == "style" and style_poly_enabled and "polyhedra" not in payload)
+        )
+        if poly_mode == "none" and "polyhedra" in payload:
+            payload.pop("polyhedra", None)
+            payload_dirty = True
+        elif need_poly_compute:
+            from atmos_studio.viewport3d import find_coordination_polyhedra
+
+            payload["polyhedra"] = find_coordination_polyhedra(
+                payload.get("symbols", []),
+                payload.get("positions", []),
+                style=style_dict,
+                cell_vecs=payload.get("cell") if payload.get("has_cell") else None,
+                pbc=payload.get("pbc"),
+            )
+            payload_dirty = True
+
+        eff_view_arg = str(args.view)
+        eff_fit_view = bool(args.fit_view)
+        need_cam_override = any(
+            v is not None
+            for v in (
+                getattr(args, "zoom", None),
+                getattr(args, "orbit", None),
+                getattr(args, "center_element", None),
+                getattr(args, "focus_element", None),
+                getattr(args, "dof_blur", None),
+                getattr(args, "dof_fstop", None),
+            )
+        )
+        if need_cam_override:
+            import numpy as np
+            from atmos_studio.viewport3d import ViewportScene, preset_to_quat, quat_to_axes
+
+            def_res = (style_dict.get("camera", {}) or {}).get("default_resolution", [1400, 1400])
+            res_w, res_h = (int(args.resolution[0]), int(args.resolution[1])) if args.resolution else (int(def_res[0]), int(def_res[1]))
+            aspect = res_w / max(1, res_h)
+            crop_z = _parse_crop_z_opt(args.crop_z)
+            vp = ViewportScene.from_neutral_dict(
+                payload,
+                style=style_dict,
+                radius_scale=eff_radius_scale,
+                bonds_mode=eff_bonds,
+                bond_color=args.bond_color,
+                show_cell=not args.no_cell,
+            )
+            view_p = Path(eff_view_arg)
+            if view_p.is_file():
+                vd = json.loads(view_p.read_text(encoding="utf-8"))
+                vp.apply_view_dict(vd, aspect=aspect, crop_z=crop_z, fit_override=eff_fit_view)
+            else:
+                q = preset_to_quat(eff_view_arg, vp.cell_vecs if vp.has_cell else None)
+                vp.fit_camera(quat=q, aspect=aspect, crop_z=crop_z)
+
+            center_els = getattr(args, "center_element", None)
+            if center_els:
+                el_set = {str(e).strip() for e in center_els}
+                syms = payload.get("symbols", [])
+                pos = payload.get("positions", [])
+                pts = [pos[i] for i, sym in enumerate(syms) if str(sym) in el_set and i < len(pos)]
+                if pts:
+                    vp.target = np.mean(np.asarray(pts, dtype=np.float64), axis=0)
+
+            orbit_deg = getattr(args, "orbit", None)
+            if orbit_deg is not None and len(orbit_deg) == 2:
+                vp.orbit(math.radians(float(orbit_deg[0])), math.radians(float(orbit_deg[1])))
+
+            zoom_val = getattr(args, "zoom", None)
+            if zoom_val is not None and float(zoom_val) > 0.0:
+                vp.zoom(1.0 / float(zoom_val))
+
+            focus_els = getattr(args, "focus_element", None)
+            dof_blur = getattr(args, "dof_blur", None)
+            dof_fstop = getattr(args, "dof_fstop", None)
+            if focus_els or dof_blur is not None or dof_fstop is not None:
+                fp: np.ndarray | None = None
+                if focus_els:
+                    f_set = {str(e).strip() for e in focus_els}
+                    syms = payload.get("symbols", [])
+                    pos = payload.get("positions", [])
+                    pts_f = [pos[i] for i, sym in enumerate(syms) if str(sym) in f_set and i < len(pos)]
+                    if pts_f:
+                        fp = np.mean(np.asarray(pts_f, dtype=np.float64), axis=0)
+                _, _, back = quat_to_axes(vp.quat)
+                offset = float(np.dot(fp - vp.target, back)) if fp is not None else 0.0
+                if dof_blur is not None:
+                    blur_v = max(0.05, min(2.0, float(dof_blur)))
+                elif dof_fstop is not None:
+                    blur_v = max(0.15, min(2.0, 2.4 / max(0.5, float(dof_fstop))))
+                else:
+                    blur_v = 0.6
+                aperture = round(0.12 * blur_v, 5)
+                dof_dict: dict[str, Any] = {
+                    "enabled": True,
+                    "focus_offset": round(offset, 3),
+                    "aperture": aperture,
+                }
+                if fp is not None:
+                    dof_dict["focus_point"] = [round(float(v), 5) for v in fp]
+                payload["dof"] = dof_dict
+                payload_dirty = True
+                vp.dof_enabled = True
+                vp.dof_focus_offset = offset
+                vp.dof_aperture = aperture
+                if dof_fstop is not None:
+                    vp.dof_fstop = float(dof_fstop)
+
+            eff_view_path = tmp_path / "cli_view.json"
+            eff_view_path.write_text(json.dumps(vp.to_view_dict(res_w, res_h), indent=2), encoding="utf-8")
+            eff_view_arg = str(eff_view_path)
+            eff_fit_view = False
+
+        if style_dirty:
+            eff_style_path = tmp_path / "cli_style.json"
+            eff_style_path.write_text(json.dumps(style_dict, indent=2), encoding="utf-8")
+
+        if payload_dirty:
+            neutral_json = tmp_path / "structure.json"
+            neutral_json.write_text(json.dumps(payload), encoding="utf-8")
+
+        blender_args = [
+            str(blender_exe),
+            "--background",
+            "--factory-startup",
+            "--python",
+            str(scene_script),
+            "--",
+            "--structure",
+            str(neutral_json),
+            "--style",
+            str(eff_style_path),
+            "--view",
+            eff_view_arg,
+        ]
+        if args.out is not None:
+            blender_args.extend(["--out", str(args.out.resolve())])
+        if args.save_blend is not None:
+            blender_args.extend(["--save-blend", str(args.save_blend.resolve())])
+        if args.crop_z is not None:
+            blender_args.extend(["--crop-z", args.crop_z])
+        if args.resolution is not None:
+            blender_args.extend(["--resolution", str(args.resolution[0]), str(args.resolution[1])])
+        if args.samples is not None:
+            blender_args.extend(["--samples", str(args.samples)])
+        if eff_bonds is not None:
+            blender_args.extend(["--bonds", eff_bonds])
+        if args.bond_color is not None:
+            blender_args.extend(["--bond-color", args.bond_color])
+        if eff_radius_scale != 1.0:
+            blender_args.extend(["--radius-scale", str(eff_radius_scale)])
+        if args.no_cell:
+            blender_args.append("--no-cell")
+        if eff_fit_view:
+            blender_args.append("--fit-view")
+
+        # Ensure Blender Python can import atmos_studio.*
+        env = os.environ.copy()
+        root_str = str(package_root())
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{root_str}{os.pathsep}{existing_pp}" if existing_pp else root_str
+
+        proc = subprocess.run(blender_args, env=env, **_subprocess_no_window_kwargs())
+        if proc.returncode == 0 and args.out is not None and not getattr(args, "raw_rgba", False):
+            post_args = argparse.Namespace(**vars(args))
+            post_args.view = eff_view_arg
+            post_args.fit_view = eff_fit_view
+            post_args.radius_scale = eff_radius_scale
+            post_args.bonds = eff_bonds
+            _postprocess_rendered_png(args.out.resolve(), payload, style_dict, post_args)
+        return proc.returncode
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    """Inspect a structure file and output formula, elements, site_labels, cell, and companion files."""
+    from collections import Counter
+
+    in_path = args.input.expanduser().resolve()
+    if in_path.suffix.lower() == ".json" and tuple(args.replicate) == (1, 1, 1) and not args.no_wrap and not args.format:
+        payload = json.loads(in_path.read_text(encoding="utf-8"))
+    else:
+        from atmos_studio.convert import convert_file
+
+        with tempfile.TemporaryDirectory(prefix="atomic_inspect_") as tmpdir:
+            payload = convert_file(
+                input_path=in_path,
+                output_json=Path(tmpdir) / "inspect.json",
+                fmt=args.format,
+                type_map=args.type_map,
+                lammps_style=args.lammps_style,
+                replicate=tuple(args.replicate),
+                wrap=not args.no_wrap,
+                index=int(args.index) if args.index.lstrip("-").isdigit() else args.index,
+            )
+
+    syms = [str(s) for s in payload.get("symbols", [])]
+    pos = payload.get("positions", [])
+    counts = dict(Counter(syms))
+    formula = "".join(f"{el}{cnt if cnt > 1 else ''}" for el, cnt in counts.items())
+    site_labels = payload.get("site_labels") or []
+    unique_sites = sorted({str(s) for s in site_labels if str(s or "").strip()})
+    zs = [float(p[2]) for p in pos if len(p) >= 3]
+    has_cell = bool(payload.get("has_cell", False))
+    cell_lengths = None
+    cell_angles = None
+    if has_cell and payload.get("cell") is not None:
+        from atmos_studio.viewport3d import compute_cell_parameters
+
+        la, lb, lc, al, be, ga = compute_cell_parameters(payload["cell"])
+        cell_lengths = [round(la, 4), round(lb, 4), round(lc, 4)]
+        cell_angles = [round(al, 2), round(be, 2), round(ga, 2)]
+
+    comp_style = in_path.with_suffix(".style.json")
+    comp_view = in_path.with_suffix(".view.json")
+    info = {
+        "input": str(in_path),
+        "formula": formula,
+        "atom_count": len(syms),
+        "element_counts": counts,
+        "unique_site_labels": unique_sites,
+        "has_cell": has_cell,
+        "pbc": list(payload.get("pbc", [False, False, False])),
+        "cell_lengths": cell_lengths,
+        "cell_angles": cell_angles,
+        "z_min": round(min(zs), 4) if zs else 0.0,
+        "z_max": round(max(zs), 4) if zs else 0.0,
+        "companion_style": str(comp_style) if comp_style.is_file() else None,
+        "companion_view": str(comp_view) if comp_view.is_file() else None,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(info, indent=2))
+    else:
+        print(f"{in_path.name}: {formula} ({len(syms)} atoms) | pbc={info['pbc']} | z=[{info['z_min']}, {info['z_max']}] Å")
+        if cell_lengths:
+            print(f"  cell: a={cell_lengths[0]} b={cell_lengths[1]} c={cell_lengths[2]} Å | angles={cell_angles}°")
+        if unique_sites:
+            print(f"  site_labels: {', '.join(unique_sites)}")
+        if info["companion_style"] or info["companion_view"]:
+            print(f"  companions: style={info['companion_style']} view={info['companion_view']}")
+    return 0
+
+
+def cmd_convert(args: argparse.Namespace) -> int:
+    from atmos_studio.convert import convert_file
+
+    convert_file(
+        input_path=args.input,
+        output_json=args.out,
+        fmt=args.format,
+        type_map=args.type_map,
+        lammps_style=args.lammps_style,
+        replicate=tuple(args.replicate),
+        wrap=not args.no_wrap,
+        index=int(args.index) if args.index.lstrip("-").isdigit() else args.index,
+    )
+    print(f"Wrote neutral JSON -> {args.out}")
+    return 0
+
+
+def cmd_styles(_args: argparse.Namespace) -> int:
+    styles = _collect_style_files()
+    if not styles:
+        print("No style JSON files found.")
+        return 1
+    for stem, path in sorted(styles.items()):
+        print(f"{stem}: {path}")
+    return 0
+
+
+def _stage_addon_bundle(target_dir: Path) -> None:
+    """Populate ``target_dir`` with a self-contained ``atmos_studio`` addon."""
+    pkg = package_dir()
+    root = package_root()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(_find_addon_init(), target_dir / "__init__.py")
+    shutil.copy2(pkg / "elements.py", target_dir / "elements.py")
+    shutil.copy2(pkg / "scene_builder.py", target_dir / "scene_builder.py")
+    for legal_name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        for base in (root, pkg, Path.cwd()):
+            src = base / legal_name
+            if src.is_file():
+                shutil.copy2(src, target_dir / legal_name)
+                break
+
+    styles_target = target_dir / "styles"
+    styles_target.mkdir(exist_ok=True)
+    for stem, sp in _collect_style_files().items():
+        shutil.copy2(sp, styles_target / f"{stem}.json")
+
+    config_payload = {
+        "python_exe": sys.executable,
+        "repo_root": str(package_root()),
+    }
+    (target_dir / "config.json").write_text(json.dumps(config_payload, indent=2), encoding="utf-8")
+
+
+def cmd_install_addon(args: argparse.Namespace) -> int:
+    """Install self-contained ``atmos_studio`` addon into Blender or export a zip."""
+    if args.zip is not None:
+        zip_path = args.zip.resolve()
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="atomic_addon_zip_") as tmpdir:
+            bundle_dir = Path(tmpdir) / "atmos_studio"
+            _stage_addon_bundle(bundle_dir)
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for file_path in sorted(bundle_dir.rglob("*")):
+                    if file_path.is_file():
+                        arcname = Path("atmos_studio") / file_path.relative_to(bundle_dir)
+                        zf.write(file_path, arcname.as_posix())
+        print(f"Created addon zip -> {zip_path}")
+        return 0
+
+    blender_exe = find_blender_executable(args.blender)
+    if args.addons_dir is not None:
+        addons_dir = args.addons_dir
+    else:
+        probe = subprocess.run(
+            [
+                str(blender_exe),
+                "--background",
+                "--factory-startup",
+                "--python-expr",
+                "import bpy; print('ADDONS_DIR=' + bpy.utils.user_resource('SCRIPTS', path='addons'))",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            **_subprocess_no_window_kwargs(),
+        )
+        addons_dir = None
+        for line in probe.stdout.splitlines():
+            if line.startswith("ADDONS_DIR="):
+                addons_dir = Path(line.split("=", 1)[1].strip())
+                break
+        if addons_dir is None:
+            raise RuntimeError("Could not detect Blender user addons directory.")
+
+    target_dir = addons_dir / "atmos_studio"
+    _stage_addon_bundle(target_dir)
+
+    if not args.no_enable:
+        subprocess.run(
+            [
+                str(blender_exe),
+                "--background",
+                "--python-expr",
+                "import bpy; bpy.ops.preferences.addon_enable(module='atmos_studio'); bpy.ops.wm.save_userpref()",
+            ],
+            check=True,
+            **_subprocess_no_window_kwargs(),
+        )
+    print(f"Installed addon 'atmos_studio' -> {target_dir}")
+    return 0
+
+
+def render_app_logo_with_blender(
+    png_out: Path | None = None,
+    ico_out: Path | None = None,
+    blender_exe: Path | None = None,
+) -> tuple[Path, Path]:
+    """Render a modern low-glare 3D molecule app icon (dark-glass squircle) in Blender Cycles."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFilter
+
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    png_target = (png_out or (assets_dir / "logo.png")).resolve()
+    ico_target = (ico_out or (assets_dir / "logo.ico")).resolve()
+    blender = find_blender_executable(str(blender_exe) if blender_exe else None)
+    scene_script = Path(__file__).resolve().parent / "scene_builder.py"
+
+    # Place atoms in the iso camera frame (az=35 deg, el=20 deg) so all 3 bonds & 4 spheres read cleanly at 16-256 px
+    logo_structure = {
+        "schema_version": 1,
+        "source": "logo",
+        "symbols": ["Si", "O", "C", "N"],
+        "positions": [
+            [0.0, 0.0, 0.0],
+            [-0.59, -0.42, 2.02],
+            [1.35, -1.35, -0.92],
+            [-1.36, 1.75, -1.16],
+        ],
+        "cell": [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+        "pbc": [False, False, False],
+        "has_cell": False,
+        "origin": [0.0, 0.0, 0.0],
+    }
+    logo_style = {
+        "name": "logo_modern_studio",
+        "elements": {
+            "colors": {
+                "Si": "#14B8A6",
+                "O": "#FB923C",
+                "C": "#38BDF8",
+                "N": "#F8FAFC",
+            },
+            "radii": {
+                "Si": 0.88,
+                "O": 0.72,
+                "C": 0.72,
+                "N": 0.74,
+            },
+            "radius_scale": 1.0,
+        },
+        "material": {
+            "roughness": 0.48,
+            "specular": 0.35,
+            "metallic": 0.04,
+            "coat_weight": 0.06,
+            "subsurface_weight": 0.05,
+            "ao_factor": 0.16,
+            "metal": {"roughness": 0.44, "specular": 0.40, "metallic": 0.08, "coat_weight": 0.06},
+            "nonmetal": {"roughness": 0.50, "specular": 0.32, "metallic": 0.02, "coat_weight": 0.05},
+        },
+        "atom_mesh": {"segments": 48, "ring_count": 24, "smooth": True},
+        "bonds": {
+            "enabled": True,
+            "mode": "table",
+            "color_mode": "bicolor",
+            "radius": 0.22,
+            "segments": 28,
+            "smooth": True,
+            "cutoffs": {"Si-O": 2.7, "Si-C": 2.7, "Si-N": 2.7},
+        },
+        "cell": {"enabled": False},
+        "lighting": {
+            "sun": {"energy": 1.75, "rotation_deg": [28.0, -18.0, 24.0]},
+            "fill": {"energy": 210.0, "size": 22.0, "distance": 11.0, "elevation_deg": 24.0, "azimuth_deg": -48.0},
+            "rim": {"energy": 95.0, "size": 14.0, "distance": 12.0, "elevation_deg": -15.0, "azimuth_deg": 195.0},
+            "background_strength": 0.70,
+            "background_color": [0.92, 0.94, 0.97],
+        },
+        "camera": {"margin": 1.05},
+        "render": {"resolution": [640, 640], "samples": 48, "transparent": True},
+    }
+
+    with tempfile.TemporaryDirectory(prefix="atomic_logo_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        s_json = tmp_path / "logo_struct.json"
+        st_json = tmp_path / "logo_style.json"
+        raw_png = tmp_path / "raw_mol.png"
+        s_json.write_text(json.dumps(logo_structure, indent=2), encoding="utf-8")
+        st_json.write_text(json.dumps(logo_style, indent=2), encoding="utf-8")
+
+        env = os.environ.copy()
+        root_str = str(Path(__file__).resolve().parent.parent)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{root_str}{os.pathsep}{existing_pp}" if existing_pp else root_str
+
+        subprocess.run(
+            [
+                str(blender),
+                "--background",
+                "--factory-startup",
+                "--python",
+                str(scene_script),
+                "--",
+                "--structure",
+                str(s_json),
+                "--style",
+                str(st_json),
+                "--view",
+                "iso",
+                "--out",
+                str(raw_png),
+            ],
+            check=True,
+            env=env,
+            **_subprocess_no_window_kwargs(),
+        )
+
+        fg = Image.open(raw_png).convert("RGBA")
+        ss_size = 1024
+        size = 512
+
+        # Sleek dark-slate vertical gradient squircle with soft teal core glow and glass rim
+        t = np.linspace(0.0, 1.0, ss_size, dtype=np.float32)[:, None]
+        grad_rgb = np.empty((ss_size, ss_size, 4), dtype=np.uint8)
+        grad_rgb[:, :, 0] = np.round((1.0 - t) * 24 + t * 10).astype(np.uint8)
+        grad_rgb[:, :, 1] = np.round((1.0 - t) * 32 + t * 14).astype(np.uint8)
+        grad_rgb[:, :, 2] = np.round((1.0 - t) * 48 + t * 22).astype(np.uint8)
+        grad_rgb[:, :, 3] = 255
+        grad_img = Image.fromarray(grad_rgb, mode="RGBA")
+
+        glow = Image.new("RGBA", (ss_size, ss_size), (0, 0, 0, 0))
+        glow_draw = ImageDraw.Draw(glow, "RGBA")
+        glow_draw.ellipse((212, 200, 812, 800), fill=(20, 184, 166, 56))
+        glow_draw.ellipse((320, 140, 704, 460), fill=(56, 189, 248, 28))
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=120))
+        grad_img.alpha_composite(glow)
+
+        mask = Image.new("L", (ss_size, ss_size), 0)
+        mask_draw = ImageDraw.Draw(mask)
+        mask_draw.rounded_rectangle((24, 24, ss_size - 24, ss_size - 24), radius=232, fill=255)
+
+        badge_ss = Image.new("RGBA", (ss_size, ss_size), (0, 0, 0, 0))
+        badge_ss.paste(grad_img, (0, 0), mask)
+
+        rim_draw = ImageDraw.Draw(badge_ss, "RGBA")
+        rim_draw.rounded_rectangle(
+            (28, 28, ss_size - 28, ss_size - 28),
+            radius=228,
+            fill=None,
+            outline=(255, 255, 255, 34),
+            width=4,
+        )
+        rim_draw.rounded_rectangle(
+            (24, 24, ss_size - 24, ss_size - 24),
+            radius=232,
+            fill=None,
+            outline=(45, 212, 191, 140),
+            width=6,
+        )
+
+        bbox = fg.getbbox()
+        if bbox is not None:
+            fg = fg.crop(bbox)
+        target_box = int(ss_size * 0.74)
+        scale = target_box / max(1, max(fg.width, fg.height))
+        nw = max(1, int(round(fg.width * scale)))
+        nh = max(1, int(round(fg.height * scale)))
+        fg_resized = fg.resize((nw, nh), Image.Resampling.LANCZOS)
+        dx = (ss_size - nw) // 2
+        dy = (ss_size - nh) // 2
+
+        # Soft drop shadow under the 3D molecule inside the squircle
+        alpha_ch = fg_resized.getchannel("A")
+        shadow_layer = Image.new("RGBA", (ss_size, ss_size), (0, 0, 0, 0))
+        shadow_tint = Image.new("RGBA", (nw, nh), (0, 0, 0, 115))
+        shadow_layer.paste(shadow_tint, (dx, dy + 18), alpha_ch)
+        shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=24))
+        badge_ss.alpha_composite(shadow_layer)
+        badge_ss.alpha_composite(fg_resized, dest=(dx, dy))
+
+        badge = badge_ss.resize((size, size), Image.Resampling.LANCZOS)
+
+        png_target.parent.mkdir(parents=True, exist_ok=True)
+        badge.save(png_target, format="PNG")
+        ico_target.parent.mkdir(parents=True, exist_ok=True)
+        badge.save(
+            ico_target,
+            format="ICO",
+            sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+        )
+    return png_target, ico_target
+
+
+def render_welcome_loop_with_blender(
+    gif_out: Path | None = None,
+    blender_exe: Path | None = None,
+    n_frames: int = 72,
+) -> Path:
+    """Pre-render a seamlessly looping 360° style-switching 3D welcome animation via Blender Cycles."""
+    import copy
+    from PIL import Image
+
+    if n_frames < 8 or n_frames % 4 != 0:
+        raise ValueError("n_frames must be a positive multiple of 4 (at least 8).")
+
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    gif_target = (gif_out or (assets_dir / "welcome_loop.gif")).resolve()
+    blender = find_blender_executable(str(blender_exe) if blender_exe else None)
+    scene_script = Path(__file__).resolve().parent / "scene_builder.py"
+
+    logo_structure = {
+        "schema_version": 1,
+        "source": "welcome_loop",
+        "symbols": ["Si", "O", "C", "N"],
+        "positions": [
+            [0.0, 0.0, 0.0],
+            [-0.59, -0.42, 2.02],
+            [1.35, -1.35, -0.92],
+            [-1.36, 1.75, -1.16],
+        ],
+        "cell": [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+        "pbc": [False, False, False],
+        "has_cell": False,
+        "origin": [0.0, 0.0, 0.0],
+    }
+
+    base_style: dict[str, Any] = {
+        "elements": {
+            "colors": {"Si": "#14B8A6", "O": "#FB923C", "C": "#38BDF8", "N": "#F1F5F9"},
+            "radii": {"Si": 0.86, "O": 0.70, "C": 0.70, "N": 0.74},
+            "radius_scale": 1.0,
+        },
+        "material": {
+            "roughness": 0.28,
+            "specular": 0.55,
+            "metallic": 0.05,
+            "coat_weight": 0.05,
+            "subsurface_weight": 0.02,
+            "ao_factor": 0.14,
+            "metal": {"roughness": 0.26, "specular": 0.65, "metallic": 0.15, "coat_weight": 0.05},
+            "nonmetal": {"roughness": 0.30, "specular": 0.50, "metallic": 0.0, "coat_weight": 0.05},
+        },
+        "atom_mesh": {"segments": 32, "ring_count": 16, "smooth": True},
+        "bonds": {
+            "enabled": True,
+            "mode": "table",
+            "color_mode": "bicolor",
+            "radius": 0.19,
+            "segments": 20,
+            "smooth": True,
+            "cutoffs": {"Si-O": 2.7, "Si-C": 2.7, "Si-N": 2.7},
+        },
+        "cell": {"enabled": False},
+        "lighting": {
+            "sun": {"energy": 2.4, "rotation_deg": [38.0, -22.0, 32.0]},
+            "fill": {"energy": 160.0, "size": 16.0, "distance": 11.0, "elevation_deg": 24.0, "azimuth_deg": -52.0},
+            "rim": {"energy": 85.0, "size": 12.0, "distance": 12.0, "elevation_deg": -12.0, "azimuth_deg": 195.0},
+            "background_strength": 0.55,
+            "background_color": [0.9, 0.92, 0.95],
+        },
+        "camera": {"margin": 1.06},
+        "render": {"resolution": [360, 360], "samples": 16, "transparent": True},
+    }
+
+    style_studio = copy.deepcopy(base_style)
+    style_studio["name"] = "welcome_studio"
+
+    style_matte = copy.deepcopy(base_style)
+    style_matte["name"] = "welcome_matte"
+    style_matte["material"] = {
+        "roughness": 0.92,
+        "specular": 0.05,
+        "metallic": 0.0,
+        "coat_weight": 0.0,
+        "subsurface_weight": 0.04,
+        "ao_factor": 0.16,
+        "metal": {"roughness": 0.92, "specular": 0.05, "metallic": 0.0, "coat_weight": 0.0},
+        "nonmetal": {"roughness": 0.92, "specular": 0.05, "metallic": 0.0, "coat_weight": 0.0},
+    }
+
+    style_licorice = copy.deepcopy(base_style)
+    style_licorice["name"] = "welcome_licorice"
+    style_licorice["elements"]["radius_scale"] = 0.44
+    style_licorice["bonds"]["radius"] = 0.27
+    style_licorice["material"]["roughness"] = 0.34
+
+    style_vdw = copy.deepcopy(base_style)
+    style_vdw["name"] = "welcome_vdw"
+    style_vdw["elements"]["radius_scale"] = 1.78
+    style_vdw["bonds"]["enabled"] = False
+    style_vdw["bonds"]["mode"] = "none"
+    style_vdw["material"] = {
+        "roughness": 0.24,
+        "specular": 0.72,
+        "metallic": 0.28,
+        "coat_weight": 0.12,
+        "subsurface_weight": 0.0,
+        "ao_factor": 0.16,
+        "metal": {"roughness": 0.22, "specular": 0.75, "metallic": 0.35, "coat_weight": 0.15},
+        "nonmetal": {"roughness": 0.28, "specular": 0.65, "metallic": 0.20, "coat_weight": 0.10},
+    }
+
+    styles_list = [style_studio, style_matte, style_licorice, style_vdw]
+
+    driver_code = """
+import json, math, sys
+from pathlib import Path
+import bpy
+from mathutils import Vector
+
+script_dir = str(Path(sys.argv[sys.argv.index('--') + 1]))
+if script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
+import scene_builder
+
+cfg = json.loads(Path(sys.argv[sys.argv.index('--') + 2]).read_text(encoding='utf-8'))
+structure = cfg['structure']
+styles = cfg['styles']
+out_dir = Path(cfg['out_dir'])
+n_frames = int(cfg['n_frames'])
+seg_len = n_frames // 4
+target = Vector((-0.15, -0.005, -0.015))
+el = math.radians(20.0)
+
+def render_angle(scene, cam_obj, frame_idx, out_path):
+    az = math.radians(35.0 + frame_idx * (360.0 / n_frames))
+    view_dir = Vector((math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)))
+    rot_quat = (-view_dir).to_track_quat('-Z', 'Y')
+    cam_obj.location = target + view_dir * 200.0
+    cam_obj.rotation_mode = 'QUATERNION'
+    cam_obj.rotation_quaternion = rot_quat
+    cam_obj.data.ortho_scale = 7.8
+    scene.render.filepath = str(out_path.resolve())
+    bpy.ops.render.render(write_still=True)
+
+for s_idx, style in enumerate(styles):
+    scene_builder.build_scene(
+        structure=structure,
+        style=style,
+        view='iso',
+        resolution=(360, 360),
+        reset_factory=True,
+    )
+    scene = bpy.context.scene
+    scene_builder._apply_fast_preview_cycles_settings(scene)
+    cam_obj = scene.camera
+    start_k = s_idx * seg_len
+    for k in range(start_k, start_k + seg_len):
+        render_angle(scene, cam_obj, k, out_dir / f'main_{k:02d}.png')
+    for offset, tag in ((3, 'blend3'), (2, 'blend2'), (1, 'blend1')):
+        pk = (start_k - offset) % n_frames
+        render_angle(scene, cam_obj, pk, out_dir / f'{tag}_{pk:02d}.png')
+"""
+
+    with tempfile.TemporaryDirectory(prefix="atomic_welcome_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        frames_dir = tmp_path / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        cfg_json = tmp_path / "welcome_cfg.json"
+        driver_py = tmp_path / "render_welcome_driver.py"
+        cfg_json.write_text(
+            json.dumps(
+                {
+                    "structure": logo_structure,
+                    "styles": styles_list,
+                    "out_dir": str(frames_dir),
+                    "n_frames": n_frames,
+                }
+            ),
+            encoding="utf-8",
+        )
+        driver_py.write_text(driver_code, encoding="utf-8")
+
+        env = os.environ.copy()
+        root_str = str(Path(__file__).resolve().parent.parent)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{root_str}{os.pathsep}{existing_pp}" if existing_pp else root_str
+
+        subprocess.run(
+            [
+                str(blender),
+                "--background",
+                "--factory-startup",
+                "--python",
+                str(driver_py),
+                "--",
+                str(scene_script.parent),
+                str(cfg_json),
+            ],
+            check=True,
+            env=env,
+            **_subprocess_no_window_kwargs(),
+        )
+
+        # Solid backdrop matching the GUI canvas (#0F1115) prevents 8-bit GIF glow banding
+        backdrop = Image.new("RGBA", (360, 360), (15, 17, 21, 255))
+
+        composited: list[Image.Image] = []
+        for k in range(n_frames):
+            fg = Image.open(frames_dir / f"main_{k:02d}.png").convert("RGBA")
+            for tag, weight in (("blend3", 0.25), ("blend2", 0.50), ("blend1", 0.75)):
+                bp = frames_dir / f"{tag}_{k:02d}.png"
+                if bp.is_file():
+                    fg = Image.blend(fg, Image.open(bp).convert("RGBA"), weight)
+                    break
+            frame = backdrop.copy()
+            frame.alpha_composite(fg)
+            composited.append(frame.convert("P", palette=Image.Palette.ADAPTIVE, colors=255))
+
+        gif_target.parent.mkdir(parents=True, exist_ok=True)
+        composited[0].save(
+            gif_target,
+            save_all=True,
+            append_images=composited[1:],
+            duration=95,
+            loop=0,
+            optimize=True,
+        )
+    return gif_target
+
+
+def ensure_app_icon(target_path: Path | None = None) -> Path:
+    """Return the multi-size Windows ``.ico`` studio app icon (using bundled Blender-rendered asset)."""
+    bundled_ico = package_dir() / "assets" / "logo.ico"
+    ico_path = (target_path or (Path.home() / ".atmos" / "atmos_studio.ico")).expanduser()
+    ico_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if bundled_ico.is_file() and bundled_ico.stat().st_size > 0:
+        if target_path is None:
+            if not ico_path.is_file() or ico_path.read_bytes() != bundled_ico.read_bytes():
+                shutil.copy2(bundled_ico, ico_path)
+            return ico_path
+        if not ico_path.is_file() or ico_path.stat().st_size == 0:
+            shutil.copy2(bundled_ico, ico_path)
+        return ico_path
+
+    if ico_path.is_file() and ico_path.stat().st_size > 0:
+        return ico_path
+
+    from PIL import Image, ImageDraw
+    from atmos_studio.viewport3d import build_sphere_sprite
+
+    size = 256
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    draw.rounded_rectangle((10, 10, 246, 246), radius=54, fill=(15, 19, 28, 255), outline=(20, 184, 166, 220), width=5)
+
+    draw.ellipse((46, 46, 210, 210), outline=(45, 212, 191, 55), width=3)
+
+    centers = {"top": (128.0, 74.0), "left": (78.0, 166.0), "right": (178.0, 166.0)}
+    for a, b in (("top", "left"), ("top", "right"), ("left", "right")):
+        p0, p1 = centers[a], centers[b]
+        draw.line((p0[0], p0[1], p1[0], p1[1]), fill=(148, 163, 184, 240), width=16)
+
+    specs = (
+        ("top", "#FB923C", 84, 0.90, 0.0),
+        ("left", "#38BDF8", 78, 0.90, 0.0),
+        ("right", "#14B8A6", 86, 0.90, 0.0),
+    )
+    for key, col, diam, rough, metal in specs:
+        sp = build_sphere_sprite(hex_color=col, roughness=rough, specular=0.06, metallic=metal, coat_weight=0.0, size=diam)
+        cx, cy = centers[key]
+        canvas.alpha_composite(sp, dest=(int(round(cx - diam * 0.5)), int(round(cy - diam * 0.5))))
+
+    canvas.save(
+        ico_path,
+        format="ICO",
+        sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+    )
+    return ico_path
+
+
+def _resolve_gui_exe(target_exe: Path | None = None) -> Path:
+    """Resolve the best GUI executable path (standalone dist .exe, frozen exe, or Scripts GUI launcher)."""
+    if target_exe is not None:
+        p = Path(target_exe).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Target executable not found: {p}")
+        return p
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve()
+
+    candidates = [
+        Path.cwd() / "dist" / "AtmosStudio" / "AtmosStudio.exe",
+        package_root() / "dist" / "AtmosStudio" / "AtmosStudio.exe",
+        Path.home() / ".atmos" / "dist" / "AtmosStudio" / "AtmosStudio.exe",
+        Path(sys.executable).parent / "Scripts" / "AtmosStudio.exe",
+        Path(sys.executable).parent / "Scripts" / "atmos-gui.exe",
+    ]
+    for name in ("AtmosStudio", "atmos-gui", "atmos-studio"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    raise FileNotFoundError(
+        "Could not locate AtmosStudio.exe or atmos-gui.exe. "
+        "Run 'atmos install-desktop --build-exe' or 'pip install .'."
+    )
+
+
+def build_standalone_exe(output_dir: Path | None = None, install_shortcuts: bool = True) -> Path:
+    """Build a standalone windowless Windows ``AtmosStudio.exe`` bundle via PyInstaller."""
+    if output_dir is not None:
+        dist_root = Path(output_dir).expanduser().resolve()
+    elif (Path.cwd() / "pyproject.toml").is_file():
+        dist_root = (Path.cwd() / "dist").resolve()
+    else:
+        dist_root = (Path.home() / ".atmos" / "dist").resolve()
+    dist_root.mkdir(parents=True, exist_ok=True)
+
+    ico_path = ensure_app_icon()
+    pkg = package_dir()
+    root = package_root()
+    sep = os.pathsep
+    add_data_entries = [
+        f"{pkg / 'styles'}{sep}atmos_studio/styles",
+        f"{pkg / 'addon' / 'atmos_studio' / '__init__.py'}{sep}atmos_studio/addon/atmos_studio",
+        f"{pkg / 'scene_builder.py'}{sep}atmos_studio",
+        f"{pkg / 'elements.py'}{sep}atmos_studio",
+        f"{pkg / '__init__.py'}{sep}atmos_studio",
+    ]
+    for legal_name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        for base in (root, pkg, Path.cwd()):
+            lp = base / legal_name
+            if lp.is_file():
+                add_data_entries.append(f"{lp}{sep}LICENSES")
+                break
+    if (pkg / "assets").is_dir():
+        add_data_entries.append(f"{pkg / 'assets'}{sep}atmos_studio/assets")
+    if (pkg / "skills").is_dir():
+        add_data_entries.append(f"{pkg / 'skills'}{sep}atmos_studio/skills")
+    for ex_dir in (pkg.parent / "examples", Path.cwd() / "examples"):
+        if ex_dir.is_dir():
+            for sample_name in ("fcc_cu_bulk.cif", "water_box.xyz", "co_on_pt111.vasp"):
+                sp = ex_dir / sample_name
+                if sp.is_file():
+                    add_data_entries.append(f"{sp}{sep}examples")
+            break
+
+    with tempfile.TemporaryDirectory(prefix="atmos_pyinstaller_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        entry_py = tmp_path / "launch_studio.py"
+        entry_py.write_text(
+            "import os, sys, traceback\n"
+            "from pathlib import Path\n\n"
+            "def _boot() -> int:\n"
+            "    raw = sys.argv[1:]\n"
+            "    if len(raw) >= 2 and raw[0] == '-m' and raw[1] == 'atmos_studio.cli':\n"
+            "        from atmos_studio.cli import main as cli_main\n"
+            "        return cli_main(raw[2:])\n"
+            "    if '--tk' in raw or os.environ.get('ATMOS_GUI_BACKEND', '').strip().lower() == 'tk':\n"
+            "        from atmos_studio.gui import main as gui_main\n"
+            "        return gui_main(raw)\n"
+            "    import argparse\n"
+            "    p = argparse.ArgumentParser(add_help=False)\n"
+            "    p.add_argument('input', nargs='?', default=None)\n"
+            "    p.add_argument('--style', default=None)\n"
+            "    p.add_argument('--view', default=None)\n"
+            "    ns, _ = p.parse_known_args(raw)\n"
+            "    from atmos_studio.qt_gui import launch_qt_gui\n"
+            "    return launch_qt_gui(initial_input=ns.input, initial_style=ns.style, initial_view=ns.view)\n\n"
+            "if __name__ == '__main__':\n"
+            "    try:\n"
+            "        raise SystemExit(_boot())\n"
+            "    except SystemExit:\n"
+            "        raise\n"
+            "    except BaseException:\n"
+            "        tb = traceback.format_exc()\n"
+            "        try:\n"
+            "            log_p = Path.home() / '.atmos' / 'startup_error.log'\n"
+            "            log_p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "            log_p.write_text(tb, encoding='utf-8')\n"
+            "            import ctypes\n"
+            "            ctypes.windll.user32.MessageBoxW(0, tb[-1800:], 'ATMOS - Startup Error', 0x10)\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        runner_py = tmp_path / "run_pyinstaller.py"
+        runner_py.write_text(
+            "import ast\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from PyInstaller import __main__ as pyi_main\n"
+            "from PyInstaller.lib.modulegraph import modulegraph as mg\n\n"
+            "_orig_scan_bytecode = mg.ModuleGraph._scan_bytecode\n"
+            "def _safe_scan_bytecode(self, module, co, is_scanning_imports=True, *args, **kwargs):\n"
+            "    try:\n"
+            "        return _orig_scan_bytecode(self, module, co, is_scanning_imports, *args, **kwargs)\n"
+            "    except IndexError:\n"
+            "        if is_scanning_imports:\n"
+            "            fn = getattr(co, 'co_filename', None) or getattr(module, 'filename', None)\n"
+            "            if fn and Path(fn).is_file():\n"
+            "                self._scan_ast(module, ast.parse(Path(fn).read_text(encoding='utf-8'), filename=fn))\n"
+            "        return None\n"
+            "mg.ModuleGraph._scan_bytecode = _safe_scan_bytecode\n"
+            "pyi_main.run(sys.argv[1:])\n",
+            encoding="utf-8",
+        )
+        cmd = [
+            sys.executable,
+            str(runner_py),
+            "--noconfirm",
+            "--clean",
+            "--onedir",
+            "--noconsole",
+            "--name",
+            "AtmosStudio",
+            "--icon",
+            str(ico_path),
+            "--distpath",
+            str(tmp_path / "dist"),
+            "--workpath",
+            str(tmp_path / "build"),
+            "--specpath",
+            str(tmp_path),
+            "--hidden-import",
+            "atmos_studio",
+            "--hidden-import",
+            "atmos_studio.cli",
+            "--hidden-import",
+            "atmos_studio.gui",
+            "--hidden-import",
+            "atmos_studio.convert",
+            "--hidden-import",
+            "atmos_studio.elements",
+            "--hidden-import",
+            "atmos_studio.viewport3d",
+            "--hidden-import",
+            "atmos_studio.core",
+            "--hidden-import",
+            "atmos_studio.core.ai_copilot",
+            "--hidden-import",
+            "atmos_studio.qt_gui",
+            "--hidden-import",
+            "atmos_studio.qt_gui.window",
+            "--hidden-import",
+            "atmos_studio.qt_gui.gl_viewport",
+            "--hidden-import",
+            "atmos_studio.qt_gui.theme",
+            "--hidden-import",
+            "OpenGL.platform.win32",
+            "--hidden-import",
+            "OpenGL.arrays.numpymodule",
+            "--hidden-import",
+            "OpenGL.arrays.vbo",
+            "--collect-submodules",
+            "ase.io",
+            "--collect-data",
+            "ase",
+            "--exclude-module",
+            "PySide6.QtWebEngineCore",
+            "--exclude-module",
+            "PySide6.QtWebEngineWidgets",
+            "--exclude-module",
+            "PySide6.QtQuick",
+            "--exclude-module",
+            "PySide6.QtQml",
+            "--exclude-module",
+            "PySide6.QtMultimedia",
+            "--exclude-module",
+            "PySide6.QtCharts",
+            "--exclude-module",
+            "PySide6.Qt3DCore",
+            "--exclude-module",
+            "PySide6.QtDesigner",
+            "--exclude-module",
+            "PySide6.QtPdf",
+            "--exclude-module",
+            "PySide6.QtSql",
+            "--exclude-module",
+            "PySide6.QtNetwork",
+            "--exclude-module",
+            "matplotlib",
+            "--exclude-module",
+            "torch",
+            "--exclude-module",
+            "pandas",
+            "--exclude-module",
+            "sympy",
+            "--exclude-module",
+            "IPython",
+            "--exclude-module",
+            "pytest",
+            "--exclude-module",
+            "notebook",
+        ]
+        for entry in add_data_entries:
+            cmd.extend(["--add-data", entry])
+        cmd.append(str(entry_py))
+
+        subprocess.run(cmd, check=True)
+        built_dir = tmp_path / "dist" / "AtmosStudio"
+        target_dir = dist_root / "AtmosStudio"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for child in list(target_dir.iterdir()):
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        shutil.copytree(built_dir, target_dir, dirs_exist_ok=True)
+
+    exe_path = dist_root / "AtmosStudio" / "AtmosStudio.exe"
+    if not exe_path.is_file():
+        raise FileNotFoundError(f"PyInstaller build did not produce {exe_path}")
+    if install_shortcuts:
+        install_desktop_shortcut(target_exe=exe_path)
+    return exe_path
+
+
+def install_desktop_shortcut(
+    desktop: bool = True,
+    start_menu: bool = True,
+    target_exe: Path | None = None,
+    desktop_dir: Path | None = None,
+    start_menu_dir: Path | None = None,
+) -> list[Path]:
+    """Create Desktop and Start Menu shortcuts (``.lnk`` on Windows) for ATMOS."""
+    if not (sys.platform.startswith("win") or os.name == "nt"):
+        raise RuntimeError("Desktop .exe shortcut creation is currently supported on Windows.")
+
+    exe_path = _resolve_gui_exe(target_exe)
+    ico_path = ensure_app_icon()
+
+    ps_script = """
+$ErrorActionPreference = 'Stop'
+$WshShell = New-Object -ComObject WScript.Shell
+$created = @()
+if ($env:AB_DO_DESKTOP -eq '1') {
+    $dir = if ($env:AB_DESKTOP_DIR) { $env:AB_DESKTOP_DIR } else { [Environment]::GetFolderPath('Desktop') }
+    if (!(Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $oldLnk = Join-Path $dir 'ATMOS Studio.lnk'
+    if (Test-Path $oldLnk) { Remove-Item -Force $oldLnk -ErrorAction SilentlyContinue }
+    $lnkPath = Join-Path $dir 'ATMOS.lnk'
+    $s = $WshShell.CreateShortcut($lnkPath)
+    $s.TargetPath = $env:AB_TARGET_EXE
+    $s.WorkingDirectory = $env:AB_WORK_DIR
+    $s.IconLocation = "$($env:AB_ICON_PATH),0"
+    $s.Description = 'ATMOS - Publication Atomic Structure Studio'
+    $s.Save()
+    $created += $lnkPath
+}
+if ($env:AB_DO_START -eq '1') {
+    $dir = if ($env:AB_START_DIR) { $env:AB_START_DIR } else { [Environment]::GetFolderPath('Programs') }
+    if (!(Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $oldLnk = Join-Path $dir 'ATMOS Studio.lnk'
+    if (Test-Path $oldLnk) { Remove-Item -Force $oldLnk -ErrorAction SilentlyContinue }
+    $lnkPath = Join-Path $dir 'ATMOS.lnk'
+    $s = $WshShell.CreateShortcut($lnkPath)
+    $s.TargetPath = $env:AB_TARGET_EXE
+    $s.WorkingDirectory = $env:AB_WORK_DIR
+    $s.IconLocation = "$($env:AB_ICON_PATH),0"
+    $s.Description = 'ATMOS - Publication Atomic Structure Studio'
+    $s.Save()
+    $created += $lnkPath
+}
+$created | ForEach-Object { Write-Output $_ }
+"""
+    env = os.environ.copy()
+    env["AB_DO_DESKTOP"] = "1" if desktop else "0"
+    env["AB_DO_START"] = "1" if start_menu else "0"
+    env["AB_DESKTOP_DIR"] = str(desktop_dir) if desktop_dir is not None else ""
+    env["AB_START_DIR"] = str(start_menu_dir) if start_menu_dir is not None else ""
+    env["AB_TARGET_EXE"] = str(exe_path)
+    env["AB_WORK_DIR"] = str(exe_path.parent)
+    env["AB_ICON_PATH"] = str(ico_path)
+
+    encoded_ps = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded_ps],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        env=env,
+        **_subprocess_no_window_kwargs(),
+    )
+    return [Path(line.strip()) for line in res.stdout.splitlines() if line.strip()]
+
+
+def _find_skill_source_dir() -> Path:
+    """Locate the packaged or repo ``skills/atmos`` directory."""
+    candidates = [
+        package_dir() / "skills" / "atmos",
+        package_root() / "skills" / "atmos",
+        Path.cwd() / "skills" / "atmos",
+    ]
+    for cand in candidates:
+        if (cand / "SKILL.md").is_file():
+            return cand.resolve()
+    raise FileNotFoundError("Could not locate atmos/SKILL.md.")
+
+
+def install_agent_skills(
+    target: str = "all",
+    home_dir: Path | None = None,
+    dest_dir: Path | None = None,
+) -> list[Path]:
+    """Install third-party agent skills/plugin for Antigravity, Claude Code, and OpenAI Codex."""
+    src_skill_dir = _find_skill_source_dir()
+    src_skill_md = src_skill_dir / "SKILL.md"
+    src_openai_yaml = src_skill_dir / "agents" / "openai.yaml"
+    logo_src = package_dir() / "assets" / "logo.png"
+
+    installed: list[Path] = []
+    if dest_dir is not None:
+        out_dir = Path(dest_dir).expanduser().resolve() / "atmos"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dst_md = out_dir / "SKILL.md"
+        shutil.copy2(src_skill_md, dst_md)
+        installed.append(dst_md)
+        if src_openai_yaml.is_file():
+            (out_dir / "agents").mkdir(parents=True, exist_ok=True)
+            dst_yaml = out_dir / "agents" / "openai.yaml"
+            shutil.copy2(src_openai_yaml, dst_yaml)
+            installed.append(dst_yaml)
+        return installed
+
+    base_home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
+    norm = str(target or "all").strip().lower()
+    targets = ("antigravity", "claude", "codex") if norm == "all" else (norm,)
+
+    for tgt in targets:
+        if tgt == "antigravity":
+            plug_dir = base_home / ".gemini" / "config" / "plugins" / "atmos-studio"
+            (plug_dir / "skills" / "atmos").mkdir(parents=True, exist_ok=True)
+            dst_md = plug_dir / "skills" / "atmos" / "SKILL.md"
+            shutil.copy2(src_skill_md, dst_md)
+            installed.append(dst_md)
+
+            root_manifest: dict[str, object] = {}
+            for cand_manifest in (package_root() / "plugin.json", Path.cwd() / "plugin.json"):
+                if cand_manifest.is_file():
+                    try:
+                        loaded = json.loads(cand_manifest.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            root_manifest = loaded
+                            break
+                    except Exception:
+                        pass
+            manifest = {
+                "name": str(root_manifest.get("name") or "atmos-studio"),
+                "displayName": str(root_manifest.get("displayName") or "ATMOS"),
+                "version": str(root_manifest.get("version") or "0.1.0"),
+                "description": str(
+                    root_manifest.get("description")
+                    or "ATMOS — Scriptable Blender Cycles and 60 Hz-targeted OpenGL atomic structure renderer for crystals, slabs, catalysts, and trajectories."
+                ),
+                "homepage": str(root_manifest.get("homepage") or "https://dilab-pnu.github.io/#software"),
+                "repository": str(root_manifest.get("repository") or "https://github.com/polar2251/atmos-studio"),
+                "suggestedPrompts": list(
+                    root_manifest.get("suggestedPrompts")
+                    or [
+                        "Render this CIF/POSCAR crystal with beveled coordination polyhedra in high-res Cycles PNG",
+                        "Create a companion style.json with glowing catalytic active sites and surface-split bicolor bonds",
+                        "Render a side-oblique slab figure with automatic Z-crop and transparent background",
+                    ]
+                ),
+            }
+            if logo_src.is_file():
+                (plug_dir / "assets").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(logo_src, plug_dir / "assets" / "logo.png")
+                manifest["logo"] = "assets/logo.png"
+                installed.append(plug_dir / "assets" / "logo.png")
+            plug_json = plug_dir / "plugin.json"
+            plug_json.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            installed.append(plug_json)
+            plug_readme = plug_dir / "README.md"
+            plug_readme.write_text(
+                "# ATMOS (`atmos-studio`) Plugin\n\n"
+                "Provides the `atmos` headless publication rendering skill for crystals, slabs, catalysts, and trajectories.\n",
+                encoding="utf-8",
+            )
+            installed.append(plug_readme)
+        elif tgt == "claude":
+            c_dir = base_home / ".claude" / "skills" / "atmos"
+            c_dir.mkdir(parents=True, exist_ok=True)
+            dst_md = c_dir / "SKILL.md"
+            shutil.copy2(src_skill_md, dst_md)
+            installed.append(dst_md)
+        elif tgt == "codex":
+            x_dir = base_home / ".codex" / "skills" / "atmos"
+            x_dir.mkdir(parents=True, exist_ok=True)
+            dst_md = x_dir / "SKILL.md"
+            shutil.copy2(src_skill_md, dst_md)
+            installed.append(dst_md)
+            if src_openai_yaml.is_file():
+                (x_dir / "agents").mkdir(parents=True, exist_ok=True)
+                dst_yaml = x_dir / "agents" / "openai.yaml"
+                shutil.copy2(src_openai_yaml, dst_yaml)
+                installed.append(dst_yaml)
+        else:
+            raise ValueError(f"Unsupported skill target: {target!r}")
+    return installed
+
+
+def cmd_install_skill(args: argparse.Namespace) -> int:
+    """Install ATMOS external agent skills for Antigravity, Claude Code, and Codex."""
+    paths = install_agent_skills(
+        target=getattr(args, "target", "all"),
+        dest_dir=getattr(args, "dest", None),
+    )
+    for p in paths:
+        print(f"Installed -> {p}")
+    return 0
+
+
+def cmd_install_desktop(args: argparse.Namespace) -> int:
+    """Build standalone .exe (optional) and create Desktop / Start Menu shortcuts."""
+    target = args.target_exe
+    if getattr(args, "build_exe", False):
+        target = build_standalone_exe(install_shortcuts=False)
+        print(f"Built standalone app -> {target}")
+    created = install_desktop_shortcut(
+        desktop=not args.no_desktop,
+        start_menu=not args.no_start_menu,
+        target_exe=target,
+    )
+    for p in created:
+        print(f"Created shortcut -> {p}")
+    return 0
+
+
+def cmd_gui(args: argparse.Namespace) -> int:
+    """Launch the standalone desktop GUI client."""
+    backend = getattr(args, "backend", "auto")
+    initial = str(args.input) if args.input else None
+    init_style = str(args.style) if getattr(args, "style", None) else None
+    init_view = str(args.view) if getattr(args, "view", None) else None
+    if backend in ("auto", "qt"):
+        try:
+            from atmos_studio.qt_gui import HAS_PYSIDE6, launch_qt_gui
+
+            if HAS_PYSIDE6:
+                return launch_qt_gui(initial_input=initial, initial_style=init_style, initial_view=init_view)
+            if backend == "qt":
+                raise RuntimeError("PySide6 backend requested but PySide6 is not installed.")
+        except Exception:
+            if backend == "qt":
+                raise
+
+    try:
+        from atmos_studio.gui import launch_gui
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "Desktop GUI requires PySide6 (recommended) or Tkinter. "
+            "Install with: pip install --upgrade PySide6 PyOpenGL"
+        ) from exc
+
+    return launch_gui(initial_input=initial)
+
+
+def gui_main(argv: list[str] | None = None) -> int:
+    """Entry point for GUI scripts (launches Qt OpenGL Studio without importing Tkinter upfront)."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if len(raw_argv) >= 2 and raw_argv[0] == "-m" and raw_argv[1] in ("atmos_studio.cli", "atmos_studio.cli"):
+        return main(raw_argv[2:])
+    parser = argparse.ArgumentParser(prog="atmos-gui", description="Launch ATMOS desktop GUI")
+    parser.add_argument("input", nargs="?", default=None, help="Optional structure file to prefill")
+    parser.add_argument("--style", default=None, help="Optional initial style name or style.json path")
+    parser.add_argument("--view", default=None, help="Optional initial view.json path")
+    parser.add_argument("--tk", action="store_true", help="Force legacy Tkinter desktop UI")
+    args = parser.parse_args(raw_argv)
+    if not args.tk:
+        try:
+            from atmos_studio.qt_gui import HAS_PYSIDE6, launch_qt_gui
+
+            if HAS_PYSIDE6:
+                return launch_qt_gui(
+                    initial_input=args.input,
+                    initial_style=args.style,
+                    initial_view=args.view,
+                )
+        except ImportError:
+            pass
+        except Exception:
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
+    try:
+        from atmos_studio.gui import launch_gui
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "Desktop GUI requires PySide6 (recommended) or Tkinter. "
+            "Install with: pip install --upgrade PySide6 PyOpenGL"
+        ) from exc
+    return launch_gui(initial_input=args.input)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="atmos", description="ATMOS — Publication atomic & crystal structure studio CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ren = sub.add_parser("render", help="Convert structure and render headlessly in Blender")
+    p_ren.add_argument("input", type=Path, help="Input structure file or neutral JSON")
+    p_ren.add_argument("--style", default="default", help="Style name (in styles/) or path to style JSON")
+    p_ren.add_argument("--view", default="iso", help="View preset (iso, side-oblique, a, b, c) or view.json")
+    p_ren.add_argument("--out", "-o", type=Path, default=None, help="Output PNG path")
+    p_ren.add_argument("--save-blend", type=Path, default=None, help="Save Blender .blend scene")
+    p_ren.add_argument("--replicate", nargs=3, type=int, default=[1, 1, 1], metavar=("NX", "NY", "NZ"))
+    p_ren.add_argument("--crop-z", default=None, help="auto or bot,top margin in Angstrom")
+    p_ren.add_argument("--resolution", nargs=2, type=int, default=None, metavar=("W", "H"))
+    p_ren.add_argument("--samples", type=int, default=None, help="Override Cycles samples")
+    p_ren.add_argument("--bonds", choices=["table", "auto", "none"], default=None)
+    p_ren.add_argument("--bond-color", choices=["style", "single", "bicolor"], default=None)
+    p_ren.add_argument("--radius-scale", type=float, default=1.0, help="Scale factor for atom sphere radii")
+    p_ren.add_argument("--no-cell", action="store_true", help="Hide periodic cell wireframe")
+    p_ren.add_argument(
+        "--polyhedra",
+        choices=["style", "auto", "none"],
+        default="style",
+        help="Coordination polyhedra mode (style: follow style.json, auto: detect automatically, none: disable)",
+    )
+    p_ren.add_argument(
+        "--background",
+        default=None,
+        help="Final PNG background compositing (transparent, white, dark, or #RRGGBB)",
+    )
+    p_ren.add_argument("--raw-rgba", action="store_true", help=argparse.SUPPRESS)
+    p_ren.add_argument("--fit-view", action="store_true", help="Re-fit view.json camera orientation to structure")
+    p_ren.add_argument("--format", default=None, help="Explicit ASE format override")
+    p_ren.add_argument("--type-map", default=None, help="LAMMPS type map, e.g. '1:Al,2:C,3:H'")
+    p_ren.add_argument("--lammps-style", default=None, help="LAMMPS atom_style override")
+    p_ren.add_argument("--no-wrap", action="store_true", help="Disable periodic wrapping")
+    p_ren.add_argument("--index", default="-1", help="ASE frame index (default: -1)")
+    p_ren.add_argument("--blender", default=None, help="Path to blender executable")
+    p_ren.add_argument(
+        "--atom-style",
+        type=str.lower,
+        choices=["vdw", "ball-and-stick", "licorice"],
+        default=None,
+        help="Display radius preset: vdw (Bondi/ASE), ball-and-stick, or licorice",
+    )
+    p_ren.add_argument(
+        "--texture",
+        type=str.lower,
+        choices=["studio", "chalk", "flat", "metallic", "glossy"],
+        default=None,
+        help="Surface material finish preset",
+    )
+    p_ren.add_argument(
+        "--atom-color",
+        nargs="+",
+        default=None,
+        metavar="SPEC",
+        help="Override colors per element or atom index, e.g. Pt=#D0D0E0 0,1=#FF5500",
+    )
+    p_ren.add_argument(
+        "--atom-material",
+        nargs="+",
+        default=None,
+        metavar="SPEC",
+        help="Override material finish per element or atom index (studio|chalk|flat|metallic|glossy), e.g. C=glossy 0=chalk",
+    )
+    p_ren.add_argument(
+        "--atom-style-override",
+        nargs="+",
+        default=None,
+        metavar="SPEC",
+        help="Override display style per element or atom index (vdw|ball-and-stick|licorice|default), e.g. 0,1=ball-and-stick",
+    )
+    p_ren.add_argument("--zoom", type=float, default=None, help="Camera zoom magnification (>1 zooms in, <1 zooms out)")
+    p_ren.add_argument("--orbit", nargs=2, type=float, default=None, metavar=("YAW_DEG", "PITCH_DEG"), help="Relative camera orbit in degrees")
+    p_ren.add_argument("--center-element", nargs="+", default=None, metavar="EL", help="Center camera target on specified element(s)")
+    p_ren.add_argument("--focus-element", nargs="+", default=None, metavar="EL", help="Lock Bokeh DOF focal plane on specified element(s)")
+    p_ren.add_argument("--dof-blur", type=float, default=None, help="Enable Bokeh DOF blur strength (0.05..2.0)")
+    p_ren.add_argument("--dof-fstop", type=float, default=None, help="Enable Bokeh DOF aperture f-stop (e.g. 2.4)")
+    p_ren.add_argument("--light-element", nargs="+", default=None, metavar="EL", help="Turn element atom(s) into point light sources with glow halo")
+    p_ren.add_argument("--light-color", default=None, help="Emitter color (#RRGGBB or auto)")
+    p_ren.add_argument("--light-power", type=float, default=None, help="Emitter intensity multiplier (0.2..3.0)")
+    p_ren.add_argument("--light-halo", type=float, default=None, help="Optical radial halo strength (0.0..2.5)")
+    p_ren.set_defaults(func=cmd_render)
+
+    p_insp = sub.add_parser("inspect", help="Inspect formula, elements, site labels, cell, and companion files")
+    p_insp.add_argument("input", type=Path, help="Input structure file or neutral JSON")
+    p_insp.add_argument("--format", default=None)
+    p_insp.add_argument("--type-map", default=None)
+    p_insp.add_argument("--lammps-style", default=None)
+    p_insp.add_argument("--replicate", nargs=3, type=int, default=[1, 1, 1], metavar=("NX", "NY", "NZ"))
+    p_insp.add_argument("--no-wrap", action="store_true")
+    p_insp.add_argument("--index", default="-1")
+    p_insp.add_argument("--json", action="store_true", help="Output structured JSON metadata")
+    p_insp.set_defaults(func=cmd_inspect)
+
+    p_conv = sub.add_parser("convert", help="Convert structure file to neutral JSON via ASE")
+    p_conv.add_argument("input", type=Path)
+    p_conv.add_argument("-o", "--out", type=Path, required=True)
+    p_conv.add_argument("--format", default=None)
+    p_conv.add_argument("--type-map", default=None)
+    p_conv.add_argument("--lammps-style", default=None)
+    p_conv.add_argument("--replicate", nargs=3, type=int, default=[1, 1, 1], metavar=("NX", "NY", "NZ"))
+    p_conv.add_argument("--no-wrap", action="store_true")
+    p_conv.add_argument("--index", default="-1")
+    p_conv.set_defaults(func=cmd_convert)
+
+    p_sty = sub.add_parser("styles", help="List available built-in styles")
+    p_sty.set_defaults(func=cmd_styles)
+
+    p_inst = sub.add_parser("install-addon", help="Install the GUI N-panel addon into Blender")
+    p_inst.add_argument("--blender", default=None, help="Path to blender executable")
+    p_inst.add_argument("--addons-dir", type=Path, default=None, help="Override target addons directory")
+    p_inst.add_argument("--zip", type=Path, default=None, help="Export a standalone addon .zip instead of installing")
+    p_inst.add_argument("--no-enable", action="store_true", help="Copy files without enabling in Blender preferences")
+    p_inst.set_defaults(func=cmd_install_addon)
+
+    p_gui = sub.add_parser("gui", help="Launch the standalone desktop GUI client")
+    p_gui.add_argument("input", nargs="?", type=Path, default=None, help="Optional structure file to prefill")
+    p_gui.add_argument("--style", default=None, help="Optional initial style name or style.json path")
+    p_gui.add_argument("--view", default=None, help="Optional initial view.json path")
+    p_gui.add_argument(
+        "--backend",
+        choices=["auto", "qt", "tk"],
+        default="auto",
+        help="Desktop GUI toolkit backend (default: auto -> PySide6/OpenGL with Tk fallback)",
+    )
+    p_gui.set_defaults(func=cmd_gui)
+
+    p_desk = sub.add_parser("install-desktop", help="Install Desktop and Start Menu shortcuts (and optional standalone .exe)")
+    p_desk.add_argument("--build-exe", action="store_true", help="Build standalone AtmosStudio.exe bundle via PyInstaller")
+    p_desk.add_argument("--target-exe", type=Path, default=None, help="Explicit executable path for shortcut target")
+    p_desk.add_argument("--no-desktop", action="store_true", help="Skip creating the Desktop shortcut")
+    p_desk.add_argument("--no-start-menu", action="store_true", help="Skip creating the Start Menu shortcut")
+    p_desk.set_defaults(func=cmd_install_desktop)
+
+    p_skill = sub.add_parser("install-skill", help="Install external agent skill for Antigravity, Claude Code, and Codex")
+    p_skill.add_argument(
+        "--target",
+        choices=["all", "antigravity", "claude", "codex"],
+        default="all",
+        help="Target agent runtime (default: all)",
+    )
+    p_skill.add_argument("--dest", type=Path, default=None, help="Override destination directory (copies atmos skill folder)")
+    p_skill.set_defaults(func=cmd_install_skill)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "render" and args.out is None and args.save_blend is None:
+        parser.error("render requires at least --out or --save-blend")
+    return int(args.func(args))
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

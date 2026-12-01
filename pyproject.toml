@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "atmos-studio"
 version = "0.1.0"
-description = "ATMOS — Publication-quality atomic & crystal structure studio using ASE, OpenGL, and Blender Cycles"
+description = "ATMOS — Scriptable OpenGL and Blender Cycles studio for atomistic and crystal visualization"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.10"
 authors = [
     { name = "Huiyeol Lee" },
@@ -26,7 +27,6 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -58,18 +58,15 @@ qt = [
 ]
 
 [project.scripts]
-atmos = "atomic_blender.cli:main"
-atmos-studio = "atomic_blender.cli:main"
-atomic-blender = "atomic_blender.cli:main"
+atmos = "atmos_studio.cli:main"
+atmos-studio = "atmos_studio.cli:main"
 
 [project.gui-scripts]
-atmos-gui = "atomic_blender.cli:gui_main"
-AtmosStudio = "atomic_blender.cli:gui_main"
-atomic-blender-gui = "atomic_blender.cli:gui_main"
-AtomicBlenderStudio = "atomic_blender.cli:gui_main"
+atmos-gui = "atmos_studio.cli:gui_main"
+AtmosStudio = "atmos_studio.cli:gui_main"
 
 [tool.setuptools.packages.find]
-include = ["atomic_blender*", "atmos_studio*"]
+include = ["atmos_studio*"]
 
 [tool.setuptools.package-data]
-atomic_blender = ["styles/*.json", "addon/atomic_blender_studio/*.py", "assets/*", "skills/*/*.md", "skills/*/*/*.yaml"]
+atmos_studio = ["styles/*.json", "addon/atmos_studio/*.py", "assets/*", "skills/*/*.md", "skills/*/*/*.yaml"]

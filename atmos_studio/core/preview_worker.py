@@ -9,7 +9,7 @@ import subprocess
 import threading
 from typing import Any
 
-from atomic_blender.cli import package_dir
+from atmos_studio.cli import package_dir
 
 
 class BlenderPreviewWorker:
