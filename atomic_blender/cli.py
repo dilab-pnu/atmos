@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import glob
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import zipfile
 from pathlib import Path
 
@@ -219,7 +222,7 @@ def _postprocess_rendered_png(
 
 def cmd_render(args: argparse.Namespace) -> int:
     style_path = resolve_style_path(args.style)
-    style_dict = json.loads(style_path.read_text(encoding="utf-8"))
+    style_dict = copy.deepcopy(json.loads(style_path.read_text(encoding="utf-8")))
     blender_exe = find_blender_executable(args.blender)
     scene_script = package_dir() / "scene_builder.py"
 
@@ -233,21 +236,89 @@ def cmd_render(args: argparse.Namespace) -> int:
         )
         if is_plain_json:
             neutral_json = args.input.resolve()
-            payload = json.loads(neutral_json.read_text(encoding="utf-8"))
+            payload = dict(json.loads(neutral_json.read_text(encoding="utf-8")))
         else:
             from atomic_blender.convert import convert_file
 
             neutral_json = tmp_path / "structure.json"
-            payload = convert_file(
-                input_path=args.input,
-                output_json=neutral_json,
-                fmt=args.format,
-                type_map=args.type_map,
-                lammps_style=args.lammps_style,
-                replicate=tuple(args.replicate),
-                wrap=not args.no_wrap,
-                index=int(args.index) if args.index.lstrip("-").isdigit() else args.index,
+            payload = dict(
+                convert_file(
+                    input_path=args.input,
+                    output_json=neutral_json,
+                    fmt=args.format,
+                    type_map=args.type_map,
+                    lammps_style=args.lammps_style,
+                    replicate=tuple(args.replicate),
+                    wrap=not args.no_wrap,
+                    index=int(args.index) if args.index.lstrip("-").isdigit() else args.index,
+                )
             )
+
+        eff_style_path = style_path
+        style_dirty = False
+        eff_radius_scale = float(args.radius_scale)
+        eff_bonds = args.bonds
+
+        atom_style = getattr(args, "atom_style", None)
+        if atom_style == "vdw":
+            style_dict.setdefault("elements", {})["radius_mode"] = "vdw"
+            style_dirty = True
+            if eff_bonds is None:
+                eff_bonds = "none"
+        elif atom_style == "ball-and-stick":
+            elems_cfg = style_dict.get("elements")
+            if isinstance(elems_cfg, dict) and "radius_mode" in elems_cfg:
+                elems_cfg.pop("radius_mode", None)
+                style_dirty = True
+            if eff_bonds is None:
+                eff_bonds = "table"
+        elif atom_style == "licorice":
+            elems_cfg = style_dict.get("elements")
+            if isinstance(elems_cfg, dict) and "radius_mode" in elems_cfg:
+                elems_cfg.pop("radius_mode", None)
+                style_dirty = True
+            eff_radius_scale *= 0.45
+            if eff_bonds is None:
+                eff_bonds = "table"
+
+        tex_name = getattr(args, "texture", None)
+        if tex_name:
+            from atomic_blender.core.config import MATERIAL_FINISH_PRESETS
+
+            fin_overrides = MATERIAL_FINISH_PRESETS.get(str(tex_name).lower())
+            if fin_overrides:
+                mat = style_dict.setdefault("material", {})
+                mat.update(fin_overrides)
+                for sub_key in ("metal", "nonmetal"):
+                    if isinstance(mat.get(sub_key), dict):
+                        for k_fin, v_fin in fin_overrides.items():
+                            if k_fin != "ao_factor":
+                                mat[sub_key][k_fin] = v_fin
+                style_dirty = True
+
+        payload_dirty = False
+        light_els = getattr(args, "light_element", None)
+        if light_els:
+            from atomic_blender.elements import resolve_style_light_sources
+
+            style_dict.setdefault("light_sources", []).append(
+                {
+                    "element": list(light_els),
+                    "color": getattr(args, "light_color", None) or "auto",
+                    "intensity": float(args.light_power if getattr(args, "light_power", None) is not None else 1.0),
+                    "halo": float(args.light_halo if getattr(args, "light_halo", None) is not None else 1.0),
+                }
+            )
+            style_dict_lights = resolve_style_light_sources(
+                payload.get("symbols", []),
+                style_dict,
+                payload.get("light_sources"),
+                payload.get("site_labels"),
+                payload.get("colors"),
+            )
+            payload["light_sources"] = style_dict_lights
+            style_dirty = True
+            payload_dirty = True
 
         poly_mode = str(getattr(args, "polyhedra", "style") or "style").lower()
         poly_cfg = style_dict.get("polyhedra", {})
@@ -256,15 +327,12 @@ def cmd_render(args: argparse.Namespace) -> int:
             poly_mode == "auto"
             or (poly_mode == "style" and style_poly_enabled and "polyhedra" not in payload)
         )
-        payload_dirty = False
         if poly_mode == "none" and "polyhedra" in payload:
-            payload = dict(payload)
             payload.pop("polyhedra", None)
             payload_dirty = True
         elif need_poly_compute:
             from atomic_blender.viewport3d import find_coordination_polyhedra
 
-            payload = dict(payload)
             payload["polyhedra"] = find_coordination_polyhedra(
                 payload.get("symbols", []),
                 payload.get("positions", []),
@@ -273,6 +341,106 @@ def cmd_render(args: argparse.Namespace) -> int:
                 pbc=payload.get("pbc"),
             )
             payload_dirty = True
+
+        eff_view_arg = str(args.view)
+        eff_fit_view = bool(args.fit_view)
+        need_cam_override = any(
+            v is not None
+            for v in (
+                getattr(args, "zoom", None),
+                getattr(args, "orbit", None),
+                getattr(args, "center_element", None),
+                getattr(args, "focus_element", None),
+                getattr(args, "dof_blur", None),
+                getattr(args, "dof_fstop", None),
+            )
+        )
+        if need_cam_override:
+            import numpy as np
+            from atomic_blender.viewport3d import ViewportScene, preset_to_quat, quat_to_axes
+
+            def_res = (style_dict.get("camera", {}) or {}).get("default_resolution", [1400, 1400])
+            res_w, res_h = (int(args.resolution[0]), int(args.resolution[1])) if args.resolution else (int(def_res[0]), int(def_res[1]))
+            aspect = res_w / max(1, res_h)
+            crop_z = _parse_crop_z_opt(args.crop_z)
+            vp = ViewportScene.from_neutral_dict(
+                payload,
+                style=style_dict,
+                radius_scale=eff_radius_scale,
+                bonds_mode=eff_bonds,
+                bond_color=args.bond_color,
+                show_cell=not args.no_cell,
+            )
+            view_p = Path(eff_view_arg)
+            if view_p.is_file():
+                vd = json.loads(view_p.read_text(encoding="utf-8"))
+                vp.apply_view_dict(vd, aspect=aspect, crop_z=crop_z, fit_override=eff_fit_view)
+            else:
+                q = preset_to_quat(eff_view_arg, vp.cell_vecs if vp.has_cell else None)
+                vp.fit_camera(quat=q, aspect=aspect, crop_z=crop_z)
+
+            center_els = getattr(args, "center_element", None)
+            if center_els:
+                el_set = {str(e).strip() for e in center_els}
+                syms = payload.get("symbols", [])
+                pos = payload.get("positions", [])
+                pts = [pos[i] for i, sym in enumerate(syms) if str(sym) in el_set and i < len(pos)]
+                if pts:
+                    vp.target = np.mean(np.asarray(pts, dtype=np.float64), axis=0)
+
+            orbit_deg = getattr(args, "orbit", None)
+            if orbit_deg is not None and len(orbit_deg) == 2:
+                vp.orbit(math.radians(float(orbit_deg[0])), math.radians(float(orbit_deg[1])))
+
+            zoom_val = getattr(args, "zoom", None)
+            if zoom_val is not None and float(zoom_val) > 0.0:
+                vp.zoom(1.0 / float(zoom_val))
+
+            focus_els = getattr(args, "focus_element", None)
+            dof_blur = getattr(args, "dof_blur", None)
+            dof_fstop = getattr(args, "dof_fstop", None)
+            if focus_els or dof_blur is not None or dof_fstop is not None:
+                fp: np.ndarray | None = None
+                if focus_els:
+                    f_set = {str(e).strip() for e in focus_els}
+                    syms = payload.get("symbols", [])
+                    pos = payload.get("positions", [])
+                    pts_f = [pos[i] for i, sym in enumerate(syms) if str(sym) in f_set and i < len(pos)]
+                    if pts_f:
+                        fp = np.mean(np.asarray(pts_f, dtype=np.float64), axis=0)
+                _, _, back = quat_to_axes(vp.quat)
+                offset = float(np.dot(fp - vp.target, back)) if fp is not None else 0.0
+                if dof_blur is not None:
+                    blur_v = max(0.05, min(2.0, float(dof_blur)))
+                elif dof_fstop is not None:
+                    blur_v = max(0.15, min(2.0, 2.4 / max(0.5, float(dof_fstop))))
+                else:
+                    blur_v = 0.6
+                aperture = round(0.12 * blur_v, 5)
+                dof_dict: dict[str, Any] = {
+                    "enabled": True,
+                    "focus_offset": round(offset, 3),
+                    "aperture": aperture,
+                }
+                if fp is not None:
+                    dof_dict["focus_point"] = [round(float(v), 5) for v in fp]
+                payload["dof"] = dof_dict
+                payload_dirty = True
+                vp.dof_enabled = True
+                vp.dof_focus_offset = offset
+                vp.dof_aperture = aperture
+                if dof_fstop is not None:
+                    vp.dof_fstop = float(dof_fstop)
+
+            eff_view_path = tmp_path / "cli_view.json"
+            eff_view_path.write_text(json.dumps(vp.to_view_dict(res_w, res_h), indent=2), encoding="utf-8")
+            eff_view_arg = str(eff_view_path)
+            eff_fit_view = False
+
+        if style_dirty:
+            eff_style_path = tmp_path / "cli_style.json"
+            eff_style_path.write_text(json.dumps(style_dict, indent=2), encoding="utf-8")
+
         if payload_dirty:
             neutral_json = tmp_path / "structure.json"
             neutral_json.write_text(json.dumps(payload), encoding="utf-8")
@@ -287,9 +455,9 @@ def cmd_render(args: argparse.Namespace) -> int:
             "--structure",
             str(neutral_json),
             "--style",
-            str(style_path),
+            str(eff_style_path),
             "--view",
-            args.view,
+            eff_view_arg,
         ]
         if args.out is not None:
             blender_args.extend(["--out", str(args.out.resolve())])
@@ -301,15 +469,15 @@ def cmd_render(args: argparse.Namespace) -> int:
             blender_args.extend(["--resolution", str(args.resolution[0]), str(args.resolution[1])])
         if args.samples is not None:
             blender_args.extend(["--samples", str(args.samples)])
-        if args.bonds is not None:
-            blender_args.extend(["--bonds", args.bonds])
+        if eff_bonds is not None:
+            blender_args.extend(["--bonds", eff_bonds])
         if args.bond_color is not None:
             blender_args.extend(["--bond-color", args.bond_color])
-        if args.radius_scale != 1.0:
-            blender_args.extend(["--radius-scale", str(args.radius_scale)])
+        if eff_radius_scale != 1.0:
+            blender_args.extend(["--radius-scale", str(eff_radius_scale)])
         if args.no_cell:
             blender_args.append("--no-cell")
-        if args.fit_view:
+        if eff_fit_view:
             blender_args.append("--fit-view")
 
         # Ensure Blender Python can import atomic_blender.*
@@ -320,8 +488,82 @@ def cmd_render(args: argparse.Namespace) -> int:
 
         proc = subprocess.run(blender_args, env=env, **_subprocess_no_window_kwargs())
         if proc.returncode == 0 and args.out is not None and not getattr(args, "raw_rgba", False):
-            _postprocess_rendered_png(args.out.resolve(), payload, style_dict, args)
+            post_args = argparse.Namespace(**vars(args))
+            post_args.view = eff_view_arg
+            post_args.fit_view = eff_fit_view
+            post_args.radius_scale = eff_radius_scale
+            post_args.bonds = eff_bonds
+            _postprocess_rendered_png(args.out.resolve(), payload, style_dict, post_args)
         return proc.returncode
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    """Inspect a structure file and output formula, elements, site_labels, cell, and companion files."""
+    from collections import Counter
+
+    in_path = args.input.expanduser().resolve()
+    if in_path.suffix.lower() == ".json" and tuple(args.replicate) == (1, 1, 1) and not args.no_wrap and not args.format:
+        payload = json.loads(in_path.read_text(encoding="utf-8"))
+    else:
+        from atomic_blender.convert import convert_file
+
+        with tempfile.TemporaryDirectory(prefix="atomic_inspect_") as tmpdir:
+            payload = convert_file(
+                input_path=in_path,
+                output_json=Path(tmpdir) / "inspect.json",
+                fmt=args.format,
+                type_map=args.type_map,
+                lammps_style=args.lammps_style,
+                replicate=tuple(args.replicate),
+                wrap=not args.no_wrap,
+                index=int(args.index) if args.index.lstrip("-").isdigit() else args.index,
+            )
+
+    syms = [str(s) for s in payload.get("symbols", [])]
+    pos = payload.get("positions", [])
+    counts = dict(Counter(syms))
+    formula = "".join(f"{el}{cnt if cnt > 1 else ''}" for el, cnt in counts.items())
+    site_labels = payload.get("site_labels") or []
+    unique_sites = sorted({str(s) for s in site_labels if str(s or "").strip()})
+    zs = [float(p[2]) for p in pos if len(p) >= 3]
+    has_cell = bool(payload.get("has_cell", False))
+    cell_lengths = None
+    cell_angles = None
+    if has_cell and payload.get("cell") is not None:
+        from atomic_blender.viewport3d import compute_cell_parameters
+
+        la, lb, lc, al, be, ga = compute_cell_parameters(payload["cell"])
+        cell_lengths = [round(la, 4), round(lb, 4), round(lc, 4)]
+        cell_angles = [round(al, 2), round(be, 2), round(ga, 2)]
+
+    comp_style = in_path.with_suffix(".style.json")
+    comp_view = in_path.with_suffix(".view.json")
+    info = {
+        "input": str(in_path),
+        "formula": formula,
+        "atom_count": len(syms),
+        "element_counts": counts,
+        "unique_site_labels": unique_sites,
+        "has_cell": has_cell,
+        "pbc": list(payload.get("pbc", [False, False, False])),
+        "cell_lengths": cell_lengths,
+        "cell_angles": cell_angles,
+        "z_min": round(min(zs), 4) if zs else 0.0,
+        "z_max": round(max(zs), 4) if zs else 0.0,
+        "companion_style": str(comp_style) if comp_style.is_file() else None,
+        "companion_view": str(comp_view) if comp_view.is_file() else None,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(info, indent=2))
+    else:
+        print(f"{in_path.name}: {formula} ({len(syms)} atoms) | pbc={info['pbc']} | z=[{info['z_min']}, {info['z_max']}] Å")
+        if cell_lengths:
+            print(f"  cell: a={cell_lengths[0]} b={cell_lengths[1]} c={cell_lengths[2]} Å | angles={cell_angles}°")
+        if unique_sites:
+            print(f"  site_labels: {', '.join(unique_sites)}")
+        if info["companion_style"] or info["companion_view"]:
+            print(f"  companions: style={info['companion_style']} view={info['companion_view']}")
+    return 0
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
@@ -1402,7 +1644,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--no-wrap", action="store_true", help="Disable periodic wrapping")
     p_ren.add_argument("--index", default="-1", help="ASE frame index (default: -1)")
     p_ren.add_argument("--blender", default=None, help="Path to blender executable")
+    p_ren.add_argument(
+        "--atom-style",
+        type=str.lower,
+        choices=["vdw", "ball-and-stick", "licorice"],
+        default=None,
+        help="Display radius preset: vdw (Bondi/ASE), ball-and-stick, or licorice",
+    )
+    p_ren.add_argument(
+        "--texture",
+        type=str.lower,
+        choices=["studio", "chalk", "flat", "metallic"],
+        default=None,
+        help="Surface material finish preset",
+    )
+    p_ren.add_argument("--zoom", type=float, default=None, help="Camera zoom magnification (>1 zooms in, <1 zooms out)")
+    p_ren.add_argument("--orbit", nargs=2, type=float, default=None, metavar=("YAW_DEG", "PITCH_DEG"), help="Relative camera orbit in degrees")
+    p_ren.add_argument("--center-element", nargs="+", default=None, metavar="EL", help="Center camera target on specified element(s)")
+    p_ren.add_argument("--focus-element", nargs="+", default=None, metavar="EL", help="Lock Bokeh DOF focal plane on specified element(s)")
+    p_ren.add_argument("--dof-blur", type=float, default=None, help="Enable Bokeh DOF blur strength (0.05..2.0)")
+    p_ren.add_argument("--dof-fstop", type=float, default=None, help="Enable Bokeh DOF aperture f-stop (e.g. 2.4)")
+    p_ren.add_argument("--light-element", nargs="+", default=None, metavar="EL", help="Turn element atom(s) into point light sources with glow halo")
+    p_ren.add_argument("--light-color", default=None, help="Emitter color (#RRGGBB or auto)")
+    p_ren.add_argument("--light-power", type=float, default=None, help="Emitter intensity multiplier (0.2..3.0)")
+    p_ren.add_argument("--light-halo", type=float, default=None, help="Optical radial halo strength (0.0..2.5)")
     p_ren.set_defaults(func=cmd_render)
+
+    p_insp = sub.add_parser("inspect", help="Inspect formula, elements, site labels, cell, and companion files")
+    p_insp.add_argument("input", type=Path, help="Input structure file or neutral JSON")
+    p_insp.add_argument("--format", default=None)
+    p_insp.add_argument("--type-map", default=None)
+    p_insp.add_argument("--lammps-style", default=None)
+    p_insp.add_argument("--replicate", nargs=3, type=int, default=[1, 1, 1], metavar=("NX", "NY", "NZ"))
+    p_insp.add_argument("--no-wrap", action="store_true")
+    p_insp.add_argument("--index", default="-1")
+    p_insp.add_argument("--json", action="store_true", help="Output structured JSON metadata")
+    p_insp.set_defaults(func=cmd_inspect)
 
     p_conv = sub.add_parser("convert", help="Convert structure file to neutral JSON via ASE")
     p_conv.add_argument("input", type=Path)

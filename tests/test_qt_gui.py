@@ -789,6 +789,48 @@ class TestQtGui(unittest.TestCase):
             win.close()
             self.app.processEvents()
 
+    def test_in_app_agent_executes_unified_cli_and_style_json(self) -> None:
+        from atomic_blender.qt_gui import AtomicStudioQtWindow
+
+        win = AtomicStudioQtWindow(
+            prompt_missing_blender=False,
+            enable_welcome_cycles=False,
+        )
+        win._preview_worker.request = lambda _payload: None  # type: ignore[method-assign]
+        try:
+            win.load_builtin_sample("water_box")
+            ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+            self.assertTrue(ok)
+            assert win._vp_scene is not None
+            orig_ortho = float(win._vp_scene.ortho_scale)
+            orig_r_o = float(win._vp_scene.radii[0])
+
+            applied = win.apply_ai_actions([
+                {
+                    "action": "cli",
+                    "cmd": "atomic-blender render --radius-scale 1.2 --zoom 1.5 --focus-element O --dof-blur 0.7 --light-element O --light-halo 1.2",
+                },
+                {
+                    "action": "apply_style_json",
+                    "style": {"material": {"coat_weight": 0.42}},
+                },
+            ])
+            self.app.processEvents()
+            self.assertGreaterEqual(applied, 5)
+            self.assertAlmostEqual(float(win._vp_scene.radii[0]), orig_r_o * 1.2, places=3)
+            self.assertLess(float(win._vp_scene.ortho_scale), orig_ortho * 0.8)
+            self.assertTrue(win.chk_dof.isChecked())
+            self.assertGreaterEqual(len(win._light_atom_indices), 1)
+            self.assertAlmostEqual(win._ai_style_overrides["material"]["coat_weight"], 0.42)
+
+            win.undo()
+            self.app.processEvents()
+            self.assertFalse(win.chk_dof.isChecked())
+            self.assertAlmostEqual(float(win._vp_scene.ortho_scale), orig_ortho, places=3)
+        finally:
+            win.close()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

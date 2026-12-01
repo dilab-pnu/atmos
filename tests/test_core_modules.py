@@ -221,6 +221,46 @@ class TestCoreModules(unittest.TestCase):
             self.assertIn("--available-tools", cmd_used)
             self.assertEqual(m_run.call_args.kwargs.get("input"), "Test\n---multiline")
 
+    def test_translate_cli_to_actions_and_unified_response(self) -> None:
+        cli_actions = core.translate_cli_to_actions(
+            "atomic-blender render --atom-style ball-and-stick --radius-scale 1.35 "
+            "--zoom 1.5 --orbit 15 -10 --focus-element O --dof-blur 0.75 "
+            "--light-element O --light-power 1.4 --light-halo 1.25 --polyhedra auto"
+        )
+        kinds = [a["action"] for a in cli_actions]
+        self.assertIn("set_display", kinds)
+        self.assertIn("set_polyhedra", kinds)
+        self.assertIn("set_camera", kinds)
+        self.assertIn("set_light_source", kinds)
+        self.assertIn("set_dof", kinds)
+        cam_a = next(a for a in cli_actions if a["action"] == "set_camera")
+        self.assertAlmostEqual(cam_a["zoom"], 1.5)
+        self.assertEqual(cam_a["orbit_deg"], [15.0, -10.0])
+        dof_a = next(a for a in cli_actions if a["action"] == "set_dof")
+        self.assertTrue(dof_a["enabled"])
+        self.assertEqual(dof_a["focus_elements"], ["O"])
+        self.assertAlmostEqual(dof_a["blur"], 0.75)
+
+        rep, acts = core.parse_ai_response(
+            '{"reply": "Updated via CLI", '
+            '"cli": ["atomic-blender render --zoom 1.4 --focus-element O --dof-blur 0.6"], '
+            '"style": {"bonds": {"bicolor_split": "surface"}}, '
+            '"actions": [{"action": "select_atoms", "mode": "elements", "elements": ["O"]}]}'
+        )
+        self.assertEqual(rep, "Updated via CLI")
+        act_kinds = [a["action"] for a in acts]
+        self.assertIn("set_camera", act_kinds)
+        self.assertIn("set_dof", act_kinds)
+        self.assertIn("apply_style_json", act_kinds)
+        self.assertIn("select_atoms", act_kinds)
+
+        bash_rep, bash_acts = core.parse_ai_response(
+            "```bash\natomic-blender render --radius-scale 1.4 --focus-element O --dof-blur 0.8\n```"
+        )
+        self.assertTrue(any(a["action"] == "set_display" and a.get("scale") == 1.4 for a in bash_acts))
+        self.assertTrue(any(a["action"] == "set_dof" and a.get("focus_elements") == ["O"] for a in bash_acts))
+        self.assertIn("atomic-blender render", bash_rep)
+
 
 if __name__ == "__main__":
     unittest.main()

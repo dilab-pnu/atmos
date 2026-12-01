@@ -12,6 +12,7 @@ from atomic_blender.core.ai_copilot import (
     probe_providers_auth,
     run_ai_copilot_turn,
     save_ai_key,
+    translate_cli_to_actions,
 )
 from atomic_blender.core.clipboard import copy_pil_image_to_clipboard, open_folder
 from atomic_blender.core.config import (
@@ -76,5 +77,6 @@ __all__ = [
     "run_ai_copilot_turn",
     "save_ai_key",
     "select_path_strip_indices",
+    "translate_cli_to_actions",
     "validate_gui_config",
 ]
