@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 from typing import Any
+from urllib.parse import quote
 
 import numpy as np
 
@@ -346,3 +348,70 @@ def inspect_structure_summary(
             f"{la:.2f}×{lb:.2f}×{lc:.2f} Å ({alpha:.1f}°, {beta:.1f}°, {gamma:.1f}°) | PBC={pbc_str}"
         )
     return f"{formula} | {len(atoms)} atoms ({elems}) | no periodic cell"
+
+
+REPORT_EMAIL = "yeol1389@gmail.com"
+REPORT_GITHUB_ISSUES_URL = "https://github.com/polar2251/atmos-studio/issues/new"
+
+
+def _sanitize_report_text(text: str) -> str:
+    """Redact accidental API key tokens from user-submitted bug report content."""
+    s = str(text or "")
+    s = re.sub(r"AIza[0-9A-Za-z_\-]{16,}", "[REDACTED_KEY]", s)
+    s = re.sub(r"sk-[0-9A-Za-z_\-]{16,}", "[REDACTED_KEY]", s)
+    return s
+
+
+def build_bug_report_payload(
+    category: str = "Bug Report",
+    summary: str = "",
+    details: str = "",
+    diagnostics: dict[str, Any] | None = None,
+    include_diagnostics: bool = True,
+    recipient_email: str = REPORT_EMAIL,
+) -> dict[str, str]:
+    """Build sanitized email (mailto & Gmail compose), GitHub Issue URLs, and full report text."""
+    cat = str(category or "Bug Report").strip() or "Bug Report"
+    clean_summary = _sanitize_report_text(summary).strip() or "Issue / Feedback"
+    clean_details = _sanitize_report_text(details).strip() or "(No additional description provided)"
+    recipient = str(recipient_email or REPORT_EMAIL).strip() or REPORT_EMAIL
+    subject = f"[ATMOS {cat}] {clean_summary}"
+
+    lines = [
+        f"Category: {cat}",
+        f"Summary: {clean_summary}",
+        "",
+        "Description:",
+        clean_details,
+    ]
+    if include_diagnostics and isinstance(diagnostics, dict) and diagnostics:
+        lines.extend(["", "--- Environment Diagnostics ---"])
+        for k, v in diagnostics.items():
+            val_txt = _sanitize_report_text(str(v or "")).strip()
+            if not val_txt:
+                continue
+            if "\n" in val_txt:
+                lines.append(f"{k}:")
+                lines.append(val_txt)
+            else:
+                lines.append(f"{k}: {val_txt}")
+
+    body = "\n".join(lines).strip()
+    url_body = body
+    max_url_chars = 1800
+    if len(url_body) > max_url_chars:
+        suffix = "\n\n[Truncated — use Copy Report for full log]"
+        url_body = url_body[: max(200, max_url_chars - len(suffix))].rstrip() + suffix
+
+    q_sub = quote(subject, safe="")
+    q_to = quote(recipient, safe="")
+    q_body = quote(url_body, safe="")
+
+    return {
+        "recipient": recipient,
+        "subject": subject,
+        "body": body,
+        "mailto_url": f"mailto:{recipient}?subject={q_sub}&body={q_body}",
+        "gmail_url": f"https://mail.google.com/mail/?view=cm&fs=1&to={q_to}&su={q_sub}&body={q_body}",
+        "github_issue_url": f"{REPORT_GITHUB_ISSUES_URL}?title={q_sub}&body={q_body}",
+    }

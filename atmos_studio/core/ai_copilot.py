@@ -16,7 +16,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 try:
     import tomllib  # type: ignore[import-not-found]
 except Exception:  # pragma: no cover
@@ -1196,14 +1195,14 @@ def _looks_like_auth_error(text: str) -> bool:
     return any(m in low for m in markers)
 
 
-def _gemini_fallback_chain(requested_model: str, *, is_free: bool) -> list[str]:
-    """Return ordered same-tier Gemini models to try if the requested model returns 503/timeout."""
-    head = [requested_model] if requested_model else []
-    if is_free:
-        tail = ["gemini-flash-latest", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-flash-lite-latest"]
-    else:
-        tail = ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-flash-latest", "gemini-3.8-flash", "gemini-flash-lite-latest"]
-    return _dedup_models(head + tail, ensure_auto=False)
+def _gemini_suggested_alternatives(requested_model: str, *, is_free: bool) -> list[str]:
+    """Return suggested same-tier Gemini alternatives when ``requested_model`` is unavailable."""
+    pool = (
+        ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-flash-latest", "gemini-flash-lite-latest")
+        if is_free
+        else ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-flash-latest")
+    )
+    return [m for m in pool if m != requested_model][:3]
 
 
 def run_ai_copilot_turn(
@@ -1233,7 +1232,7 @@ def run_ai_copilot_turn(
                 requested_model = eff_model or "gemini-3.8-flash"
                 key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
                 is_free = _GEMINI_KEY_FREE_TIER_CACHE.get(key_hash, provider.free_tier)
-                candidates = _gemini_fallback_chain(requested_model, is_free=is_free)
+                alts_str = ", ".join(_gemini_suggested_alternatives(requested_model, is_free=is_free))
                 parts: list[dict[str, Any]] = [{"text": prompt}]
                 if image_path and Path(image_path).is_file():
                     b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
@@ -1244,76 +1243,73 @@ def run_ai_copilot_turn(
                         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
                     }
                 ).encode("utf-8")
-                data = None
-                used_model = requested_model
-                last_err_code: int | None = None
-                last_err_txt = ""
-                for cand_idx, cand_model in enumerate(candidates):
-                    attempts = 2 if cand_idx == 0 else 1
-                    is_last_cand = cand_idx == len(candidates) - 1
-                    req_timeout = timeout_s if is_last_cand else min(timeout_s, 25.0)
-                    for attempt_idx in range(attempts):
-                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent"
-                        req = urllib.request.Request(
-                            url,
-                            data=body,
-                            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-                            method="POST",
-                        )
-                        try:
-                            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                            used_model = cand_model
-                            break
-                        except urllib.error.HTTPError as exc:
-                            err_txt = exc.read().decode("utf-8", errors="replace")[:300]
-                            if exc.code == 429 and _is_free_tier_zero_quota_error(err_txt):
-                                return (
-                                    "",
-                                    [],
-                                    f"Model '{cand_model}' is not available on the Gemini Free Tier (limit: 0). "
-                                    "Choose a free model such as gemini-3.8-flash or gemini-4-hydrogen.",
-                                )
-                            if exc.code in (400, 401, 403) and "api key" in err_txt.lower():
-                                return "", [], "Invalid Google AI Studio key. Click 'Key' to update your free Gemini key."
-                            if exc.code in (503, 404, 429):
-                                last_err_code = exc.code
-                                last_err_txt = err_txt
-                                if exc.code == 503 and attempt_idx + 1 < attempts:
-                                    time.sleep(0.6)
-                                    continue
-                                break
-                            return "", [], f"Gemini HTTP {exc.code}: {err_txt}"
-                        except (TimeoutError, urllib.error.URLError) as exc:
-                            if isinstance(exc, TimeoutError) or isinstance(
-                                getattr(exc, "reason", None), TimeoutError
-                            ) or "timed out" in str(exc).lower():
-                                last_err_code = 504
-                                last_err_txt = str(exc)
-                                break
-                            raise
-                    if data is not None:
-                        break
-                if data is None:
-                    if last_err_code in (503, 504):
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{requested_model}:generateContent"
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                except urllib.error.HTTPError as exc:
+                    err_txt = exc.read().decode("utf-8", errors="replace")[:300]
+                    if exc.code == 429 and _is_free_tier_zero_quota_error(err_txt):
                         return (
                             "",
                             [],
-                            "Google Gemini servers are temporarily overloaded (HTTP 503) across available models. "
-                            "Please retry in a few seconds or switch to another backend.",
+                            f"Model '{requested_model}' is not available on the Gemini Free Tier (limit: 0). "
+                            f"Please switch to a free model in the Model dropdown (recommended: {alts_str}).",
                         )
-                    return "", [], f"Gemini HTTP {last_err_code or 'error'}: {last_err_txt or 'Request failed'}"
+                    if exc.code in (400, 401, 403) and "api key" in err_txt.lower():
+                        return "", [], "Invalid Google AI Studio key. Click 'Key' to update your free Gemini key."
+                    if exc.code == 503:
+                        return (
+                            "",
+                            [],
+                            f"Model '{requested_model}' is currently unavailable due to high server demand (HTTP 503). "
+                            f"Please switch to another model in the Model dropdown (recommended: {alts_str}, "
+                            "or add more via 'Extra models...').",
+                        )
+                    if exc.code == 429:
+                        return (
+                            "",
+                            [],
+                            f"Model '{requested_model}' hit a rate or quota limit (HTTP 429). "
+                            f"Please wait briefly or switch to another model in the Model dropdown "
+                            f"(recommended: {alts_str}, or add more via 'Extra models...').",
+                        )
+                    if exc.code == 404:
+                        return (
+                            "",
+                            [],
+                            f"Model '{requested_model}' is unavailable (HTTP 404). "
+                            f"Please switch to another model in the Model dropdown (recommended: {alts_str}).",
+                        )
+                    return (
+                        "",
+                        [],
+                        f"Gemini HTTP {exc.code} on '{requested_model}': {err_txt} "
+                        "(Try switching models in the Model dropdown.)",
+                    )
+                except (TimeoutError, urllib.error.URLError) as exc:
+                    if isinstance(exc, TimeoutError) or isinstance(
+                        getattr(exc, "reason", None), TimeoutError
+                    ) or "timed out" in str(exc).lower():
+                        return (
+                            "",
+                            [],
+                            f"Model '{requested_model}' timed out while waiting for a response. "
+                            f"Please switch to another model in the Model dropdown (recommended: {alts_str}, "
+                            "or add more via 'Extra models...').",
+                        )
+                    raise
                 assert isinstance(data, dict)
                 cands = data.get("candidates") or []
                 c_parts = (((cands[0] if cands else {}).get("content")) or {}).get("parts") or []
                 raw_reply = "".join(str(pt.get("text", "")) for pt in c_parts if isinstance(pt, dict))
                 reply, actions = parse_ai_response(raw_reply)
-                if used_model != requested_model:
-                    note = (
-                        f"[{requested_model} temporarily unavailable (HTTP {last_err_code}); "
-                        f"answered via {used_model}]"
-                    )
-                    reply = f"{note}\n{reply}" if reply else note
                 return reply, actions, ""
 
             exe = provider.executable

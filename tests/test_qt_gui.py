@@ -845,6 +845,10 @@ class TestQtGui(unittest.TestCase):
             self.assertEqual(win.btn_ai_refresh.text(), "")
             self.assertFalse(win.btn_ai_refresh.icon().isNull())
             self.assertEqual(win.btn_cite.text(), "Cite")
+            self.assertEqual(win.btn_report.text(), "Report")
+            diag = win._collect_report_diagnostics()
+            self.assertIn("atmos_version", diag)
+            self.assertIn("os", diag)
             self.assertTrue((Path(__file__).resolve().parent.parent / "CITATION.cff").is_file())
             self.assertEqual(win.combo_save_bg.currentText(), "Transparent")
             tex_items = [win.combo_texture.itemText(i) for i in range(win.combo_texture.count())]
