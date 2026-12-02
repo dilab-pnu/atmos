@@ -103,6 +103,7 @@ from atmos_studio.core import (
     resolve_batch_output_paths,
     run_ai_copilot_turn,
     save_ai_key,
+    summarize_structure_geometry,
     translate_cli_to_actions,
     validate_gui_config,
 )
@@ -122,8 +123,10 @@ from atmos_studio.viewport3d import (
     direction_to_quat,
     find_coordination_polyhedra,
     find_dashed_contacts,
+    normalize_annotations_list,
     preset_to_quat,
     quat_to_axes,
+    render_annotations_overlay,
     render_atom_labels_and_selection_overlay,
     render_emitter_glow_underlay,
     render_reference_axes_overlay,
@@ -1079,6 +1082,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self._style_light_entries: list[dict[str, Any]] = []
         self._explicit_style_active: bool = bool(initial_style)
         self._ai_style_overrides: dict[str, Any] = {}
+        self._annotations: list[dict[str, Any]] = []
         self._ai_providers: list[AiProviderInfo] = []
         self._ai_chat_history: list[tuple[str, str]] = []
         self._ai_req_seq: int = 0
@@ -1592,6 +1596,22 @@ class AtomicStudioQtWindow(QMainWindow):
         self.lbl_measurement.setObjectName("MeasureLabel")
         self.lbl_measurement.setWordWrap(True)
         lay.addWidget(self.lbl_measurement)
+
+        pin_row = QHBoxLayout()
+        pin_row.setSpacing(6)
+        self.btn_pin_measure = QPushButton("Pin Measure")
+        self.btn_pin_measure.setToolTip("Pin distance (2), angle (3), or dihedral (4) from selected atoms onto canvas and PNG exports")
+        self.btn_pin_measure.clicked.connect(self._on_pin_measure)
+        pin_row.addWidget(self.btn_pin_measure, 1)
+        self.btn_pin_tilt = QPushButton("Pin Tilt")
+        self.btn_pin_tilt.setToolTip("Pin bond tilt angle relative to +z surface normal for selected 2 atoms")
+        self.btn_pin_tilt.clicked.connect(self._on_pin_tilt)
+        pin_row.addWidget(self.btn_pin_tilt, 1)
+        self.btn_clear_annotations = QPushButton("Clear Pins")
+        self.btn_clear_annotations.setToolTip("Clear all pinned geometry annotations")
+        self.btn_clear_annotations.clicked.connect(self._on_clear_annotations)
+        pin_row.addWidget(self.btn_clear_annotations, 1)
+        lay.addLayout(pin_row)
 
         app_atom_card = QFrame()
         app_atom_card.setObjectName("CardGroup")
@@ -2537,6 +2557,15 @@ class AtomicStudioQtWindow(QMainWindow):
                     unique_sites.append(t)
                     if len(unique_sites) >= 24:
                         break
+        pos = self._structure_cache.get("positions", []) if self._structure_cache else []
+        cell = (
+            self._structure_cache.get("cell")
+            if (self._structure_cache and self._structure_cache.get("has_cell"))
+            else None
+        )
+        geom_summary = summarize_structure_geometry(syms, pos, cell) if syms else {}
+        resolved_style = self._resolve_style_dict() if self._structure_cache else {}
+        bond_cutoffs = dict(((resolved_style.get("bonds") or {}).get("cutoffs") or {}))
         cam_info: dict[str, Any] = {
             "preset": self._view_preset_value,
             "crop_z": self._crop_z_mode,
@@ -2551,6 +2580,9 @@ class AtomicStudioQtWindow(QMainWindow):
             "element_counts": counts,
             "unique_site_labels": unique_sites,
             "selected_atoms": {"count": len(self._selected_atoms), "indices": sorted(self._selected_atoms)[:16]},
+            "geometry": geom_summary,
+            "annotations": list(self._annotations),
+            "bond_cutoffs": bond_cutoffs,
             "display": {
                 "style": self.combo_style.currentText(),
                 "atom_style": self.combo_atom_style.currentText(),
@@ -2804,6 +2836,21 @@ class AtomicStudioQtWindow(QMainWindow):
                                 cand = base_ex / raw_p
                                 break
                     if cand is not None and cand.is_file():
+                        cur_raw = extract_input_path(self.entry_input.text())
+                        cur_resolved = None
+                        if cur_raw:
+                            try:
+                                cur_resolved = Path(cur_raw).expanduser().resolve()
+                            except Exception:
+                                cur_resolved = None
+                        if (
+                            self._structure_cache is not None
+                            and cur_resolved is not None
+                            and cur_resolved == cand.resolve()
+                            and not act.get("style")
+                            and not act.get("view")
+                        ):
+                            continue
                         for w in widgets:
                             w.blockSignals(False)
                         self.open_path(str(cand), style_override=act.get("style"), view_override=act.get("view"))
@@ -3018,6 +3065,17 @@ class AtomicStudioQtWindow(QMainWindow):
                     for k in ("mode", "color_mode", "color", "radius", "bicolor_split", "pair_radii", "single_color_pairs", "cutoffs"):
                         if k in act:
                             bond_ov[k] = copy.deepcopy(act[k])
+                    need_rebuild = True
+                    applied += 1
+
+                elif kind == "set_annotations" and self._structure_cache is not None:
+                    if bool(act.get("clear", False)):
+                        self._annotations.clear()
+                    raw_items = act.get("items") or act.get("annotations") or []
+                    if isinstance(raw_items, list):
+                        n_at = len(self._structure_cache.get("symbols", []))
+                        for item in normalize_annotations_list(raw_items, n_at):
+                            self._upsert_annotation(item)
                     need_rebuild = True
                     applied += 1
 
@@ -3443,6 +3501,9 @@ class AtomicStudioQtWindow(QMainWindow):
             self.chk_show_cell.setChecked(bool(style_dict["cell"].get("enabled", True)))
             self.chk_show_cell.blockSignals(False)
 
+        if isinstance(style_dict.get("annotations"), list):
+            self._annotations = [dict(a) for a in style_dict["annotations"] if isinstance(a, dict)]
+
         if is_explicit_style or isinstance(style_dict.get("polyhedra"), dict) or isinstance(style_dict.get("light_sources"), list):
             explicit_rmode = str((style_dict.get("elements") or {}).get("radius_mode", "") or "").strip().lower()
             self.combo_atom_style.blockSignals(True)
@@ -3780,6 +3841,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self._style_light_entries = []
         self._light_custom_color = ""
         self._ai_style_overrides.clear()
+        self._annotations.clear()
         self._custom_atom_colors.clear()
         self._custom_atom_materials.clear()
         self._custom_atom_styles.clear()
@@ -3898,6 +3960,10 @@ class AtomicStudioQtWindow(QMainWindow):
                 svdw_ov = elems.setdefault("site_vdw_radii", {})
                 if isinstance(svdw_ov, dict):
                     svdw_ov.update(ai_elems["site_radii"])
+        if self._annotations:
+            data["annotations"] = copy.deepcopy(self._annotations)
+        else:
+            data.pop("annotations", None)
         use_dark_cell = (self.backdrop_mode == "dark") if for_dark_bg is None else bool(for_dark_bg)
         if use_dark_cell:
             cell_cfg = data.setdefault("cell", {})
@@ -4365,6 +4431,63 @@ class AtomicStudioQtWindow(QMainWindow):
         syms = self._structure_cache.get("symbols", [])
         pos = self._structure_cache.get("positions", [])
         self.lbl_measurement.setText(compute_selection_measurement(syms, pos, self._selection_order))
+
+    def _upsert_annotation(self, item: dict[str, Any]) -> None:
+        key = (
+            str(item.get("kind") or item.get("type") or ""),
+            tuple(int(i) for i in item.get("indices", [])),
+            str(item.get("axis", "")),
+        )
+        for idx, existing in enumerate(self._annotations):
+            ex_key = (
+                str(existing.get("kind") or existing.get("type") or ""),
+                tuple(int(i) for i in existing.get("indices", [])),
+                str(existing.get("axis", "")),
+            )
+            if ex_key == key:
+                self._annotations[idx] = dict(item)
+                return
+        self._annotations.append(dict(item))
+
+    def _on_pin_measure(self) -> None:
+        if self._structure_cache is None:
+            return
+        n_sel = len(self._selection_order)
+        kind_map = {2: "distance", 3: "angle", 4: "dihedral"}
+        kind = kind_map.get(n_sel)
+        if kind is None:
+            self.lbl_status.setText("Select 2–4 atoms first to pin distance, angle, or dihedral")
+            return
+        n_at = len(self._structure_cache.get("symbols", []))
+        norm = normalize_annotations_list([{"type": kind, "indices": list(self._selection_order)}], n_at)
+        if not norm:
+            return
+        self._upsert_annotation(norm[0])
+        self._rebuild_viewport(reset_camera=False, trigger_preview=True)
+        self.lbl_status.setText(f"Pinned {kind} annotation ({len(self._annotations)} total)")
+
+    def _on_pin_tilt(self) -> None:
+        if self._structure_cache is None or len(self._selection_order) != 2:
+            self.lbl_status.setText("Select exactly 2 atoms first to pin tilt angle from +z")
+            return
+        n_at = len(self._structure_cache.get("symbols", []))
+        norm = normalize_annotations_list(
+            [{"type": "tilt", "indices": list(self._selection_order), "axis": "z"}],
+            n_at,
+        )
+        if not norm:
+            return
+        self._upsert_annotation(norm[0])
+        self._rebuild_viewport(reset_camera=False, trigger_preview=True)
+        self.lbl_status.setText(f"Pinned tilt annotation ({len(self._annotations)} total)")
+
+    def _on_clear_annotations(self) -> None:
+        if not self._annotations:
+            self.lbl_status.setText("No pinned annotations to clear")
+            return
+        self._annotations.clear()
+        self._rebuild_viewport(reset_camera=False, trigger_preview=True)
+        self.lbl_status.setText("Cleared pinned annotations")
 
     def _sync_selection_and_alphas(
         self,
@@ -5013,7 +5136,7 @@ class AtomicStudioQtWindow(QMainWindow):
         eff_style = cfg.style
         fin_key = self.combo_texture.currentText().strip().lower()
         save_dark_cell = self.save_bg_mode == "dark"
-        if self._custom_element_colors or self._ai_style_overrides or fin_key != "studio" or save_dark_cell or self._is_vdw_atom_style():
+        if self._custom_element_colors or self._ai_style_overrides or self._annotations or fin_key != "studio" or save_dark_cell or self._is_vdw_atom_style():
             tmp_fd, tmp_name = tempfile.mkstemp(prefix="atomic_qt_style_", suffix=".json")
             os.close(tmp_fd)
             sp = Path(tmp_name)
@@ -5145,6 +5268,7 @@ class AtomicStudioQtWindow(QMainWindow):
             snap_vp.light_sources = [dict(lc) for lc in self._vp_scene.light_sources]
             snap_vp.selected_atoms = set(self._vp_scene.selected_atoms)
             snap_vp.selection_order = list(self._vp_scene.selection_order)
+            snap_vp.annotations = copy.deepcopy(self._vp_scene.annotations)
         self._render_snap = {
             "vp": snap_vp,
             "res_w": int(self._res_w),
@@ -5272,6 +5396,14 @@ class AtomicStudioQtWindow(QMainWindow):
                             draw_labels=draw_lbls,
                             draw_selection=draw_sel,
                         )
+                    if rvp is not None and getattr(rvp, "annotations", None):
+                        render_annotations_overlay(
+                            out_img,
+                            rvp,
+                            r_w,
+                            r_h,
+                            dark_backdrop=overlay_dark,
+                        )
                     final_img = composite_export_background(out_img, save_bg)
                     final_img.save(target_path)
                     embed_png_dpi(target_path, r_dpi)
@@ -5378,6 +5510,14 @@ class AtomicStudioQtWindow(QMainWindow):
                             crop_z=panel_crop_z,
                         )
                         glowed = render_emitter_glow_underlay(img, vp_p, img.width, img.height)
+                        if getattr(vp_p, "annotations", None):
+                            render_annotations_overlay(
+                                glowed,
+                                vp_p,
+                                img.width,
+                                img.height,
+                                dark_backdrop=dark_bg,
+                            )
                         if preset == "c":
                             top_img = glowed
                         else:
@@ -5434,7 +5574,7 @@ class AtomicStudioQtWindow(QMainWindow):
         eff_style = cfg.style
         fin_key = self.combo_texture.currentText().strip().lower()
         save_dark_cell = save_bg == "dark"
-        if self._custom_element_colors or self._ai_style_overrides or fin_key != "studio" or save_dark_cell or self._is_vdw_atom_style():
+        if self._custom_element_colors or self._ai_style_overrides or self._annotations or fin_key != "studio" or save_dark_cell or self._is_vdw_atom_style():
             st_p = Path(self._preview_tmp_dir.name) / "batch_style.json"
             st_p.write_text(json.dumps(self._resolve_style_dict(for_dark_bg=save_dark_cell), indent=2), encoding="utf-8")
             eff_style = str(st_p)
@@ -5595,6 +5735,7 @@ class AtomicStudioQtWindow(QMainWindow):
             "custom_atom_materials": {int(k): str(v) for k, v in self._custom_atom_materials.items()},
             "custom_atom_styles": {int(k): str(v) for k, v in self._custom_atom_styles.items()},
             "ai_style_overrides": copy.deepcopy(self._ai_style_overrides),
+            "annotations": copy.deepcopy(self._annotations),
         }
         if self._vp_scene is not None:
             snap["camera"] = {
@@ -5696,6 +5837,8 @@ class AtomicStudioQtWindow(QMainWindow):
             self._custom_atom_styles = {int(k): str(v) for k, v in (snap.get("custom_atom_styles") or {}).items()}
             raw_ai_ov = snap.get("ai_style_overrides")
             self._ai_style_overrides = copy.deepcopy(raw_ai_ov) if isinstance(raw_ai_ov, dict) else {}
+            raw_ann = snap.get("annotations")
+            self._annotations = copy.deepcopy(raw_ann) if isinstance(raw_ann, list) else []
             self._refresh_atom_appearance_ui()
             self._refresh_light_source_ui()
             self._rebuild_viewport(reset_camera=False, trigger_preview=False, record_undo=False)

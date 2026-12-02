@@ -43,6 +43,8 @@ from atmos_studio.core.measurements import (
     compute_depth_fade_alphas,
     compute_selection_measurement,
     find_neighbor_atoms,
+    parse_cli_annotation_specs,
+    summarize_structure_geometry,
 )
 from atmos_studio.core.preview_worker import BlenderPreviewWorker
 
@@ -80,11 +82,13 @@ __all__ = [
     "load_studio_agent_skill",
     "open_folder",
     "parse_ai_response",
+    "parse_cli_annotation_specs",
     "probe_providers_auth",
     "resolve_batch_output_paths",
     "run_ai_copilot_turn",
     "save_ai_key",
     "select_path_strip_indices",
+    "summarize_structure_geometry",
     "translate_cli_to_actions",
     "validate_gui_config",
 ]

@@ -30,12 +30,12 @@ from atmos_studio.elements import normalize_atom_style_name, parse_atom_spec_ass
 _SKILL_CACHE: str | None = None
 
 _GEMINI_FREE_DEFAULTS: list[str] = [
-    "gemini-3.8-flash",
+    "gemini-flash-latest",
     "gemini-4-hydrogen",
 ]
 _GEMINI_FREE_EXTRA_DEFAULTS: list[str] = [
+    "gemini-3.8-flash",
     "gemini-3.7-flash",
-    "gemini-flash-latest",
     "gemini-flash-lite-latest",
 ]
 _GEMINI_KEY_FREE_TIER_CACHE: dict[str, bool] = {}
@@ -303,10 +303,10 @@ _GEMINI_PAID_ONLY_TOKENS = (
     "deep-research",
 )
 _GEMINI_FREE_PRIORITY = [
-    "gemini-3.8-flash",
-    "gemini-4-hydrogen",
-    "gemini-3.7-flash",
     "gemini-flash-latest",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
     "gemini-flash-lite-latest",
 ]
 _GEMINI_PAID_PRIORITY = [
@@ -321,7 +321,7 @@ _GEMINI_PAID_PRIORITY = [
     "gemini-flash-lite-latest",
 ]
 _GEMINI_FREE_PRIMARY_SLOTS = (
-    ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-flash-latest"),
+    ("gemini-flash-latest", "gemini-3.8-flash", "gemini-3.7-flash"),
     ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-flash-lite-latest"),
 )
 _GEMINI_PAID_PRIMARY_SLOTS = (
@@ -718,8 +718,9 @@ Allowed action objects:
 11. {"action": "set_lighting", "sun_energy": float, "fill_energy": float, "rim_energy": float, "background_strength": float, "background_color": [r,g,b], "extra_lights": list}
 12. {"action": "set_render_settings", "style": "default"|"studio"|"matte"|"ball_and_stick", "resolution": "nature_1col"|"nature_2col"|"acs_1col"|"acs_2col"|"1400x1400"|"1920x1080", "samples": int, "view_transform": "AgX"|"Filmic", "look": str, "exposure": float}
 13. {"action": "step_trajectory", "frame": "first"|"last"|"next"|"prev"|int}
-14. {"action": "load_sample", "sample": "cu_bulk"|"water_box"|"co_pt111"}
-15. {"action": "undo"} / {"action": "redo"} / {"action": "copy_image"} / {"action": "render_high_res"} / {"action": "render_top_side"}"""
+14. {"action": "set_annotations", "clear": bool, "items": [{"type": "distance"|"angle"|"tilt"|"dihedral", "indices": [0, 1], "axis": "z", "label": "optional"}]}
+15. {"action": "load_sample", "sample": "cu_bulk"|"water_box"|"co_pt111"}
+16. {"action": "undo"} / {"action": "redo"} / {"action": "copy_image"} / {"action": "render_high_res"} / {"action": "render_top_side"}"""
 
 
 def load_studio_agent_skill() -> str:
@@ -805,6 +806,7 @@ def translate_cli_to_actions(cmd: str | list[str]) -> list[dict[str, Any]]:
     multi_opts = {
         "--center-element", "--focus-element", "--light-element",
         "--atom-color", "--atom-material", "--atom-style-override",
+        "--measure", "--tilt",
     }
     flag_opts = {"--no-cell", "--fit-view", "--no-wrap", "--raw-rgba"}
 
@@ -1027,6 +1029,16 @@ def translate_cli_to_actions(cmd: str | list[str]) -> list[dict[str, Any]]:
                 pass
         actions.append(dof_act)
 
+    if "--measure" in parsed_multi or "--tilt" in parsed_multi:
+        from atmos_studio.core.measurements import parse_cli_annotation_specs
+
+        ann_items = parse_cli_annotation_specs(
+            parsed_multi.get("--measure"),
+            parsed_multi.get("--tilt"),
+        )
+        if ann_items:
+            actions.append({"action": "set_annotations", "clear": False, "items": ann_items})
+
     if sub == "render":
         if "--save-blend" in parsed_single and pos_args:
             actions.append({"action": "run_cli_raw", "argv": argv})
@@ -1198,7 +1210,7 @@ def _looks_like_auth_error(text: str) -> bool:
 def _gemini_suggested_alternatives(requested_model: str, *, is_free: bool) -> list[str]:
     """Return suggested same-tier Gemini alternatives when ``requested_model`` is unavailable."""
     pool = (
-        ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-flash-latest", "gemini-flash-lite-latest")
+        ("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-4-hydrogen", "gemini-3.8-flash")
         if is_free
         else ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-flash-latest")
     )
@@ -1229,7 +1241,7 @@ def run_ai_copilot_turn(
         if provider.id == "gemini":
             api_key = _resolve_provider_api_key("gemini")
             if api_key:
-                requested_model = eff_model or "gemini-3.8-flash"
+                requested_model = eff_model or ("gemini-flash-latest" if provider.free_tier else "gemini-4-hydrogen")
                 key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
                 is_free = _GEMINI_KEY_FREE_TIER_CACHE.get(key_hash, provider.free_tier)
                 alts_str = ", ".join(_gemini_suggested_alternatives(requested_model, is_free=is_free))

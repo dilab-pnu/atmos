@@ -699,6 +699,9 @@ class _ViewportOverlay(QWidget):
             if scene.show_measure_overlay and len(scene.selection_order) in (2, 3, 4):
                 self._paint_measurement_callout(painter, scene, cx0, cy0, px_per_a, right, up, fx0, fy0, fw, fh, dark_bg)
 
+            if getattr(scene, "annotations", None):
+                self._paint_annotations(painter, scene, cx0, cy0, px_per_a, right, up, fx0, fy0, fw, fh, dark_bg)
+
             if scene.show_axes:
                 self._paint_axes_gizmo(painter, scene, fx0, fy0, fw, fh, dark_bg)
 
@@ -901,6 +904,53 @@ class _ViewportOverlay(QWidget):
         painter.drawRoundedRect(rect, 5, 5)
         painter.setPen(QColor(248, 250, 252, 255))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, badge)
+
+    def _paint_annotations(
+        self,
+        painter: QPainter,
+        scene: ViewportScene,
+        cx0: float,
+        cy0: float,
+        px_per_a: float,
+        right: np.ndarray,
+        up: np.ndarray,
+        fx0: float,
+        fy0: float,
+        fw: float,
+        fh: float,
+        dark_bg: bool,
+    ) -> None:
+        from atmos_studio.viewport3d import compute_annotation_visual
+
+        font = QFont("Segoe UI", 8)
+        font.setBold(True)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        bg_col = QColor(15, 23, 42, 225) if dark_bg else QColor(248, 250, 252, 238)
+        fg_col = QColor(248, 250, 252, 255) if dark_bg else QColor(15, 23, 42, 255)
+        for ann in getattr(scene, "annotations", []):
+            vis = compute_annotation_visual(ann, scene, cx0, cy0, px_per_a, right, up)
+            if vis is None:
+                continue
+            segs, anchor, badge, color_hex = vis
+            accent = QColor(color_hex)
+            if not accent.isValid():
+                accent = QColor(45, 212, 191, 240) if dark_bg else QColor(15, 118, 110, 245)
+            else:
+                accent.setAlpha(242)
+            painter.setPen(QPen(accent, 2, Qt.PenStyle.DashLine))
+            for p_a, p_b in segs:
+                painter.drawLine(QPointF(p_a[0], p_a[1]), QPointF(p_b[0], p_b[1]))
+            bw = fm.horizontalAdvance(badge) + 14.0
+            bh = fm.height() + 8.0
+            bx = max(fx0 + 6.0, min(fx0 + fw - bw - 6.0, anchor[0] - bw * 0.5))
+            by = max(fy0 + 6.0, min(fy0 + fh - bh - 6.0, anchor[1] - bh * 0.5))
+            rect = QRectF(bx, by, bw, bh)
+            painter.setPen(QPen(accent, 1))
+            painter.setBrush(bg_col)
+            painter.drawRoundedRect(rect, 5, 5)
+            painter.setPen(fg_col)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, badge)
 
 
 class AtomicGLViewport(QOpenGLWidget):

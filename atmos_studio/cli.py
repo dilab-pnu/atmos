@@ -184,7 +184,12 @@ def _postprocess_rendered_png(
         return
     eff_bg = str(getattr(args, "background", None) or (style_dict.get("render", {}) or {}).get("background", "transparent") or "transparent").strip()
 
-    from atmos_studio.viewport3d import ViewportScene, preset_to_quat, render_emitter_glow_underlay
+    from atmos_studio.viewport3d import (
+        ViewportScene,
+        preset_to_quat,
+        render_annotations_overlay,
+        render_emitter_glow_underlay,
+    )
 
     vp = ViewportScene.from_neutral_dict(
         payload,
@@ -195,7 +200,8 @@ def _postprocess_rendered_png(
         show_cell=not bool(getattr(args, "no_cell", False)),
     )
     has_halos = any(float(lc.get("halo", 0.0)) > 0.01 for lc in vp.light_sources)
-    if not has_halos and eff_bg.lower() == "transparent":
+    has_annotations = bool(vp.annotations)
+    if not has_halos and not has_annotations and eff_bg.lower() == "transparent":
         return
 
     from PIL import Image
@@ -205,7 +211,7 @@ def _postprocess_rendered_png(
         dpi_meta = im_in.info.get("dpi")
         img = im_in.convert("RGBA")
 
-    if has_halos:
+    if has_halos or has_annotations:
         res_x, res_y = img.size
         aspect = res_x / max(1, res_y)
         crop_z = _parse_crop_z_opt(getattr(args, "crop_z", None))
@@ -217,7 +223,16 @@ def _postprocess_rendered_png(
         else:
             q = preset_to_quat(view_raw, vp.cell_vecs if vp.has_cell else None)
             vp.fit_camera(quat=q, aspect=aspect, crop_z=crop_z)
-        img = render_emitter_glow_underlay(img, vp, res_x, res_y)
+        if has_halos:
+            img = render_emitter_glow_underlay(img, vp, res_x, res_y)
+        if has_annotations:
+            render_annotations_overlay(
+                img,
+                vp,
+                res_x,
+                res_y,
+                dark_backdrop=(eff_bg.lower() == "dark"),
+            )
 
     if eff_bg.lower() != "transparent":
         img = composite_rgba_background(img, eff_bg)
@@ -380,6 +395,20 @@ def cmd_render(args: argparse.Namespace) -> int:
             payload["light_sources"] = style_dict_lights
             style_dirty = True
             payload_dirty = True
+
+        measure_specs = getattr(args, "measure", None)
+        tilt_specs = getattr(args, "tilt", None)
+        if measure_specs or tilt_specs:
+            from atmos_studio.core.measurements import parse_cli_annotation_specs
+
+            parsed_ann = parse_cli_annotation_specs(measure_specs, tilt_specs)
+            if parsed_ann:
+                cur_anns = style_dict.get("annotations")
+                if not isinstance(cur_anns, list):
+                    cur_anns = []
+                cur_anns.extend(parsed_ann)
+                style_dict["annotations"] = cur_anns
+                style_dirty = True
 
         poly_mode = str(getattr(args, "polyhedra", "style") or "style").lower()
         poly_cfg = style_dict.get("polyhedra", {})
@@ -1815,6 +1844,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--light-color", default=None, help="Emitter color (#RRGGBB or auto)")
     p_ren.add_argument("--light-power", type=float, default=None, help="Emitter intensity multiplier (0.2..3.0)")
     p_ren.add_argument("--light-halo", type=float, default=None, help="Optical radial halo strength (0.0..2.5)")
+    p_ren.add_argument(
+        "--measure",
+        nargs="+",
+        default=None,
+        metavar="SPEC",
+        help="Pin distance (i,j), angle (i,j,k), or dihedral (i,j,k,l) annotation with optional =label",
+    )
+    p_ren.add_argument(
+        "--tilt",
+        nargs="+",
+        default=None,
+        metavar="SPEC",
+        help="Pin bond tilt-axis annotation (i,j[:x|y|z][=label], default z)",
+    )
     p_ren.set_defaults(func=cmd_render)
 
     p_insp = sub.add_parser("inspect", help="Inspect formula, elements, site labels, cell, and companion files")
