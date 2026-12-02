@@ -32,7 +32,9 @@ _SKILL_CACHE: str | None = None
 _GEMINI_FREE_DEFAULTS: list[str] = [
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
-    "gemini-3.5-flash-lite",
+]
+_GEMINI_FREE_EXTRA_DEFAULTS: list[str] = [
+    "gemini-3.7-flash",
     "gemini-flash-latest",
     "gemini-flash-lite-latest",
 ]
@@ -62,6 +64,7 @@ class AiProviderInfo:
     auth_kind: str = "cli"  # "cli" | "hybrid"
     key_url: str = ""
     available_models: list[str] = field(default_factory=list)
+    extra_models: list[str] = field(default_factory=list)
     quota_hint: str = ""
 
 
@@ -143,8 +146,8 @@ def _dedup_models(items: list[str], ensure_auto: bool = True) -> list[str]:
     return out
 
 
-def _discover_codex_models() -> list[str]:
-    """Read Codex CLI configured default and locally cached available models."""
+def _discover_codex_model_groups() -> tuple[list[str], list[str]]:
+    """Return ``(primary_models, extra_models)`` for Codex CLI (2 latest primary + hidden extras)."""
     found: list[str] = []
     codex_dir = Path.home() / ".codex"
     cfg_path = codex_dir / "config.toml"
@@ -162,7 +165,21 @@ def _discover_codex_models() -> list[str]:
                     cfg_model = m.group(1).strip()
         except Exception:
             pass
-    if cfg_model:
+    weak_tokens = ("codex-mini", "4o-mini", "3.5", "o1-mini", "o3-mini")
+    legacy_prefixes = ("gpt-5.", "gpt-6.0", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol")
+
+    def _is_modern_codex(slug: str, desc: str = "") -> bool:
+        low = slug.lower()
+        dlow = desc.strip().lower()
+        if any(w in low for w in weak_tokens):
+            return False
+        if dlow.startswith(("legacy", "previous generation")):
+            return False
+        if low.startswith(legacy_prefixes):
+            return False
+        return True
+
+    if cfg_model and _is_modern_codex(cfg_model):
         found.append(cfg_model)
 
     cache_path = codex_dir / "models_cache.json"
@@ -180,6 +197,11 @@ def _discover_codex_models() -> list[str]:
                 vis = str(item.get("visibility") or "list").strip().lower()
                 if vis == "hide" and slug != cfg_model:
                     continue
+                desc = str(item.get("description") or "")
+                if slug != cfg_model and not _is_modern_codex(slug, desc):
+                    continue
+                if slug == cfg_model and not _is_modern_codex(slug, ""):
+                    continue
                 prio = item.get("priority")
                 sort_key = int(prio) if isinstance(prio, int) else (1000 + idx)
                 entries.append((sort_key, slug))
@@ -188,38 +210,60 @@ def _discover_codex_models() -> list[str]:
         except Exception:
             pass
 
-    weak_tokens = ("codex-mini", "4o-mini", "3.5", "o1-mini", "o3-mini")
-    found = [s for s in found if not any(w in s.lower() for w in weak_tokens)]
-    if any(s.startswith("gpt-6.2-") for s in found):
-        superseded = ("gpt-5.", "gpt-6.0", "gpt-6.1-", "gpt-6-astra", "gpt-6-sol")
-        found = [
-            s
-            for s in found
-            if s == cfg_model or s == "gpt-6-luna" or not s.startswith(superseded)
-        ]
+    clean = _dedup_models(found, ensure_auto=False)
+    primary: list[str] = []
+    for preferred in ("gpt-6.2-sol", "gpt-6.2-astra"):
+        if preferred in clean and preferred not in primary:
+            primary.append(preferred)
+    for m in clean:
+        if len(primary) >= 2:
+            break
+        if m not in primary:
+            primary.append(m)
+    for fallback in ("gpt-6.2-sol", "gpt-6.2-astra"):
+        if len(primary) >= 2:
+            break
+        if fallback not in primary:
+            primary.append(fallback)
+    extras = _dedup_models([m for m in clean if m not in primary] + ["auto"], ensure_auto=False)
+    return primary[:2], extras
 
-    if len(found) <= (1 if cfg_model else 0):
-        found.extend(["gpt-6.2-sol", "gpt-6-luna"])
-    return _dedup_models(found, ensure_auto=True)
+
+def _discover_codex_models() -> list[str]:
+    """Return the primary Codex CLI models shown in the main selector."""
+    return _discover_codex_model_groups()[0]
 
 
-def _discover_claude_models() -> list[str]:
-    """Discover Claude Code CLI models from user settings plus standard aliases."""
-    found: list[str] = []
+def _discover_claude_model_groups() -> tuple[list[str], list[str]]:
+    """Return ``(primary_models, extra_models)`` for Claude Code CLI."""
+    primary = ["sonnet", "opus"]
+    extras_raw: list[str] = []
+    skip_tokens = ("haiku", "claude-2", "claude-3")
     cfg_path = Path.home() / ".claude" / "settings.json"
     if cfg_path.is_file():
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(data, dict):
+                candidates: list[str] = []
                 if isinstance(data.get("model"), str) and data["model"].strip():
-                    found.append(data["model"].strip())
+                    candidates.append(data["model"].strip())
                 ms = data.get("modelSettings")
                 if isinstance(ms, dict):
-                    found.extend(str(k).strip() for k in ms.keys() if str(k).strip() and "haiku" not in str(k).lower())
+                    candidates.extend(str(k).strip() for k in ms.keys() if str(k).strip())
+                for cand in candidates:
+                    low = cand.lower()
+                    if low in ("sonnet", "opus", "auto") or any(tok in low for tok in skip_tokens):
+                        continue
+                    extras_raw.append(cand)
         except Exception:
             pass
-    found.extend(["sonnet", "opus"])
-    return _dedup_models(found, ensure_auto=True)
+    extras_raw.append("auto")
+    return primary, _dedup_models(extras_raw, ensure_auto=False)
+
+
+def _discover_claude_models() -> list[str]:
+    """Return the primary Claude Code CLI models shown in the main selector."""
+    return _discover_claude_model_groups()[0]
 
 
 _GEMINI_SKIP_TOKENS = (
@@ -243,6 +287,11 @@ _GEMINI_SKIP_TOKENS = (
     "gemini-1.",
     "gemini-2.0",
     "gemini-2.5",
+    "gemini-3-flash",
+    "gemini-3.0",
+    "gemini-3.1-",
+    "gemini-3.5-",
+    "gemini-3.6-",
 )
 _GEMINI_PAID_ONLY_TOKENS = (
     "-pro",
@@ -256,26 +305,29 @@ _GEMINI_PAID_ONLY_TOKENS = (
 _GEMINI_FREE_PRIORITY = [
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
-    "gemini-3.5-flash-lite",
+    "gemini-3.7-flash",
     "gemini-flash-latest",
     "gemini-flash-lite-latest",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview",
 ]
 _GEMINI_PAID_PRIORITY = [
+    "gemini-4-hydrogen",
     "gemini-4-neon",
     "gemini-4-carbon",
     "gemini-4-argon",
-    "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-3.1-pro-preview",
     "gemini-pro-latest",
-    "gemini-3.5-flash-lite",
+    "gemini-3.7-flash",
     "gemini-flash-latest",
+    "gemini-flash-lite-latest",
 ]
+_GEMINI_FREE_PRIMARY_SLOTS = (
+    ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-flash-latest"),
+    ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-flash-lite-latest"),
+)
+_GEMINI_PAID_PRIMARY_SLOTS = (
+    ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-flash-latest"),
+    ("gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-pro-latest"),
+)
 
 
 def _is_clean_gemini_chat_model(name: str) -> bool:
@@ -370,14 +422,35 @@ def _sort_gemini_models(models: list[str], *, free_only: bool) -> list[str]:
     return head + tail
 
 
-def _probe_gemini_api_models(
+def _split_gemini_models(models: list[str], *, free_only: bool) -> tuple[list[str], list[str]]:
+    """Split sorted Gemini models into 2 primary (Fast + Accurate) and hidden extra choices."""
+    ordered = _sort_gemini_models(models, free_only=free_only)
+    if not ordered:
+        return [], []
+    slots = _GEMINI_FREE_PRIMARY_SLOTS if free_only else _GEMINI_PAID_PRIMARY_SLOTS
+    primary: list[str] = []
+    for candidates in slots:
+        chosen = next((c for c in candidates if c in ordered and c not in primary), "")
+        if chosen:
+            primary.append(chosen)
+    for m in ordered:
+        if len(primary) >= 2:
+            break
+        if m not in primary:
+            primary.append(m)
+    extra = [m for m in ordered if m not in primary]
+    return primary[:2], extra
+
+
+def _probe_gemini_api_model_groups(
     api_key: str,
     timeout_s: float = 2.5,
     free_only: bool | None = None,
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     defaults = list(_GEMINI_FREE_DEFAULTS)
+    extra_defaults = list(_GEMINI_FREE_EXTRA_DEFAULTS)
     if not api_key:
-        return defaults
+        return defaults, extra_defaults
     try:
         req = urllib.request.Request(
             "https://generativelanguage.googleapis.com/v1beta/models",
@@ -386,7 +459,7 @@ def _probe_gemini_api_models(
         )
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             if getattr(resp, "status", 200) != 200:
-                return defaults
+                return defaults, extra_defaults
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         clean: list[str] = []
         for entry in payload.get("models", []):
@@ -399,7 +472,7 @@ def _probe_gemini_api_models(
             if _is_clean_gemini_chat_model(name):
                 clean.append(name)
         if not clean:
-            return defaults
+            return defaults, extra_defaults
 
         if free_only is not None:
             is_free = bool(free_only)
@@ -408,10 +481,20 @@ def _probe_gemini_api_models(
             is_free = _detect_gemini_api_is_free_tier(api_key, paid_cands, timeout_s=min(2.5, timeout_s))
 
         selected = [m for m in clean if _is_gemini_free_tier_model(m)] if is_free else clean
-        ordered = _sort_gemini_models(selected, free_only=is_free)
-        return ordered or defaults
+        primary, extra = _split_gemini_models(selected, free_only=is_free)
+        if not primary:
+            return defaults, extra_defaults
+        return primary, extra
     except Exception:
-        return defaults
+        return defaults, extra_defaults
+
+
+def _probe_gemini_api_models(
+    api_key: str,
+    timeout_s: float = 2.5,
+    free_only: bool | None = None,
+) -> list[str]:
+    return _probe_gemini_api_model_groups(api_key, timeout_s=timeout_s, free_only=free_only)[0]
 
 
 def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tuple[bool, str]:
@@ -423,7 +506,11 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
     exe = provider.executable
     try:
         if pid == "codex":
-            provider.available_models = _discover_codex_models()
+            codex_primary, codex_extra = _discover_codex_model_groups()
+            provider.available_models = codex_primary
+            provider.extra_models = codex_extra
+            if codex_primary:
+                provider.default_model = codex_primary[0]
             if exe:
                 proc = subprocess.run(
                     [exe, "login", "status"],
@@ -444,7 +531,11 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
             return False, "Not signed in"
 
         if pid == "claude":
-            provider.available_models = _discover_claude_models()
+            claude_primary, claude_extra = _discover_claude_model_groups()
+            provider.available_models = claude_primary
+            provider.extra_models = claude_extra
+            if claude_primary:
+                provider.default_model = claude_primary[0]
             if exe:
                 proc = subprocess.run(
                     [exe, "auth", "status"],
@@ -466,12 +557,13 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
         if pid == "gemini":
             gem_key = _resolve_provider_api_key("gemini")
             if gem_key:
-                mods = _probe_gemini_api_models(gem_key, timeout_s=min(2.5, timeout_s))
+                mods, extra_mods = _probe_gemini_api_model_groups(gem_key, timeout_s=min(2.5, timeout_s))
                 key_hash = hashlib.sha256(gem_key.encode("utf-8")).hexdigest()
                 is_free = _GEMINI_KEY_FREE_TIER_CACHE.get(key_hash, True)
                 provider.free_tier = is_free
                 provider.available_models = mods
-                provider.default_model = mods[0] if mods else "gemini-3.8-flash"
+                provider.extra_models = extra_mods
+                provider.default_model = mods[0] if mods else _GEMINI_FREE_DEFAULTS[0]
                 return True, (
                     "AI Studio Key active (Free tier)"
                     if is_free
@@ -483,11 +575,13 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
                     if fp.is_file() and fp.stat().st_size > 20:
                         provider.free_tier = True
                         provider.available_models = list(_GEMINI_FREE_DEFAULTS)
-                        provider.default_model = "gemini-3.8-flash"
+                        provider.extra_models = list(_GEMINI_FREE_EXTRA_DEFAULTS)
+                        provider.default_model = _GEMINI_FREE_DEFAULTS[0]
                         return True, "Signed in (Google CLI · Free)"
             provider.free_tier = True
             provider.available_models = list(_GEMINI_FREE_DEFAULTS)
-            provider.default_model = "gemini-3.8-flash"
+            provider.extra_models = list(_GEMINI_FREE_EXTRA_DEFAULTS)
+            provider.default_model = _GEMINI_FREE_DEFAULTS[0]
             return False, "Recommended Free ($0) — click 'Free Key' or Sign In"
     except Exception:
         return False, "Status unavailable"
@@ -533,6 +627,9 @@ def discover_ai_providers(probe_auth: bool = False, **_kwargs: Any) -> list[AiPr
         os.path.join(home, ".local", "bin", "gemini*"),
     ])
 
+    codex_primary, codex_extra = _discover_codex_model_groups()
+    claude_primary, claude_extra = _discover_claude_model_groups()
+
     providers = [
         AiProviderInfo(
             id="gemini",
@@ -542,11 +639,12 @@ def discover_ai_providers(probe_auth: bool = False, **_kwargs: Any) -> list[AiPr
             supports_image=True,
             login_cmd=[gemini_exe] if gemini_exe else [],
             install_hint="Recommended free model ($0): create a free Google AI Studio key (no credit card needed) or install @google/gemini-cli.",
-            default_model="gemini-3.8-flash",
+            default_model=_GEMINI_FREE_DEFAULTS[0],
             free_tier=True,
             auth_kind="hybrid",
             key_url="https://aistudio.google.com/apikey",
             available_models=list(_GEMINI_FREE_DEFAULTS),
+            extra_models=list(_GEMINI_FREE_EXTRA_DEFAULTS),
             quota_hint="Recommended Free ($0): AI Studio Key ~250–500/day (10–15 RPM) · Gemini CLI 1,000/day",
         ),
         AiProviderInfo(
@@ -557,10 +655,11 @@ def discover_ai_providers(probe_auth: bool = False, **_kwargs: Any) -> list[AiPr
             supports_image=True,
             login_cmd=[codex_exe or "codex", "login"],
             install_hint="Install ChatGPT Codex CLI (npm i -g @openai/codex) and sign in with ChatGPT Plus / Pro.",
-            default_model="auto",
+            default_model=codex_primary[0] if codex_primary else "gpt-6.2-sol",
             free_tier=False,
             auth_kind="cli",
-            available_models=_discover_codex_models(),
+            available_models=codex_primary,
+            extra_models=codex_extra,
             quota_hint="Paid subscription required: ChatGPT Plus / Pro / Team (Free tier not supported in CLI)",
         ),
         AiProviderInfo(
@@ -571,10 +670,11 @@ def discover_ai_providers(probe_auth: bool = False, **_kwargs: Any) -> list[AiPr
             supports_image=False,
             login_cmd=[claude_exe or "claude", "auth", "login"],
             install_hint="Install Claude Code CLI and run 'claude auth login' with a Claude Pro / Max account.",
-            default_model="auto",
+            default_model=claude_primary[0] if claude_primary else "sonnet",
             free_tier=False,
             auth_kind="cli",
-            available_models=_discover_claude_models(),
+            available_models=claude_primary,
+            extra_models=claude_extra,
             quota_hint="Paid subscription required: Claude Pro / Max (5-hour rolling window)",
         ),
     ]
@@ -1156,7 +1256,7 @@ def run_ai_copilot_turn(
                                 "",
                                 [],
                                 f"Model '{model_name}' is not available on the Gemini Free Tier (limit: 0). "
-                                "Choose a free model such as gemini-3.8-flash, gemini-4-hydrogen, or gemini-3.5-flash-lite.",
+                                "Choose a free model such as gemini-3.8-flash or gemini-4-hydrogen.",
                             )
                         if exc.code in (400, 401, 403) and "api key" in err_txt.lower():
                             return "", [], "Invalid Google AI Studio key. Click 'Key' to update your free Gemini key."

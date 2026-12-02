@@ -292,19 +292,18 @@ class TestCoreModules(unittest.TestCase):
             from atmos_studio.core import ai_copilot as ai_cop
 
             with mock.patch("pathlib.Path.home", return_value=fake_home):
-                codex_mods = ai_cop._discover_codex_models()
-                claude_mods = ai_cop._discover_claude_models()
+                codex_mods, codex_extra = ai_cop._discover_codex_model_groups()
+                claude_mods, claude_extra = ai_cop._discover_claude_model_groups()
 
-            self.assertEqual(codex_mods[0], "auto")
-            self.assertIn("gpt-6.2-astra", codex_mods)
-            self.assertIn("gpt-6.2-sol", codex_mods)
-            self.assertIn("gpt-6-luna", codex_mods)
-            self.assertNotIn("gpt-6.1-sol", codex_mods)
-            self.assertNotIn("hidden-model", codex_mods)
-            self.assertEqual(claude_mods[0], "auto")
-            self.assertIn("opus", claude_mods)
-            self.assertIn("claude-sonnet-4-6", claude_mods)
-            self.assertNotIn("haiku", claude_mods)
+            self.assertEqual(codex_mods, ["gpt-6.2-sol", "gpt-6.2-astra"])
+            self.assertIn("gpt-6-luna", codex_extra)
+            self.assertIn("auto", codex_extra)
+            self.assertNotIn("gpt-6.1-sol", codex_mods + codex_extra)
+            self.assertNotIn("hidden-model", codex_mods + codex_extra)
+            self.assertEqual(claude_mods, ["sonnet", "opus"])
+            self.assertIn("claude-sonnet-4-6", claude_extra)
+            self.assertIn("auto", claude_extra)
+            self.assertNotIn("haiku", claude_mods + claude_extra)
 
         per_atom_acts = core.translate_cli_to_actions(
             "atmos render --texture glossy --atom-color 0=#22AAFF Pt=#CCCCCC "
@@ -349,10 +348,11 @@ class TestCoreModules(unittest.TestCase):
 
         providers = core.discover_ai_providers(probe_auth=False)
         gem_prov = next(p for p in providers if p.id == "gemini")
+        self.assertEqual(gem_prov.available_models, ["gemini-3.8-flash", "gemini-4-hydrogen"])
         for paid_id in ("gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-3.1-pro-preview"):
-            self.assertNotIn(paid_id, gem_prov.available_models)
-        for free_id in ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"):
-            self.assertIn(free_id, gem_prov.available_models)
+            self.assertNotIn(paid_id, gem_prov.available_models + gem_prov.extra_models)
+        self.assertIn("gemini-3.7-flash", gem_prov.extra_models)
+        self.assertIn("gemini-flash-latest", gem_prov.extra_models)
 
         sample_catalog = {
             "models": [
@@ -364,6 +364,8 @@ class TestCoreModules(unittest.TestCase):
                 {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
                 {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
                 {"name": "models/gemini-3.5-transcribe", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.6-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.7-flash", "supportedGenerationMethods": ["generateContent"]},
                 {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
                 {"name": "models/gemini-4-hydrogen", "supportedGenerationMethods": ["generateContent"]},
                 {"name": "models/gemini-4-argon", "supportedGenerationMethods": ["generateContent"]},
@@ -416,7 +418,7 @@ class TestCoreModules(unittest.TestCase):
 
             return _fake_urlopen
 
-        # 1. Free-tier API key: strictly free chat models only
+        # 1. Free-tier API key: strictly 2 latest primary free models + extra free models
         core.clear_gemini_tier_cache()
         gem_free = core.AiProviderInfo(id="gemini", label="Gemini", installed=True, auth_kind="hybrid")
         with mock.patch("atmos_studio.core.ai_copilot._resolve_provider_api_key", return_value="AIzaFreeKey"), \
@@ -426,23 +428,30 @@ class TestCoreModules(unittest.TestCase):
         self.assertIn("Free tier", detail)
         self.assertTrue(gem_free.free_tier)
         self.assertEqual(gem_free.default_model, "gemini-3.8-flash")
-        for expected_free in ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-flash-latest"):
-            self.assertIn(expected_free, gem_free.available_models)
+        self.assertEqual(gem_free.available_models, ["gemini-3.8-flash", "gemini-4-hydrogen"])
+        for expected_extra in ("gemini-3.7-flash", "gemini-flash-latest", "gemini-flash-lite-latest"):
+            self.assertIn(expected_extra, gem_free.extra_models)
+        combined_free = gem_free.available_models + gem_free.extra_models
         for excluded in (
             "gemini-4-argon",
             "gemini-4-carbon",
             "gemini-4-neon",
             "gemini-3.1-pro-preview",
             "gemini-pro-latest",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3-flash-preview",
             "gemini-2.5-flash",
             "gemini-2.5-flash-image",
             "gemini-3.5-transcribe",
             "gemini-omni-flash-preview",
             "gemini-2.5-computer-use-preview-10-2025",
         ):
-            self.assertNotIn(excluded, gem_free.available_models)
+            self.assertNotIn(excluded, combined_free)
 
-        # 2. Paid-tier API key: includes clean paid flagship models while still skipping non-chat/retired
+        # 2. Paid-tier API key: 2 latest primary (Fast + Accurate) + paid/extra models hidden in extra_models
         core.clear_gemini_tier_cache()
         gem_paid = core.AiProviderInfo(id="gemini", label="Gemini", installed=True, auth_kind="hybrid")
         with mock.patch("atmos_studio.core.ai_copilot._resolve_provider_api_key", return_value="AIzaPaidKey"), \
@@ -451,10 +460,12 @@ class TestCoreModules(unittest.TestCase):
         self.assertTrue(ok_p)
         self.assertIn("Paid tier", detail_p)
         self.assertFalse(gem_paid.free_tier)
-        for expected_paid in ("gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-3.1-pro-preview", "gemini-3.8-flash"):
-            self.assertIn(expected_paid, gem_paid.available_models)
-        self.assertNotIn("gemini-2.5-flash", gem_paid.available_models)
-        self.assertNotIn("gemini-3.5-transcribe", gem_paid.available_models)
+        self.assertEqual(gem_paid.available_models, ["gemini-4-hydrogen", "gemini-4-neon"])
+        for expected_paid_extra in ("gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-pro-latest", "gemini-flash-latest"):
+            self.assertIn(expected_paid_extra, gem_paid.extra_models)
+        combined_paid = gem_paid.available_models + gem_paid.extra_models
+        for excluded_old in ("gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-2.5-flash", "gemini-3.5-transcribe"):
+            self.assertNotIn(excluded_old, combined_paid)
 
         # 3. Direct call to a paid model returning Free Tier limit: 0 gives an actionable message
         with mock.patch("atmos_studio.core.ai_copilot._resolve_provider_api_key", return_value="AIzaFreeKey"), \

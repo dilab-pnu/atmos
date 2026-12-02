@@ -850,7 +850,17 @@ class TestQtGui(unittest.TestCase):
             tex_items = [win.combo_texture.itemText(i) for i in range(win.combo_texture.count())]
             self.assertIn("Glossy", tex_items)
             mod_items = [win.combo_ai_model.itemText(i) for i in range(win.combo_ai_model.count())]
-            self.assertIn("Custom model...", mod_items)
+            self.assertEqual(len(mod_items), 3)
+            self.assertEqual(mod_items[-1], "Extra models...")
+            cur_prov = win._current_ai_provider()
+            assert cur_prov is not None and cur_prov.extra_models
+            chosen_extra = cur_prov.extra_models[0]
+            win._add_extra_models_for_provider(cur_prov, [chosen_extra], custom_id="", prev_val=mod_items[0])
+            self.app.processEvents()
+            mod_items_after = [win.combo_ai_model.itemText(i) for i in range(win.combo_ai_model.count())]
+            self.assertIn(chosen_extra, mod_items_after)
+            self.assertEqual(win.combo_ai_model.currentText(), chosen_extra)
+            self.assertEqual(mod_items_after[-1], "Extra models...")
 
             win.load_builtin_sample("co_pt111")
             ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
