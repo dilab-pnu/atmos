@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from atmos_studio import __version__ as _ATMOS_VERSION
 from atmos_studio.cli import (
     _collect_style_files,
     find_blender_executable,
@@ -72,11 +74,13 @@ from atmos_studio.core import (
     AiProviderInfo,
     JOURNAL_PRESETS,
     MATERIAL_FINISH_PRESETS,
+    REPORT_EMAIL,
     BlenderPreviewWorker,
     GuiRenderConfig,
     UndoHistory,
     auto_detect_adsorbate_indices,
     build_ai_prompt,
+    build_bug_report_payload,
     build_render_cli_args,
     check_provider_auth,
     clear_gemini_tier_cache,
@@ -1083,6 +1087,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self._ai_auth_probed_once: bool = False
         self._ai_login_watch_id: int = 0
         self._ai_watching_provider_id: str = ""
+        self._last_error_message: str = ""
         self._dof_focus_atoms: set[int] = set()
         self._show_atoms: bool = True
         self._style_file_cache: dict[tuple[str, int], dict[str, Any]] = {}
@@ -1270,7 +1275,7 @@ class AtomicStudioQtWindow(QMainWindow):
         tb.setObjectName("ToolbarFrame")
         tb_layout = QHBoxLayout(tb)
         tb_layout.setContentsMargins(4, 4, 4, 4)
-        tb_layout.setSpacing(3)
+        tb_layout.setSpacing(2)
 
         self.btn_fit = QPushButton("Fit")
         self.btn_fit.setToolTip("Fit camera to structure (R or Home)")
@@ -1281,7 +1286,8 @@ class AtomicStudioQtWindow(QMainWindow):
         self.btn_copy = QPushButton("Copy")
         self.btn_copy.setToolTip("Copy current viewport or render to clipboard (Ctrl+C)")
         self.btn_copy.clicked.connect(self._on_copy_image)
-        lbl_bd = QLabel("Backdrop")
+        lbl_bd = QLabel("BG")
+        lbl_bd.setToolTip("Viewport & welcome screen backdrop")
         lbl_bd.setObjectName("MutedLabel")
         self.combo_backdrop = QComboBox()
         self.combo_backdrop.addItems(["Dark", "White", "Transparent"])
@@ -1300,6 +1306,9 @@ class AtomicStudioQtWindow(QMainWindow):
         self.btn_cite = QPushButton("Cite")
         self.btn_cite.setToolTip("How to cite ATMOS in publications (BibTeX)")
         self.btn_cite.clicked.connect(self._show_citation_dialog)
+        self.btn_report = QPushButton("Report")
+        self.btn_report.setToolTip(f"Report a bug or send feedback ({REPORT_EMAIL} / GitHub Issues)")
+        self.btn_report.clicked.connect(self._show_report_dialog)
         self.btn_shortcuts = QPushButton("?")
         self.btn_shortcuts.setProperty("iconbtn", "true")
         self.btn_shortcuts.setFixedSize(28, 26)
@@ -1313,7 +1322,7 @@ class AtomicStudioQtWindow(QMainWindow):
         for w_item in (self.btn_fit, self.btn_save_view, self.btn_copy, lbl_bd, self.combo_backdrop):
             tb_layout.addWidget(w_item)
         tb_layout.addStretch(1)
-        for w_item in (self.btn_undo, self.btn_redo, self.btn_cite, self.btn_shortcuts, self.btn_log):
+        for w_item in (self.btn_undo, self.btn_redo, self.btn_cite, self.btn_report, self.btn_shortcuts, self.btn_log):
             tb_layout.addWidget(w_item)
         ws_layout.addWidget(tb)
 
@@ -2644,6 +2653,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.btn_ai_send.setEnabled(True)
         self.btn_ai_send.setText("Send")
         if err:
+            self._last_error_message = str(err)
             err_low = str(err).lower()
             prov = self._current_ai_provider()
             if prov is not None and ("not signed in" in err_low or "sign in" in err_low or "login" in err_low):
@@ -5772,6 +5782,125 @@ class AtomicStudioQtWindow(QMainWindow):
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(dlg.accept)
         btn_row.addWidget(btn_copy)
+        btn_row.addWidget(btn_close)
+        v.addLayout(btn_row)
+        dlg.exec()
+
+    def _collect_report_diagnostics(self) -> dict[str, Any]:
+        """Collect redacted runtime environment context for bug/feedback reports."""
+        diag: dict[str, Any] = {
+            "atmos_version": _ATMOS_VERSION,
+            "os": platform.platform(),
+            "python": sys.version.split()[0],
+        }
+        if hasattr(self, "edit_blender") and self.edit_blender.text().strip():
+            diag["blender"] = self.edit_blender.text().strip()
+        if hasattr(self, "edit_input") and self.edit_input.text().strip():
+            input_name = Path(self.edit_input.text().strip()).name
+            n_atoms = len(self._structure_cache.get("symbols", [])) if isinstance(self._structure_cache, dict) else 0
+            diag["structure"] = f"{input_name} ({n_atoms} atoms)"
+        prov = self._current_ai_provider()
+        if prov is not None:
+            chosen_m = self.combo_ai_model.currentText().strip() if hasattr(self, "combo_ai_model") else prov.default_model
+            tier = "free" if prov.free_tier else "paid/subscription"
+            diag["ai_agent"] = f"{prov.id} ({tier}) / model={chosen_m or prov.default_model}"
+        if self._last_error_message:
+            diag["last_error"] = self._last_error_message
+        if hasattr(self, "log_box"):
+            log_lines = [ln for ln in self.log_box.toPlainText().splitlines() if ln.strip()]
+            if log_lines:
+                diag["recent_log"] = "\n".join(log_lines[-25:])
+        return diag
+
+    def _show_report_dialog(self, _checked: bool = False) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Report Bug / Feedback — ATMOS")
+        dlg.resize(540, 440)
+        v = QVBoxLayout(dlg)
+        v.setSpacing(8)
+
+        lbl_intro = QLabel(f"Send reports directly to {REPORT_EMAIL} or open a GitHub Issue.")
+        lbl_intro.setWordWrap(True)
+        v.addWidget(lbl_intro)
+
+        row_cat = QHBoxLayout()
+        row_cat.setSpacing(6)
+        lbl_cat = QLabel("Category")
+        combo_cat = QComboBox()
+        combo_cat.addItems(
+            [
+                "Bug Report",
+                "AI Agent / Model Issue",
+                "Rendering / Cycles Issue",
+                "Feature Request",
+            ]
+        )
+        if self._last_error_message and hasattr(self, "tabs") and self.tabs.currentIndex() == 3:
+            combo_cat.setCurrentText("AI Agent / Model Issue")
+        row_cat.addWidget(lbl_cat)
+        row_cat.addWidget(combo_cat, 1)
+        v.addLayout(row_cat)
+
+        edit_summary = QLineEdit()
+        edit_summary.setPlaceholderText("Short summary (e.g. Gemini 503 error or render issue)...")
+        v.addWidget(edit_summary)
+
+        edit_details = QPlainTextEdit()
+        edit_details.setPlaceholderText(
+            "Steps to reproduce, expected behavior, or feature suggestion..."
+        )
+        v.addWidget(edit_details, 1)
+
+        chk_diag = QCheckBox("Include system diagnostics & recent log (API keys are automatically redacted)")
+        chk_diag.setChecked(True)
+        v.addWidget(chk_diag)
+
+        def _make_payload() -> dict[str, str]:
+            return build_bug_report_payload(
+                category=combo_cat.currentText(),
+                summary=edit_summary.text(),
+                details=edit_details.toPlainText(),
+                diagnostics=self._collect_report_diagnostics(),
+                include_diagnostics=chk_diag.isChecked(),
+            )
+
+        btn_row = QHBoxLayout()
+        btn_mail = QPushButton("Send Email (Mail App)")
+        btn_mail.setProperty("primary", "true")
+        btn_mail.clicked.connect(
+            lambda: (
+                webbrowser.open(_make_payload()["mailto_url"]),
+                self.lbl_status.setText(f"Opened mail draft to {REPORT_EMAIL}"),
+            )
+        )
+        btn_gmail = QPushButton("Gmail Web")
+        btn_gmail.clicked.connect(
+            lambda: (
+                webbrowser.open(_make_payload()["gmail_url"]),
+                self.lbl_status.setText(f"Opened Gmail compose to {REPORT_EMAIL}"),
+            )
+        )
+        btn_gh = QPushButton("GitHub Issue")
+        btn_gh.clicked.connect(
+            lambda: (
+                webbrowser.open(_make_payload()["github_issue_url"]),
+                self.lbl_status.setText("Opened GitHub Issues form"),
+            )
+        )
+        btn_copy = QPushButton("Copy Report")
+        btn_copy.clicked.connect(
+            lambda: (
+                (lambda p: QApplication.clipboard().setText(f"{p['subject']}\n\n{p['body']}"))(_make_payload()),
+                self.lbl_status.setText("Copied report to clipboard."),
+            )
+        )
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_mail)
+        btn_row.addWidget(btn_gmail)
+        btn_row.addWidget(btn_gh)
+        btn_row.addWidget(btn_copy)
+        btn_row.addStretch(1)
         btn_row.addWidget(btn_close)
         v.addLayout(btn_row)
         dlg.exec()
