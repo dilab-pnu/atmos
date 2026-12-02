@@ -1067,6 +1067,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self._custom_atom_materials: dict[int, str] = {}
         self._custom_atom_styles: dict[int, str] = {}
         self._custom_ai_models: dict[str, str] = {}
+        self._added_ai_models: dict[str, list[str]] = {}
         self._light_atom_indices: set[int] = set()
         self._light_custom_color: str = ""
         self._pending_style_path: str | None = str(initial_style).strip() if initial_style else None
@@ -1942,7 +1943,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.combo_ai_model = QComboBox()
         self.combo_ai_model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.combo_ai_model.setMinimumContentsLength(8)
-        self.combo_ai_model.setToolTip("Model to use for Studio Agent requests (pick Custom model... to enter any model ID)")
+        self.combo_ai_model.setToolTip("Model to use for Studio Agent requests (pick Extra models... to add hidden or custom models)")
         self.combo_ai_model.currentTextChanged.connect(self._on_ai_model_changed)
         self.btn_ai_key = QPushButton("Key")
         self.btn_ai_key.setMaximumWidth(42)
@@ -2109,14 +2110,26 @@ class AtomicStudioQtWindow(QMainWindow):
         self._ai_auth_seq += 1
         seq = self._ai_auth_seq
         provs_snap = [
-            _dc_replace(p, available_models=list(p.available_models), login_cmd=list(p.login_cmd))
+            _dc_replace(
+                p,
+                available_models=list(p.available_models),
+                extra_models=list(p.extra_models),
+                login_cmd=list(p.login_cmd),
+            )
             for p in self._ai_providers
         ]
 
         def worker() -> None:
             res = probe_providers_auth(provs_snap)
             payload = {
-                p.id: (res[p.id][0], res[p.id][1], list(p.available_models), p.default_model, p.free_tier)
+                p.id: (
+                    res[p.id][0],
+                    res[p.id][1],
+                    list(p.available_models),
+                    p.default_model,
+                    p.free_tier,
+                    list(p.extra_models),
+                )
                 for p in provs_snap
                 if p.id in res
             }
@@ -2142,6 +2155,8 @@ class AtomicStudioQtWindow(QMainWindow):
                         prov.default_model = str(def_m)
                     if len(val) >= 5:
                         prov.free_tier = bool(val[4])
+                    if len(val) >= 6 and isinstance(val[5], list):
+                        prov.extra_models = [str(m) for m in val[5]]
                 else:
                     ok, detail = val[0], val[1]
                 prov.authenticated = bool(ok)
@@ -2175,6 +2190,23 @@ class AtomicStudioQtWindow(QMainWindow):
 
         self._on_ai_provider_changed()
 
+    def _visible_models_for_provider(self, prov: AiProviderInfo) -> list[str]:
+        """Combine curated primary models with any user-selected extra/custom models."""
+        models = list(prov.available_models) or ([prov.default_model] if prov.default_model else ["auto"])
+        paid_tokens = ("-pro", "pro-", "ultra", "-argon", "-carbon", "-neon", "deep-research")
+        for extra_m in self._added_ai_models.get(prov.id, []):
+            em = str(extra_m or "").strip()
+            if not em or em in models:
+                continue
+            if prov.id == "gemini" and prov.free_tier and any(tok in em.lower() for tok in paid_tokens):
+                continue
+            models.append(em)
+        custom_m = self._custom_ai_models.get(prov.id, "").strip()
+        if custom_m and custom_m not in models:
+            if not (prov.id == "gemini" and prov.free_tier and any(tok in custom_m.lower() for tok in paid_tokens)):
+                models.append(custom_m)
+        return models
+
     def _on_ai_provider_changed(self, *_args: Any) -> None:
         prov = self._current_ai_provider()
         if hasattr(self, "combo_ai_model"):
@@ -2182,20 +2214,17 @@ class AtomicStudioQtWindow(QMainWindow):
             self.combo_ai_model.blockSignals(True)
             self.combo_ai_model.clear()
             if prov is not None:
-                models = list(prov.available_models) or ([prov.default_model] if prov.default_model else ["auto"])
-                custom_m = self._custom_ai_models.get(prov.id, "").strip()
-                if custom_m and custom_m not in models:
-                    models.append(custom_m)
+                models = self._visible_models_for_provider(prov)
                 for m in models:
                     self.combo_ai_model.addItem(m)
-                self.combo_ai_model.addItem("Custom model...")
-                if custom_m:
-                    self.combo_ai_model.setCurrentText(custom_m)
-                elif prev_model and prev_model in models:
+                self.combo_ai_model.addItem("Extra models...")
+                if prev_model and prev_model in models:
                     self.combo_ai_model.setCurrentText(prev_model)
                 elif prov.default_model and prov.default_model in models:
                     self.combo_ai_model.setCurrentText(prov.default_model)
-                self._custom_ai_models.setdefault(f"_last:{prov.id}", self.combo_ai_model.currentText())
+                else:
+                    self.combo_ai_model.setCurrentIndex(0)
+                self._custom_ai_models[f"_last:{prov.id}"] = self.combo_ai_model.currentText()
             self.combo_ai_model.blockSignals(False)
 
         if prov is None:
@@ -2238,36 +2267,121 @@ class AtomicStudioQtWindow(QMainWindow):
             else:
                 self.lbl_ai_status.setText((prov.quota_hint or prov.install_hint).strip())
 
+    def _add_extra_models_for_provider(
+        self,
+        prov: AiProviderInfo,
+        checked_extras: list[str],
+        custom_id: str = "",
+        prev_val: str = "",
+    ) -> None:
+        """Persist checked extra models + optional custom ID and update ``combo_ai_model``."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in list(checked_extras) + ([custom_id] if custom_id else []):
+            s = str(item or "").strip()
+            if s and s not in prov.available_models and s not in seen:
+                seen.add(s)
+                cleaned.append(s)
+        self._added_ai_models[prov.id] = cleaned
+        if custom_id:
+            self._custom_ai_models[prov.id] = custom_id
+        target = custom_id or (cleaned[0] if cleaned else "") or prev_val or prov.default_model
+        self.combo_ai_model.blockSignals(True)
+        self.combo_ai_model.clear()
+        models = self._visible_models_for_provider(prov)
+        for m in models:
+            self.combo_ai_model.addItem(m)
+        self.combo_ai_model.addItem("Extra models...")
+        if target and target in models:
+            self.combo_ai_model.setCurrentText(target)
+        elif models:
+            self.combo_ai_model.setCurrentIndex(0)
+        self._custom_ai_models[f"_last:{prov.id}"] = self.combo_ai_model.currentText()
+        self.combo_ai_model.blockSignals(False)
+
+    def _open_extra_models_dialog(self, prov: AiProviderInfo, prev_val: str) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Extra Models ({prov.id})")
+        dlg.resize(400, 320)
+        v = QVBoxLayout(dlg)
+        v.setSpacing(8)
+
+        desc = QLabel(
+            f"Primary recommended models ({', '.join(prov.available_models)}) stay pinned above.\n"
+            "Check any hidden models below to add them to the dropdown, or enter a custom model ID:"
+        )
+        desc.setWordWrap(True)
+        v.addWidget(desc)
+
+        if prov.id == "gemini" and prov.free_tier:
+            tier_lbl = QLabel("Free tier active — showing additional free-tier Gemini models only.")
+            tier_lbl.setObjectName("MutedLabel")
+            tier_lbl.setWordWrap(True)
+            v.addWidget(tier_lbl)
+
+        list_w = QListWidget()
+        current_added = set(self._added_ai_models.get(prov.id, []))
+        extra_pool: list[str] = []
+        for m in list(prov.extra_models) + self._added_ai_models.get(prov.id, []):
+            ms = str(m or "").strip()
+            if ms and ms not in prov.available_models and ms not in extra_pool:
+                extra_pool.append(ms)
+        if not extra_pool:
+            empty_item = QListWidgetItem("(No hidden extra models discovered for this provider)")
+            empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            list_w.addItem(empty_item)
+        else:
+            for m in extra_pool:
+                it = QListWidgetItem(m)
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(Qt.CheckState.Checked if m in current_added else Qt.CheckState.Unchecked)
+                list_w.addItem(it)
+        v.addWidget(list_w, 1)
+
+        custom_entry = QLineEdit()
+        custom_entry.setPlaceholderText("Or enter a custom model ID (e.g. gemini-3.8-flash-exp)...")
+        custom_entry.setText(self._custom_ai_models.get(prov.id, ""))
+        v.addWidget(custom_entry)
+
+        btn_row = QHBoxLayout()
+        btn_cancel = QPushButton("Cancel")
+        btn_apply = QPushButton("Apply")
+        btn_apply.setObjectName("PrimaryButton")
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_apply.clicked.connect(dlg.accept)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_apply)
+        v.addLayout(btn_row)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            checked: list[str] = []
+            for row_i in range(list_w.count()):
+                it = list_w.item(row_i)
+                if (it.flags() & Qt.ItemFlag.ItemIsUserCheckable) and it.checkState() == Qt.CheckState.Checked:
+                    checked.append(it.text().strip())
+            custom_id = custom_entry.text().strip()
+            if not custom_id:
+                self._custom_ai_models.pop(prov.id, None)
+            self._add_extra_models_for_provider(prov, checked, custom_id=custom_id, prev_val=prev_val)
+        else:
+            self.combo_ai_model.blockSignals(True)
+            self.combo_ai_model.setCurrentText(prev_val)
+            self.combo_ai_model.blockSignals(False)
+
     def _on_ai_model_changed(self, text: str) -> None:
         prov = self._current_ai_provider()
         if prov is None:
             return
         sel = str(text or "").strip()
-        if sel != "Custom model...":
+        if sel != "Extra models...":
             if sel:
                 self._custom_ai_models[f"_last:{prov.id}"] = sel
             return
-        prev_val = self._custom_ai_models.get(f"_last:{prov.id}") or prov.default_model or "auto"
-        entered, ok = QInputDialog.getText(
-            self,
-            f"Custom Model ({prov.id})",
-            "Enter exact model ID / alias (e.g. gemini-3.8-flash, gpt-6.2-sol, claude-sonnet-4-6):",
-            text=self._custom_ai_models.get(prov.id, ""),
+        prev_val = self._custom_ai_models.get(f"_last:{prov.id}") or prov.default_model or (
+            prov.available_models[0] if prov.available_models else "auto"
         )
-        custom_id = str(entered or "").strip()
-        self.combo_ai_model.blockSignals(True)
-        if ok and custom_id:
-            self._custom_ai_models[prov.id] = custom_id
-            self._custom_ai_models[f"_last:{prov.id}"] = custom_id
-            if custom_id not in prov.available_models:
-                prov.available_models.append(custom_id)
-            if self.combo_ai_model.findText(custom_id) < 0:
-                insert_pos = max(0, self.combo_ai_model.count() - 1)
-                self.combo_ai_model.insertItem(insert_pos, custom_id)
-            self.combo_ai_model.setCurrentText(custom_id)
-        else:
-            self.combo_ai_model.setCurrentText(prev_val)
-        self.combo_ai_model.blockSignals(False)
+        self._open_extra_models_dialog(prov, prev_val)
 
     def _start_ai_login_watch(self, provider: AiProviderInfo) -> None:
         self._ai_login_watch_id += 1
@@ -2286,7 +2400,16 @@ class AtomicStudioQtWindow(QMainWindow):
                 if ok:
                     self._bridge.ai_auth_done.emit(
                         self._ai_auth_seq or seq_snap,
-                        {provider.id: (True, detail, list(provider.available_models), provider.default_model)},
+                        {
+                            provider.id: (
+                                True,
+                                detail,
+                                list(provider.available_models),
+                                provider.default_model,
+                                provider.free_tier,
+                                list(provider.extra_models),
+                            )
+                        },
                     )
                     return
 
@@ -2498,7 +2621,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self.btn_ai_send.setEnabled(False)
         self.btn_ai_send.setText("...")
         chosen_model = self.combo_ai_model.currentText().strip() if hasattr(self, "combo_ai_model") else ""
-        if chosen_model == "Custom model...":
+        if chosen_model in ("Extra models...", "Custom model..."):
             chosen_model = self._custom_ai_models.get(f"_last:{prov.id}", "").strip() or (prov.default_model or "")
         self.lbl_status.setText(f"Asking {prov.id} ({chosen_model or 'auto'})...")
 
