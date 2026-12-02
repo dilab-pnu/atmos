@@ -29,9 +29,9 @@ Inspects `.cif`, `POSCAR`/`CONTCAR`/`.vasp`, `.xyz`/`.extxyz`, LAMMPS `.data`, o
 | `--texture` | Surface finish: `studio`, `chalk`, `flat`, `metallic`, `glossy`. |
 | `--atom-color SPEC [...]` | Override per-element or per-atom colors, e.g. `Pt=#D0D0E0 0,1=#FF5500` or `0-3=#AABBCC`. |
 | `--atom-material SPEC [...]` | Override per-element or per-atom finish (`studio\|chalk\|flat\|metallic\|glossy`), e.g. `C=glossy 0=chalk`. |
-| `--atom-style-override SPEC [...]` | Override per-element or per-atom display style (`vdw\|ball-and-stick\|licorice\|default`), e.g. `0,1=ball-and-stick`. |
+| `--atom-style-override SPEC [...]` | Override per-element or per-atom display style (`vdw\|ball-and-stick\|licorice\|default`), e.g. `100,101=ball-and-stick`. Hybrid `vdw` + `ball-and-stick` keeps adsorbate–surface bonds while suppressing `vdw–vdw` bulk bonds. |
 | `--radius-scale FLOAT` | Continuous sphere radius multiplier (`0.3..2.0`). |
-| `--bonds` / `--bond-color` | Bonds: `table` \| `auto` \| `none`. Color: `style` \| `single` \| `bicolor`. |
+| `--bonds` / `--bond-color` | Bonds: `table` \| `auto` \| `none` (`auto` detects metal–adsorbate coordination without custom `cutoffs`). Color: `style` \| `single` \| `bicolor`. |
 | `--polyhedra` | `style` (follow JSON), `auto` (detect TM polyhedra excluding Group 1/2), `none`. |
 | `--view` / `--fit-view` | `iso`, `side-oblique`, `a`, `b`, `c`, `a*`, `b*`, `c*`, or `.view.json`. `--fit-view` re-fits `view.json` framing to a new cell. |
 | `--zoom FACTOR` | Magnification factor (`>1.0` zooms IN closer, `<1.0` zooms OUT). |
@@ -41,6 +41,8 @@ Inspects `.cif`, `POSCAR`/`CONTCAR`/`.vasp`, `.xyz`/`.extxyz`, LAMMPS `.data`, o
 | `--dof-blur FLOAT` / `--dof-fstop F` | Enable Bokeh DOF with blur strength (`0.05..2.0`, e.g. `0.6`) or f-stop (`2.4`). |
 | `--light-element EL [...]` | Turn element atom(s) into point light sources with radial optical halo. |
 | `--light-color COL` / `--light-power P` / `--light-halo H` | Emitter color (`#RRGGBB` or `auto`), intensity (`0.2..3.0`), halo (`0.0..2.5`). |
+| `--measure SPEC [...]` | Pin persistent distance (`i,j[=lbl]`), angle (`i,j,k[=lbl]`), or dihedral (`i,j,k,l[=lbl]`) annotation (0-based indices) on OpenGL & Cycles PNGs. |
+| `--tilt SPEC [...]` | Pin bond tilt-angle callout from axis (`i,j[:x\|y\|z][=lbl]`, default `z`) on OpenGL & Cycles PNGs. |
 | `--replicate NX NY NZ` | Supercell replication along lattice vectors. |
 | `--crop-z auto \| BOT,TOP` | Crop tall vacuum layers on slabs to `Z` margin (Å). |
 | `--no-cell` / `--no-wrap` | Hide 12-edge unit cell wireframe / keep raw coordinates unwrapped. |
@@ -65,6 +67,7 @@ Inspects `.cif`, `POSCAR`/`CONTCAR`/`.vasp`, `.xyz`/`.extxyz`, LAMMPS `.data`, o
 - **`bonds`**: `enabled`, `mode`, `color_mode`, `bicolor_split` (`"center"` or `"surface"`), `radius`, `pair_radii`, `single_color_pairs`, `cutoffs`, `skip_pbc`.
 - **`polyhedra`**: `enabled`, `centers`, `ligands`, `cutoff`, `min_vertices`, `max_vertices`, `color`, `alpha`, `roughness`, `ior`, `coat_weight`, `bevel_width`, `inset_scale`, `edge_radius`, `edge_color`, `show_center_bonds`, `center_bond_radius`.
 - **`light_sources`**: `[{"element"|"site_label"|"index": ..., "color": "#RRGGBB"|"auto", "intensity": float, "halo": float}]`.
+- **`annotations`**: `[{"type": "distance"|"angle"|"tilt"|"dihedral", "indices": [int, ...], "axis": "x"|"y"|"z", "label": "optional"}]` (also set via `--measure` / `--tilt` or Studio `Pin Measure` / `Pin Tilt`).
 - **`lighting` & `render`**: `sun`, `fill`, `rim`, `extra_lights` (`AREA`/`SPOT`/`POINT`), `samples`, `view_transform: "AgX"`, `look`, `exposure`, `background`.
 - **Headless `.view.json` framing**: Use `ViewportScene.from_neutral_dict(neutral, style=style)` + `fit_camera(...)` / `orbit` / `zoom` / `set_dof_focus_atom` -> `vp.to_view_dict(W, H)`.
 
@@ -73,7 +76,7 @@ Inspects `.cif`, `POSCAR`/`CONTCAR`/`.vasp`, `.xyz`/`.extxyz`, LAMMPS `.data`, o
 ## 3. Execution Modes (External CLI vs In-App Studio Agent)
 
 ### A. External Agents (Antigravity, Claude Code, Codex)
-Run `atmos inspect` and `atmos render ...` directly in shell, writing `.style.json` / `.view.json` when fine-grained styling (`site_colors`, `polyhedra`, `bicolor_split: "surface"`, `extra_lights`) is needed.
+Run `atmos inspect` and `atmos render ...` directly in shell, writing `.style.json` / `.view.json` when fine-grained styling (`site_colors`, `polyhedra`, `bicolor_split: "surface"`, `extra_lights`, `annotations`) is needed.
 
 ### B. In-App Studio Agent (when `CURRENT STUDIO STATE (JSON)` is provided)
 Respond with **ONLY one valid JSON object** (no markdown prose outside JSON):
@@ -85,10 +88,12 @@ Respond with **ONLY one valid JSON object** (no markdown prose outside JSON):
   "actions": []
 }
 ```
-- **`"cli"`** (preferred for rendering/camera/DOF/lights/display): List of `atmos render ...` or `gui ...` commands executed live against the active Studio scene as **1 undoable (`Ctrl+Z`) step**. Omit `-o` to update the live OpenGL 3D + Cycles preview; include `-o out.png` to also save a High-Res PNG.
-- **`"style"`** (optional): Partial `.style.json` dict merged live into the active Studio style (same schema as Section 2 — e.g. `polyhedra`, `bonds.bicolor_split`, `bonds.single_color_pairs`, `elements.site_colors`, `material`, `lighting`, `render.view_transform`).
+- **Use `"geometry"` in `CURRENT STUDIO STATE (JSON)`**: Read exact 0-based `adsorbate_indices`, `substrate_top_z`, `nearest_adsorbate_substrate_contacts` (`indices`, `distance_A`), and `adsorbate_internal_bonds` (`indices`, `distance_A`, `tilt_from_z_deg`) instead of guessing atom IDs, bond lengths, or tilt angles.
+- **`"cli"`** (preferred for rendering/camera/DOF/lights/annotations/display): List of `atmos render ...` commands executed live against the active Studio scene as **1 undoable (`Ctrl+Z`) step**. Omit the input structure path and `-o` to update the active open scene directly without reloading; include `-o out.png` to also save a High-Res PNG.
+- **`"style"`** (optional): Partial `.style.json` dict merged live into the active Studio style (same schema as Section 2 — e.g. `polyhedra`, `bonds.bicolor_split`, `bonds.single_color_pairs`, `bonds.cutoffs`, `elements.site_colors`, `material`, `lighting`, `render.view_transform`, `annotations`).
 - **`"actions"`** (optional UI-only helpers):
   - `select_atoms` (`mode: "all"|"clear"|"invert"|"spotlight"|"elements"|"sites"|"indices"|"z_range"`, `elements`, `sites`, `indices`, `z_min`, `z_max`, `additive`)
+  - `set_annotations` (`clear: bool`, `items: [{"type": "distance"|"angle"|"tilt"|"dihedral", "indices": [i, ...], "axis": "z", "label": "optional"}]`)
   - `set_opacity` (`opacity: 0.05..1.0`, `fade_selected`, `fade_unselected`, `show_selection_outline`)
   - `set_polyhedra`, `set_bonds_style`, `set_element_colors` (supports `colors`, `atom_colors`, `indices`, `elements`, `use_selected`, `color`, `reset`), `set_light_source`, `set_dof`, `set_camera`, `set_material` (supports `finish`, `by_element`, `atom_materials`, `indices`, `elements`, `use_selected`, `reset_atom_materials`), `set_lighting`, `set_render_settings`, `set_display` (supports `atom_style` with optional per-atom `indices`/`elements`/`sites`/`use_selected` and `reset_atom_styles`)
   - `step_trajectory` (`frame: "first"|"last"|"next"|"prev"|int`), `load_sample` (`"cu_bulk"|"water_box"|"co_pt111"`), `undo`, `redo`, `copy_image`, `render_high_res`, `render_top_side`.
@@ -97,9 +102,13 @@ Respond with **ONLY one valid JSON object** (no markdown prose outside JSON):
 
 ---
 
-## 4. Domain Publication Recipes
+## 4. Domain Publication Recipes & Anti-Patterns
+- **Surface Adsorption Distance & Orientation (Hybrid Slab + Adsorbate)**:
+  - Use `geometry.adsorbate_indices`, `geometry.nearest_adsorbate_substrate_contacts`, and `geometry.adsorbate_internal_bonds` to build a hybrid scene: matte/metallic `vdw` slab (suppresses bulk `M-M` bond clutter while retaining adsorbate–surface bonds), `ball-and-stick` adsorbate, `auto` bonds, hidden unit-cell cage when framed tightly, and pinned distance + tilt annotations.
+  - Concrete example (when `Pt92–C100` and `C100–O101` come from `geometry`):
+    `atmos render --atom-style vdw --atom-style-override 100,101=ball-and-stick --atom-material Pt=metallic C=glossy O=glossy --bonds auto --no-cell --view side-oblique --orbit 8 -6 --zoom 1.35 --measure 92,100=d(Pt-C) --tilt 100,101:z=CO tilt`
+  - **Anti-patterns to avoid**: Do **not** draw unit-cell edges (`--no-cell`) across zoomed-in adsorption figures where cage bars bisect the molecule. Do **not** fade an entire multi-layer slab uniformly below `0.6` opacity (overlapping semitransparent spheres turn muddy); fade only deep subsurface layers if needed.
 - **Oxide / Cathode Crystal (e.g. Li2MnO3)**: `atmos render struct.extxyz --atom-style ball-and-stick --polyhedra auto` + `"style": {"polyhedra": {"centers": ["Mn"], "ligands": ["O"], "coat_weight": 0.35, "edge_radius": 0.025, "inset_scale": 0.997}}` (+ `site_colors` if `unique_site_labels` exist).
 - **Single-Atom Catalyst (e.g. Co-N4 / Graphene)**: `atmos render sac.extxyz --light-element Co --light-power 1.4 --light-halo 1.45 --focus-element Co --dof-blur 0.6` + `"style": {"bonds": {"bicolor_split": "surface", "single_color_pairs": ["C-C"]}}`.
-- **Surface Adsorption Slab**: `select_atoms` (`mode: "spotlight"`) + `atmos render slab.vasp --view side-oblique --crop-z auto` (+ `--bonds table` or `show_hbonds: true`).
 - **Molecular Packing / Water (`H2O`)**: `atmos render water.xyz --atom-style vdw` for true space-filling van der Waals overlap (`O=1.52 Å, H=1.20 Å`), or `--atom-style ball-and-stick` for stick bonds.
 - **Zoom & Bokeh on Target Element (e.g. Oxygen)**: `atmos render --radius-scale 1.35 --zoom 1.6 --center-element O --focus-element O --dof-blur 0.7`.

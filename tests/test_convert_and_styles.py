@@ -2592,6 +2592,93 @@ class TestAtmosStudio(unittest.TestCase):
         self.assertEqual(sent["action"], "render")
         self.assertTrue(any("METAL" in line for line in logs))
 
+    def test_hybrid_vdw_adsorbate_bonds_and_native_annotations_overlay(self) -> None:
+        from PIL import Image
+        from atmos_studio.cli import build_parser
+        from atmos_studio.convert import read_structure_frames
+        from atmos_studio.viewport3d import (
+            ViewportScene,
+            compute_annotation_visual,
+            normalize_annotations_list,
+            quat_to_axes,
+            render_annotations_overlay,
+        )
+
+        # CLI parser accepts --measure and --tilt
+        parser = build_parser()
+        parsed = parser.parse_args(
+            [
+                "render",
+                "dummy.vasp",
+                "--measure",
+                "92,100=d(Pt-C)",
+                "92,100,101",
+                "--tilt",
+                "100,101:z=CO tilt",
+            ]
+        )
+        self.assertEqual(parsed.measure, ["92,100=d(Pt-C)", "92,100,101"])
+        self.assertEqual(parsed.tilt, ["100,101:z=CO tilt"])
+
+        # Hybrid VdW slab + ball-and-stick adsorbate retains Pt-C & C-O while suppressing Pt-Pt bonds
+        co_vasp = Path(__file__).resolve().parent.parent / "examples" / "co_on_pt111.vasp"
+        self.assertTrue(co_vasp.is_file())
+        payload = read_structure_frames(co_vasp)[0]
+        payload["atom_styles"] = {"100": "ball-and-stick", "101": "ball-and-stick"}
+        style_hybrid = {
+            "elements": {"radius_mode": "vdw"},
+            "bonds": {"enabled": True, "mode": "auto"},
+            "annotations": [
+                {"type": "distance", "indices": [92, 100], "label": "d(Pt-C)"},
+                {"type": "angle", "indices": [92, 100, 101]},
+                {"type": "tilt", "indices": [100, 101], "axis": "z"},
+            ],
+        }
+        vp = ViewportScene.from_neutral_dict(payload, style=style_hybrid, bonds_mode="auto")
+        pairs = {(min(int(i), int(j)), max(int(i), int(j))) for i, j in zip(vp.bond_i, vp.bond_j)}
+        self.assertIn((92, 100), pairs)
+        self.assertIn((100, 101), pairs)
+        self.assertFalse(any(i < 100 and j < 100 for i, j in pairs))
+
+        # Normalized annotations compute and draw non-empty pixels on Cycles/PNG canvas
+        anns = normalize_annotations_list(style_hybrid["annotations"], len(vp.symbols))
+        self.assertEqual(len(anns), 3)
+        vp.fit_camera(quat=(1.0, 0.0, 0.0, 0.0), aspect=1.0)
+        right_v, up_v, _ = quat_to_axes(vp.quat)
+        px_per_a = 320.0 / max(1e-6, float(vp.ortho_scale))
+        for idx_a, ann in enumerate(anns):
+            vis = compute_annotation_visual(ann, vp, 160.0, 160.0, px_per_a, right_v, up_v)
+            self.assertIsNotNone(vis)
+            if idx_a == 0 and vis is not None:
+                self.assertIn("d(Pt-C)", vis[2])
+                self.assertIn("1.85 Å", vis[2])
+        canvas = Image.new("RGBA", (320, 320), (0, 0, 0, 0))
+        render_annotations_overlay(canvas, vp, 320, 320, dark_backdrop=True)
+        self.assertGreater(sum(1 for px in canvas.getdata() if px[3] > 0), 50)
+
+        # Dihedral annotation on non-collinear 4-atom geometry computes angle visual
+        dih_payload = {
+            "symbols": ["C", "C", "C", "C"],
+            "positions": [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [1.5, 1.5, 0.0], [2.5, 1.5, 1.0]],
+            "has_cell": False,
+        }
+        vp_dih = ViewportScene.from_neutral_dict(
+            dih_payload,
+            style={"annotations": [{"type": "dihedral", "indices": [0, 1, 2, 3]}]},
+        )
+        vp_dih.fit_camera(quat=(1.0, 0.0, 0.0, 0.0), aspect=1.0)
+        r_d, u_d, _ = quat_to_axes(vp_dih.quat)
+        vis_d = compute_annotation_visual(
+            vp_dih.annotations[0],
+            vp_dih,
+            160.0,
+            160.0,
+            320.0 / max(1e-6, float(vp_dih.ortho_scale)),
+            r_d,
+            u_d,
+        )
+        self.assertIsNotNone(vis_d)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1324,7 +1324,7 @@ def build_scene(
     )
     if any(st == "vdw" for st in eff_atom_styles):
         bond_pairs = [
-            (i, j) for (i, j) in bond_pairs if eff_atom_styles[i] != "vdw" and eff_atom_styles[j] != "vdw"
+            (i, j) for (i, j) in bond_pairs if not (eff_atom_styles[i] == "vdw" and eff_atom_styles[j] == "vdw")
         ]
     b_rad = float(bond_cfg.get("radius", 0.12))
     b_seg = int(bond_cfg.get("segments", 14))

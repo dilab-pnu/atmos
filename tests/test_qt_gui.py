@@ -901,6 +901,75 @@ class TestQtGui(unittest.TestCase):
             win.close()
             self.app.processEvents()
 
+    def test_geometry_context_pin_annotations_undo_and_same_file_open_path(self) -> None:
+        from atmos_studio.qt_gui import AtomicStudioQtWindow
+
+        win = AtomicStudioQtWindow(
+            prompt_missing_blender=False,
+            enable_welcome_cycles=False,
+        )
+        win._preview_worker.request = lambda _payload: None  # type: ignore[method-assign]
+        try:
+            win.load_builtin_sample("co_pt111")
+            ok = _process_until(self.app, lambda: win._structure_cache is not None and win._vp_scene is not None)
+            self.assertTrue(ok)
+            assert win._structure_cache is not None and win._vp_scene is not None
+
+            # 1. Scene summary includes automatic surface/adsorbate geometry context
+            summary = win.build_ai_scene_summary()
+            geom = summary.get("geometry") or {}
+            self.assertIn("substrate_top_z", geom)
+            contacts = geom.get("nearest_adsorbate_substrate_contacts") or []
+            self.assertGreaterEqual(len(contacts), 1)
+            intra = geom.get("adsorbate_internal_bonds") or []
+            self.assertGreaterEqual(len(intra), 1)
+
+            # 2. Pin Measure (distance) and Pin Tilt via Select buttons + Undo + Clear Pins
+            win._selected_atoms = {4, 9}
+            win._selection_order = [4, 9]
+            win._on_pin_measure()
+            self.app.processEvents()
+            win._selected_atoms = {9, 10}
+            win._selection_order = [9, 10]
+            win._on_pin_tilt()
+            self.app.processEvents()
+
+            self.assertEqual(len(win._annotations), 2)
+            assert win._vp_scene is not None
+            self.assertEqual(len(win._vp_scene.annotations), 2)
+            self.assertEqual(len(win._resolve_style_dict().get("annotations", [])), 2)
+
+            win.undo()
+            self.app.processEvents()
+            self.assertEqual(len(win._annotations), 1)
+
+            win._on_clear_annotations()
+            self.app.processEvents()
+            self.assertEqual(len(win._annotations), 0)
+            self.assertNotIn("annotations", win._resolve_style_dict())
+
+            # 3. apply_ai_actions does NOT abort early on open_path referencing already-loaded file
+            cur_path = win.entry_input.text().strip()
+            applied = win.apply_ai_actions(
+                [
+                    {"action": "open_path", "path": cur_path},
+                    {"action": "set_display", "show_cell": False},
+                    {
+                        "action": "set_annotations",
+                        "clear": True,
+                        "items": [{"type": "distance", "indices": [4, 9], "label": "d(Pt-C)"}],
+                    },
+                ]
+            )
+            self.app.processEvents()
+            self.assertEqual(applied, 2)
+            self.assertFalse(win.chk_show_cell.isChecked())
+            self.assertEqual(len(win._annotations), 1)
+            self.assertEqual(win._annotations[0]["label"], "d(Pt-C)")
+        finally:
+            win.close()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

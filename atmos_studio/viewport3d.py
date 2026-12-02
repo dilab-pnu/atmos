@@ -633,6 +633,7 @@ class ViewportScene:
     show_scale_bar: bool = False
     show_measure_overlay: bool = True
     selection_order: list[int] = field(default_factory=list)
+    annotations: list[dict[str, Any]] = field(default_factory=list)
     dashed_pairs: list[tuple[int, int]] = field(default_factory=list)
     dashed_color: str = "#38BDF8"
     colormap_info: tuple[str, float, float] | None = None
@@ -822,7 +823,11 @@ class ViewportScene:
                 ghost_start_index=int(ghost_start) if ghost_start is not None else None,
             )
             if len(bond_i) > 0 and any(st == "vdw" for st in eff_atom_styles):
-                keep = [k for k in range(len(bond_i)) if eff_atom_styles[int(bond_i[k])] != "vdw" and eff_atom_styles[int(bond_j[k])] != "vdw"]
+                keep = [
+                    k
+                    for k in range(len(bond_i))
+                    if not (eff_atom_styles[int(bond_i[k])] == "vdw" and eff_atom_styles[int(bond_j[k])] == "vdw")
+                ]
                 if keep:
                     keep_arr = np.asarray(keep, dtype=np.int64)
                     bond_i = bond_i[keep_arr]
@@ -909,6 +914,13 @@ class ViewportScene:
         raw_fstop = dof_cfg.get("fstop", dof_cfg.get("aperture_fstop"))
         dof_fstop = float(raw_fstop) if raw_fstop is not None else None
 
+        raw_anns = []
+        if isinstance(style.get("annotations"), list):
+            raw_anns.extend(style["annotations"])
+        if isinstance(structure.get("annotations"), list):
+            raw_anns.extend(structure["annotations"])
+        annotations_norm = normalize_annotations_list(raw_anns, len(symbols))
+
         cam_cfg = style.get("camera", {})
         return cls(
             symbols=symbols,
@@ -943,6 +955,7 @@ class ViewportScene:
             show_scale_bar=show_scale_bar,
             show_measure_overlay=show_measure_overlay,
             selection_order=list(selection_order or ()),
+            annotations=annotations_norm,
             dashed_pairs=dashed_pairs,
             dashed_color=str(structure.get("dashed_color", "#38BDF8")),
             colormap_info=colormap_info,
@@ -1580,6 +1593,15 @@ class ViewportScene:
                 dark_backdrop=self.dark_backdrop,
             )
 
+        if self.annotations:
+            render_annotations_overlay(
+                sub_frame,
+                self,
+                res_w,
+                res_h,
+                dark_backdrop=self.dark_backdrop,
+            )
+
         if self.show_scale_bar:
             render_scale_bar_overlay(
                 sub_frame,
@@ -2061,6 +2083,221 @@ def render_measurement_callout_overlay(
         width=1,
     )
     draw.text((bx0 + pad_x - tb[0], by0 + pad_y - tb[1]), badge, font=font, fill=(248, 250, 252, 255))
+
+
+def normalize_annotations_list(raw_list: Any, num_atoms: int) -> list[dict[str, Any]]:
+    """Validate and normalize declarative geometry annotation specifications."""
+    if not isinstance(raw_list, list) or num_atoms <= 0:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        raw_idx = item.get("indices")
+        if not isinstance(raw_idx, (list, tuple)):
+            continue
+        indices: list[int] = []
+        valid = True
+        for x in raw_idx:
+            try:
+                ix = int(x)
+            except Exception:
+                valid = False
+                break
+            if not (0 <= ix < num_atoms):
+                valid = False
+                break
+            indices.append(ix)
+        if not valid:
+            continue
+        kind = str(item.get("kind") or item.get("type") or "").strip().lower()
+        if not kind:
+            kind = {2: "distance", 3: "angle", 4: "dihedral"}.get(len(indices), "")
+        if kind in ("distance", "tilt") and len(indices) != 2:
+            continue
+        if kind == "angle" and len(indices) != 3:
+            continue
+        if kind == "dihedral" and len(indices) != 4:
+            continue
+        if kind not in ("distance", "angle", "tilt", "dihedral"):
+            continue
+        clean: dict[str, Any] = {"kind": kind, "indices": indices}
+        if kind == "tilt":
+            axis_v = str(item.get("axis", "z") or "z").strip().lower()
+            clean["axis"] = axis_v if axis_v in ("z", "-z", "x", "y", "c") else "z"
+        if str(item.get("label") or "").strip():
+            clean["label"] = str(item["label"]).strip()
+        if str(item.get("color") or "").strip():
+            clean["color"] = str(item["color"]).strip()
+        out.append(clean)
+    return out
+
+
+def compute_annotation_visual(
+    ann: dict[str, Any],
+    vp: ViewportScene,
+    cx0: float,
+    cy0: float,
+    px_per_a: float,
+    right: np.ndarray,
+    up: np.ndarray,
+) -> tuple[list[tuple[tuple[float, float], tuple[float, float]]], tuple[float, float], str, str] | None:
+    """Compute 2D screen-space dashed segments, pill anchor, badge text, and accent color for one annotation."""
+    pos = vp.positions
+    n = len(pos)
+    if n == 0:
+        return None
+    indices = [int(i) for i in ann.get("indices", []) if 0 <= int(i) < n]
+    kind = str(ann.get("kind") or "").strip().lower()
+    if kind in ("distance", "tilt") and len(indices) != 2:
+        return None
+    if kind == "angle" and len(indices) != 3:
+        return None
+    if kind == "dihedral" and len(indices) != 4:
+        return None
+
+    def _proj(pt3: np.ndarray) -> tuple[float, float]:
+        rel = pt3 - vp.target
+        return (float(cx0 + np.dot(rel, right) * px_per_a), float(cy0 - np.dot(rel, up) * px_per_a))
+
+    default_col = "#2DD4BF" if vp.dark_backdrop else "#0F766E"
+    color_hex = str(ann.get("color") or "").strip() or default_col
+    custom_label = str(ann.get("label") or "").strip()
+
+    def _fmt_badge(val_str: str) -> str:
+        if not custom_label:
+            return val_str
+        if any(ch.isdigit() for ch in custom_label):
+            return custom_label
+        clean_val = val_str.lstrip("θφ= ").strip()
+        return f"{custom_label} = {clean_val}"
+
+    if kind == "distance":
+        p0, p1 = pos[indices[0]], pos[indices[1]]
+        dist = float(np.linalg.norm(p1 - p0))
+        q0, q1 = _proj(p0), _proj(p1)
+        badge = _fmt_badge(f"{dist:.2f} Å")
+        dx, dy = q1[0] - q0[0], q1[1] - q0[1]
+        seg_len = max(1e-6, math.hypot(dx, dy))
+        nx, ny = -dy / seg_len, dx / seg_len
+        if nx < 0 or (abs(nx) < 0.2 and ny > 0):
+            nx, ny = -nx, -ny
+        mid_pt = ((q0[0] + q1[0]) * 0.5, (q0[1] + q1[1]) * 0.5)
+        clearance = max(72.0, min(118.0, len(badge) * 4.2 + 26.0))
+        # Place distance pill cleanly to the left (-nx) so tilt badges (+right) never collide on vertical adsorbates
+        anchor = (mid_pt[0] - nx * clearance, mid_pt[1] - ny * clearance)
+        return [(q0, q1), (mid_pt, anchor)], anchor, badge, color_hex
+
+    if kind == "tilt":
+        p0, p1 = pos[indices[0]], pos[indices[1]]
+        vec = p1 - p0
+        v_norm = float(np.linalg.norm(vec))
+        if v_norm < 1e-9:
+            return None
+        axis_name = str(ann.get("axis", "z") or "z").strip().lower()
+        if axis_name == "c" and vp.has_cell:
+            cv_z = np.asarray(vp.cell_vecs[2], dtype=np.float64)
+            a_vec = cv_z / max(1e-9, float(np.linalg.norm(cv_z)))
+        elif axis_name == "x":
+            a_vec = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        elif axis_name == "y":
+            a_vec = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        elif axis_name == "-z":
+            a_vec = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        else:
+            a_vec = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        cos_t = max(-1.0, min(1.0, float(np.dot(vec, a_vec) / v_norm)))
+        tilt_deg = math.degrees(math.acos(cos_t))
+        badge = _fmt_badge(f"θ = {tilt_deg:.1f}°")
+        ref_tip = p0 + a_vec * max(1.25, v_norm * 1.35)
+        q0, q1, q_ref = _proj(p0), _proj(p1), _proj(ref_tip)
+        q_tip = _proj(p0 + a_vec * v_norm)
+        mid_pt = ((q1[0] + q_tip[0]) * 0.5, (q1[1] + q_tip[1]) * 0.5)
+        clearance_x = max(76.0, min(122.0, len(badge) * 4.2 + 30.0))
+        anchor = (mid_pt[0] + clearance_x, mid_pt[1] - 20.0)
+        return [(q0, q_ref), (q0, q1), (mid_pt, anchor)], anchor, badge, color_hex
+
+    if kind == "angle":
+        p0, p1, p2 = pos[indices[0]], pos[indices[1]], pos[indices[2]]
+        v1 = p0 - p1
+        v2 = p2 - p1
+        d1, d2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+        if d1 < 1e-9 or d2 < 1e-9:
+            return None
+        cos_a = max(-1.0, min(1.0, float(np.dot(v1, v2) / (d1 * d2))))
+        ang = math.degrees(math.acos(cos_a))
+        q0, q1, q2 = _proj(p0), _proj(p1), _proj(p2)
+        mid_arms = ((q0[0] + q2[0]) * 0.5, (q0[1] + q2[1]) * 0.5)
+        anchor = (q1[0] + (mid_arms[0] - q1[0]) * 0.42, q1[1] + (mid_arms[1] - q1[1]) * 0.42)
+        badge = _fmt_badge(f"{ang:.1f}°")
+        return [(q0, q1), (q1, q2)], anchor, badge, color_hex
+
+    p0, p1, p2, p3 = pos[indices[0]], pos[indices[1]], pos[indices[2]], pos[indices[3]]
+    b0 = -(p1 - p0)
+    b1 = p2 - p1
+    b2 = p3 - p2
+    b1_n = float(np.linalg.norm(b1))
+    if b1_n < 1e-9:
+        return None
+    b1_u = b1 / b1_n
+    v_p = b0 - np.dot(b0, b1_u) * b1_u
+    w_p = b2 - np.dot(b2, b1_u) * b1_u
+    if float(np.linalg.norm(v_p)) < 1e-9 or float(np.linalg.norm(w_p)) < 1e-9:
+        return None
+    dih = math.degrees(math.atan2(float(np.dot(np.cross(b1_u, v_p), w_p)), float(np.dot(v_p, w_p))))
+    pts_d = [_proj(pos[idx]) for idx in indices]
+    anchor = ((pts_d[1][0] + pts_d[2][0]) * 0.5, (pts_d[1][1] + pts_d[2][1]) * 0.5)
+    badge = _fmt_badge(f"φ {dih:.1f}°")
+    return [(pts_d[0], pts_d[1]), (pts_d[1], pts_d[2]), (pts_d[2], pts_d[3])], anchor, badge, color_hex
+
+
+def render_annotations_overlay(
+    target_img: Any,
+    vp: ViewportScene,
+    res_w: int,
+    res_h: int,
+    dark_backdrop: bool = True,
+) -> None:
+    """Draw persistent scientific distance, angle, tilt, and dihedral annotations onto ``target_img``."""
+    if not _HAS_PIL or target_img is None or len(vp.positions) == 0 or not vp.annotations:
+        return
+    fw, fh = target_img.size
+    cx0 = fw * 0.5
+    cy0 = fh * 0.5
+    px_per_a = (fw / max(1e-3, vp.ortho_scale)) if res_w >= res_h else (fh / max(1e-3, vp.ortho_scale))
+    right, up, _back = quat_to_axes(vp.quat)
+
+    draw = ImageDraw.Draw(target_img, "RGBA")
+    font_px = max(12, min(20, int(round(min(fw, fh) * 0.025))))
+    font = _load_overlay_font(font_px)
+    bg_pill = (15, 23, 42, 230) if dark_backdrop else (248, 250, 252, 238)
+    fg_text = (248, 250, 252, 255) if dark_backdrop else (15, 23, 42, 255)
+
+    for ann in vp.annotations:
+        vis = compute_annotation_visual(ann, vp, cx0, cy0, px_per_a, right, up)
+        if vis is None:
+            continue
+        segs, anchor, badge, color_hex = vis
+        ar, ag, ab = _hex_to_rgb(color_hex)
+        line_col = (ar, ag, ab, 245)
+        for p_a, p_b in segs:
+            _draw_dashed_segment(draw, p_a, p_b, fill=line_col, width=max(2, int(round(min(fw, fh) / 360.0))))
+        if font is None:
+            continue
+        tb = draw.textbbox((0, 0), badge, font=font)
+        tw = tb[2] - tb[0]
+        th = tb[3] - tb[1]
+        pad_x, pad_y = 8.0, 4.5
+        bx0 = max(6.0, min(fw - tw - 2 * pad_x - 6.0, anchor[0] - (tw * 0.5 + pad_x)))
+        by0 = max(6.0, min(fh - th - 2 * pad_y - 6.0, anchor[1] - (th * 0.5 + pad_y)))
+        draw.rounded_rectangle(
+            (bx0, by0, bx0 + tw + 2 * pad_x, by0 + th + 2 * pad_y),
+            radius=6,
+            fill=bg_pill,
+            outline=line_col,
+            width=max(1, int(round(min(fw, fh) / 600.0))),
+        )
+        draw.text((bx0 + pad_x - tb[0], by0 + pad_y - tb[1]), badge, font=font, fill=fg_text)
 
 
 def compose_multi_panel_strip(

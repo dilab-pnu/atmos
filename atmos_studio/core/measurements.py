@@ -206,3 +206,141 @@ def compute_selection_measurement(
         return f"Dihedral {labels[0]}–{labels[1]}–{labels[2]}–{labels[3]}: {dih:.2f}°"
 
     return f"{count} atoms selected (select 1–4 atoms to measure geometry)"
+
+
+def summarize_structure_geometry(
+    symbols: list[str],
+    positions: Any,
+    cell: Any = None,
+) -> dict[str, Any]:
+    """Compute compact adsorbate/substrate distances and bond tilt geometry for AI context."""
+    pos = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
+    n = min(len(symbols), len(pos))
+    if n == 0:
+        return {}
+    zs = pos[:n, 2]
+    out: dict[str, Any] = {
+        "z_range": [round(float(np.min(zs)), 3), round(float(np.max(zs)), 3)],
+    }
+
+    metal_idx = [i for i in range(n) if str(symbols[i]) in METAL_ELEMENTS]
+    nonmetal_idx = [i for i in range(n) if str(symbols[i]) not in METAL_ELEMENTS]
+    ads_set = auto_detect_adsorbate_indices(symbols[:n], pos) if (metal_idx and nonmetal_idx) else set()
+    if 0 < len(ads_set) < n:
+        ads_sorted = sorted(ads_set)
+        sub_sorted = [i for i in range(n) if i not in ads_set]
+        out["adsorbate_indices"] = ads_sorted[:24]
+        out["adsorbate_elements"] = sorted({str(symbols[i]) for i in ads_sorted})
+        out["substrate_top_z"] = round(float(np.max(pos[sub_sorted, 2])), 3)
+
+        # Nearest adsorbate-substrate contacts (up to 4 within 3.5 A)
+        ads_pts = pos[ads_sorted]
+        sub_pts = pos[sub_sorted]
+        dists_as = np.linalg.norm(ads_pts[:, None, :] - sub_pts[None, :, :], axis=2)
+        contact_cands: list[tuple[float, int, int]] = []
+        for ai_row, ai in enumerate(ads_sorted):
+            sj_col = int(np.argmin(dists_as[ai_row]))
+            d_min = float(dists_as[ai_row, sj_col])
+            if d_min <= 3.5:
+                contact_cands.append((d_min, int(ai), int(sub_sorted[sj_col])))
+        contact_cands.sort(key=lambda t: t[0])
+        out["nearest_adsorbate_substrate_contacts"] = [
+            {
+                "adsorbate": atom_label(ai, symbols[ai]),
+                "adsorbate_idx": ai,
+                "substrate": atom_label(si, symbols[si]),
+                "substrate_idx": si,
+                "distance_A": round(d_val, 3),
+            }
+            for d_val, ai, si in contact_cands[:4]
+        ]
+
+        # Intra-adsorbate bonds and tilt angles relative to +z surface normal (up to 6 within 2.1 A)
+        intra_cands: list[tuple[float, int, int, float]] = []
+        m_ads = len(ads_sorted)
+        for p_i in range(m_ads):
+            ia = ads_sorted[p_i]
+            for p_j in range(p_i + 1, m_ads):
+                ib = ads_sorted[p_j]
+                vec = pos[ib] - pos[ia]
+                dist_ab = float(np.linalg.norm(vec))
+                if 0.2 <= dist_ab <= 2.1:
+                    low_i, high_i = (ia, ib) if pos[ib, 2] >= pos[ia, 2] else (ib, ia)
+                    v_up = pos[high_i] - pos[low_i]
+                    cos_z = max(-1.0, min(1.0, float(v_up[2] / dist_ab)))
+                    tilt_deg = float(math.degrees(math.acos(cos_z)))
+                    intra_cands.append((dist_ab, low_i, high_i, tilt_deg))
+        intra_cands.sort(key=lambda t: t[0])
+        out["adsorbate_internal_bonds"] = [
+            {
+                "pair": f"{atom_label(i0, symbols[i0])}-{atom_label(i1, symbols[i1])}",
+                "indices": [int(i0), int(i1)],
+                "distance_A": round(d_ab, 3),
+                "tilt_from_z_deg": round(t_deg, 2),
+            }
+            for d_ab, i0, i1, t_deg in intra_cands[:6]
+        ]
+    return out
+
+
+def parse_cli_annotation_specs(
+    measure_specs: Sequence[str] | None = None,
+    tilt_specs: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Parse ``--measure`` and ``--tilt`` CLI specs into annotation dicts.
+
+    Formats:
+    - ``--measure i,j[=label]`` (2 indices = distance, 3 = angle, 4 = dihedral)
+    - ``--tilt i,j[:axis][=label]`` (2 indices relative to x/y/z axis, default z)
+    """
+    specs: list[dict[str, Any]] = []
+    kind_by_len = {2: "distance", 3: "angle", 4: "dihedral"}
+
+    for raw in measure_specs or ():
+        txt = str(raw or "").strip()
+        if not txt:
+            continue
+        label = ""
+        if "=" in txt:
+            txt, label = txt.split("=", 1)
+            txt = txt.strip()
+            label = label.strip()
+        try:
+            indices = [int(tok.strip()) for tok in txt.split(",") if tok.strip()]
+        except ValueError:
+            continue
+        kind = kind_by_len.get(len(indices))
+        if not kind:
+            continue
+        entry: dict[str, Any] = {"type": kind, "indices": indices}
+        if label:
+            entry["label"] = label
+        specs.append(entry)
+
+    for raw in tilt_specs or ():
+        txt = str(raw or "").strip()
+        if not txt:
+            continue
+        label = ""
+        if "=" in txt:
+            txt, label = txt.split("=", 1)
+            txt = txt.strip()
+            label = label.strip()
+        axis = "z"
+        if ":" in txt:
+            txt, axis_raw = txt.split(":", 1)
+            axis_cand = axis_raw.strip().lower()
+            if axis_cand in ("x", "y", "z"):
+                axis = axis_cand
+        try:
+            indices = [int(tok.strip()) for tok in txt.strip().split(",") if tok.strip()]
+        except ValueError:
+            continue
+        if len(indices) != 2:
+            continue
+        entry = {"type": "tilt", "indices": indices, "axis": axis}
+        if label:
+            entry["label"] = label
+        specs.append(entry)
+
+    return specs

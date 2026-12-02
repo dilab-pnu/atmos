@@ -348,11 +348,12 @@ class TestCoreModules(unittest.TestCase):
 
         providers = core.discover_ai_providers(probe_auth=False)
         gem_prov = next(p for p in providers if p.id == "gemini")
-        self.assertEqual(gem_prov.available_models, ["gemini-3.8-flash", "gemini-4-hydrogen"])
+        self.assertEqual(gem_prov.available_models, ["gemini-flash-latest", "gemini-4-hydrogen"])
         for paid_id in ("gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-3.1-pro-preview"):
             self.assertNotIn(paid_id, gem_prov.available_models + gem_prov.extra_models)
+        self.assertIn("gemini-3.8-flash", gem_prov.extra_models)
         self.assertIn("gemini-3.7-flash", gem_prov.extra_models)
-        self.assertIn("gemini-flash-latest", gem_prov.extra_models)
+        self.assertIn("gemini-flash-lite-latest", gem_prov.extra_models)
 
         sample_catalog = {
             "models": [
@@ -427,9 +428,9 @@ class TestCoreModules(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("Free tier", detail)
         self.assertTrue(gem_free.free_tier)
-        self.assertEqual(gem_free.default_model, "gemini-3.8-flash")
-        self.assertEqual(gem_free.available_models, ["gemini-3.8-flash", "gemini-4-hydrogen"])
-        for expected_extra in ("gemini-3.7-flash", "gemini-flash-latest", "gemini-flash-lite-latest"):
+        self.assertEqual(gem_free.default_model, "gemini-flash-latest")
+        self.assertEqual(gem_free.available_models, ["gemini-flash-latest", "gemini-4-hydrogen"])
+        for expected_extra in ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-flash-lite-latest"):
             self.assertIn(expected_extra, gem_free.extra_models)
         combined_free = gem_free.available_models + gem_free.extra_models
         for excluded in (
@@ -473,7 +474,7 @@ class TestCoreModules(unittest.TestCase):
             _, _, err_msg = core.run_ai_copilot_turn(gem_free, "Color C grey", model="gemini-4-argon")
         self.assertIn("Free Tier", err_msg)
         self.assertIn("gemini-4-argon", err_msg)
-        self.assertIn("gemini-3.8-flash", err_msg)
+        self.assertIn("gemini-flash-latest", err_msg)
         core.clear_gemini_tier_cache()
         self.assertTrue(ai_cop._is_gemini_free_tier_model("gemini-4-hydrogen"))
 
@@ -508,7 +509,7 @@ class TestCoreModules(unittest.TestCase):
         self.assertIn("gemini-4-hydrogen", err1)
         self.assertIn("HTTP 503", err1)
         self.assertIn("switch", err1.lower())
-        self.assertIn("gemini-3.8-flash", err1)
+        self.assertIn("gemini-flash-latest", err1)
         self.assertIn("Extra models...", err1)
 
         # 2. Timeout makes exactly 1 request and recommends switching models
@@ -546,7 +547,7 @@ class TestCoreModules(unittest.TestCase):
         self.assertEqual(len(calls_429), 1)
         self.assertIn("Free Tier", err3)
         self.assertIn("gemini-4-argon", err3)
-        self.assertIn("gemini-3.8-flash", err3)
+        self.assertIn("gemini-flash-latest", err3)
 
     def test_bug_report_payload_builder_and_key_redaction(self) -> None:
         self.assertEqual(core.REPORT_EMAIL, "yeol1389@gmail.com")
@@ -577,6 +578,49 @@ class TestCoreModules(unittest.TestCase):
             include_diagnostics=False,
         )
         self.assertNotIn("Environment Diagnostics", payload_no_diag["body"])
+
+    def test_structure_geometry_summary_and_annotation_cli_translation(self) -> None:
+        from atmos_studio.convert import read_structure_frames
+
+        co_vasp = Path(__file__).resolve().parent.parent / "examples" / "co_on_pt111.vasp"
+        self.assertTrue(co_vasp.is_file())
+        payload = read_structure_frames(co_vasp)[0]
+        geom = core.summarize_structure_geometry(
+            payload["symbols"],
+            payload["positions"],
+            payload.get("cell"),
+        )
+        self.assertEqual(geom["adsorbate_indices"], [100, 101])
+        self.assertEqual(geom["adsorbate_elements"], ["C", "O"])
+        contacts = geom["nearest_adsorbate_substrate_contacts"]
+        self.assertGreaterEqual(len(contacts), 1)
+        self.assertEqual(contacts[0]["substrate_idx"], 92)
+        self.assertEqual(contacts[0]["adsorbate_idx"], 100)
+        self.assertAlmostEqual(float(contacts[0]["distance_A"]), 1.85, delta=0.05)
+
+        intra = geom["adsorbate_internal_bonds"]
+        self.assertGreaterEqual(len(intra), 1)
+        self.assertAlmostEqual(float(intra[0]["distance_A"]), 1.15, delta=0.05)
+        self.assertAlmostEqual(float(intra[0]["tilt_from_z_deg"]), 0.0, delta=0.2)
+
+        parsed = core.parse_cli_annotation_specs(
+            measure_specs=["92,100=d(Pt-C)", "92,100,101", "91,92,100,101=dihed"],
+            tilt_specs=["100,101:z=CO tilt"],
+        )
+        self.assertEqual(len(parsed), 4)
+        self.assertEqual(parsed[0], {"type": "distance", "indices": [92, 100], "label": "d(Pt-C)"})
+        self.assertEqual(parsed[1], {"type": "angle", "indices": [92, 100, 101]})
+        self.assertEqual(parsed[2], {"type": "dihedral", "indices": [91, 92, 100, 101], "label": "dihed"})
+        self.assertEqual(parsed[3], {"type": "tilt", "indices": [100, 101], "axis": "z", "label": "CO tilt"})
+
+        actions = core.translate_cli_to_actions(
+            "atmos render --atom-style vdw --bonds auto --no-cell --measure 92,100=d(Pt-C) --tilt 100,101:z=CO"
+        )
+        ann_acts = [a for a in actions if a.get("action") == "set_annotations"]
+        self.assertEqual(len(ann_acts), 1)
+        self.assertEqual(len(ann_acts[0]["items"]), 2)
+        self.assertEqual(ann_acts[0]["items"][0]["type"], "distance")
+        self.assertEqual(ann_acts[0]["items"][1]["type"], "tilt")
 
 
 if __name__ == "__main__":
