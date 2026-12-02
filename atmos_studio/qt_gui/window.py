@@ -79,6 +79,7 @@ from atmos_studio.core import (
     build_ai_prompt,
     build_render_cli_args,
     check_provider_auth,
+    clear_gemini_tier_cache,
     composite_rgba_background,
     compute_adsorbate_spotlight_alphas,
     compute_atom_alphas,
@@ -2093,6 +2094,7 @@ class AtomicStudioQtWindow(QMainWindow):
         self._on_ai_provider_changed()
 
     def _on_ai_refresh_clicked(self) -> None:
+        clear_gemini_tier_cache()
         self.lbl_ai_status.setStyleSheet("")
         self.lbl_ai_status.setText("Checking subscription status...")
         self._refresh_ai_providers()
@@ -2114,7 +2116,7 @@ class AtomicStudioQtWindow(QMainWindow):
         def worker() -> None:
             res = probe_providers_auth(provs_snap)
             payload = {
-                p.id: (res[p.id][0], res[p.id][1], list(p.available_models), p.default_model)
+                p.id: (res[p.id][0], res[p.id][1], list(p.available_models), p.default_model, p.free_tier)
                 for p in provs_snap
                 if p.id in res
             }
@@ -2138,6 +2140,8 @@ class AtomicStudioQtWindow(QMainWindow):
                         prov.available_models = [str(m) for m in mods]
                     if def_m:
                         prov.default_model = str(def_m)
+                    if len(val) >= 5:
+                        prov.free_tier = bool(val[4])
                 else:
                     ok, detail = val[0], val[1]
                 prov.authenticated = bool(ok)
