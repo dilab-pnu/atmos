@@ -477,6 +477,103 @@ class TestCoreModules(unittest.TestCase):
         core.clear_gemini_tier_cache()
         self.assertTrue(ai_cop._is_gemini_free_tier_model("gemini-4-hydrogen"))
 
+    def test_gemini_503_retry_and_automatic_fallback(self) -> None:
+        import io
+        import json
+        import urllib.error
+        from unittest import mock
+
+        class _FakeResp:
+            def __init__(self, payload: dict, status: int = 200) -> None:
+                self._data = json.dumps(payload).encode("utf-8")
+                self.status = status
+
+            def read(self) -> bytes:
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def _http_503(url: str) -> urllib.error.HTTPError:
+            return urllib.error.HTTPError(
+                url,
+                503,
+                "Service Unavailable",
+                hdrs=None,
+                fp=io.BytesIO(b'{"error":{"code":503,"status":"UNAVAILABLE"}}'),
+            )
+
+        gem = core.AiProviderInfo(id="gemini", label="Gemini", installed=True, free_tier=True, auth_kind="hybrid")
+
+        # 1. Single transient 503 on gemini-3.8-flash recovers on retry without fallback
+        core.clear_gemini_tier_cache()
+        seen_urls_1: list[str] = []
+
+        def _urlopen_retry(req, timeout=5):
+            seen_urls_1.append(req.full_url)
+            if len(seen_urls_1) == 1:
+                raise _http_503(req.full_url)
+            return _FakeResp(
+                {"candidates": [{"content": {"parts": [{"text": '{"reply":"Retry succeeded","actions":[]}'}]}}]}
+            )
+
+        with mock.patch("atmos_studio.core.ai_copilot._resolve_provider_api_key", return_value="AIzaFreeKey"), \
+             mock.patch("atmos_studio.core.ai_copilot.time.sleep") as m_sleep, \
+             mock.patch("atmos_studio.core.ai_copilot.urllib.request.urlopen", side_effect=_urlopen_retry):
+            rep1, acts1, err1 = core.run_ai_copilot_turn(gem, "Hello", model="gemini-3.8-flash")
+        self.assertEqual(err1, "")
+        self.assertEqual(rep1, "Retry succeeded")
+        self.assertEqual(acts1, [])
+        self.assertEqual(len(seen_urls_1), 2)
+        self.assertTrue(all("gemini-3.8-flash:generateContent" in u for u in seen_urls_1))
+        m_sleep.assert_called_once()
+
+        # 2. Persistent 503 on gemini-4-hydrogen automatically falls back to gemini-flash-latest
+        seen_urls_2: list[str] = []
+
+        def _urlopen_fallback(req, timeout=5):
+            seen_urls_2.append(req.full_url)
+            if "gemini-4-hydrogen:" in req.full_url:
+                raise _http_503(req.full_url)
+            if "gemini-flash-latest:" in req.full_url:
+                return _FakeResp(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": '{"reply":"Adsorbate view set.","actions":[{"action":"set_display","bonds":"table"}]}'
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                )
+            raise AssertionError(f"Unexpected fallback model URL: {req.full_url}")
+
+        with mock.patch("atmos_studio.core.ai_copilot._resolve_provider_api_key", return_value="AIzaFreeKey"), \
+             mock.patch("atmos_studio.core.ai_copilot.time.sleep"), \
+             mock.patch("atmos_studio.core.ai_copilot.urllib.request.urlopen", side_effect=_urlopen_fallback):
+            rep2, acts2, err2 = core.run_ai_copilot_turn(gem, "Show adsorbate", model="gemini-4-hydrogen")
+        self.assertEqual(err2, "")
+        self.assertEqual(acts2, [{"action": "set_display", "bonds": "table"}])
+        self.assertIn("[gemini-4-hydrogen temporarily unavailable (HTTP 503); answered via gemini-flash-latest]", rep2)
+        self.assertIn("Adsorbate view set.", rep2)
+        self.assertEqual(sum(1 for u in seen_urls_2 if "gemini-4-hydrogen:" in u), 2)
+
+        # 3. All candidates overloaded -> clean actionable error message mentioning HTTP 503
+        with mock.patch("atmos_studio.core.ai_copilot._resolve_provider_api_key", return_value="AIzaFreeKey"), \
+             mock.patch("atmos_studio.core.ai_copilot.time.sleep"), \
+             mock.patch("atmos_studio.core.ai_copilot.urllib.request.urlopen", side_effect=lambda req, timeout=5: (_ for _ in ()).throw(_http_503(req.full_url))):
+            _, _, err3 = core.run_ai_copilot_turn(gem, "Hello", model="gemini-4-hydrogen")
+        self.assertIn("HTTP 503", err3)
+        self.assertIn("overloaded", err3.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
