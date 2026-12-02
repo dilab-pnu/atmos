@@ -340,6 +340,132 @@ class TestCoreModules(unittest.TestCase):
         self.assertEqual(polyhedra[0]["n_polyhedra"], 8)
         self.assertGreater(polyhedra[0]["polyhedra_ms"], 0.0)
 
+    def test_gemini_free_tier_filters_paid_and_non_chat_models(self) -> None:
+        import io
+        import json
+        import urllib.error
+        from unittest import mock
+        from atmos_studio.core import ai_copilot as ai_cop
+
+        providers = core.discover_ai_providers(probe_auth=False)
+        gem_prov = next(p for p in providers if p.id == "gemini")
+        for paid_id in ("gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-3.1-pro-preview"):
+            self.assertNotIn(paid_id, gem_prov.available_models)
+        for free_id in ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"):
+            self.assertIn(free_id, gem_prov.available_models)
+
+        sample_catalog = {
+            "models": [
+                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-image", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3-flash-preview", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.1-pro-preview", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.1-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-transcribe", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-4-hydrogen", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-4-argon", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-4-carbon", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-4-neon", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-pro-latest", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-flash-latest", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-flash-lite-latest", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-omni-flash-preview", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-computer-use-preview-10-2025", "supportedGenerationMethods": ["generateContent"]},
+            ]
+        }
+
+        class _FakeResp:
+            def __init__(self, payload: dict, status: int = 200) -> None:
+                self._data = json.dumps(payload).encode("utf-8")
+                self.status = status
+
+            def read(self) -> bytes:
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def _make_urlopen(*, sentinel_free: bool):
+            def _fake_urlopen(req, timeout=5):
+                url = req.full_url
+                if url.endswith("/v1beta/models"):
+                    return _FakeResp(sample_catalog)
+                if ":generateContent" in url:
+                    if sentinel_free:
+                        err_payload = {
+                            "error": {
+                                "code": 429,
+                                "message": "Metric: generate_content_free_tier_input_token_count, limit: 0",
+                            }
+                        }
+                        raise urllib.error.HTTPError(
+                            url,
+                            429,
+                            "Too Many Requests",
+                            hdrs=None,
+                            fp=io.BytesIO(json.dumps(err_payload).encode("utf-8")),
+                        )
+                    return _FakeResp({"candidates": [{"content": {"parts": [{"text": '{"reply":"ok","actions":[]}'}]}}]})
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            return _fake_urlopen
+
+        # 1. Free-tier API key: strictly free chat models only
+        core.clear_gemini_tier_cache()
+        gem_free = core.AiProviderInfo(id="gemini", label="Gemini", installed=True, auth_kind="hybrid")
+        with mock.patch("atmos_studio.core.ai_copilot._resolve_provider_api_key", return_value="AIzaFreeKey"), \
+             mock.patch("atmos_studio.core.ai_copilot.urllib.request.urlopen", side_effect=_make_urlopen(sentinel_free=True)):
+            ok, detail = core.check_provider_auth(gem_free)
+        self.assertTrue(ok)
+        self.assertIn("Free tier", detail)
+        self.assertTrue(gem_free.free_tier)
+        self.assertEqual(gem_free.default_model, "gemini-3.8-flash")
+        for expected_free in ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-flash-latest"):
+            self.assertIn(expected_free, gem_free.available_models)
+        for excluded in (
+            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "gemini-3.1-pro-preview",
+            "gemini-pro-latest",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-image",
+            "gemini-3.5-transcribe",
+            "gemini-omni-flash-preview",
+            "gemini-2.5-computer-use-preview-10-2025",
+        ):
+            self.assertNotIn(excluded, gem_free.available_models)
+
+        # 2. Paid-tier API key: includes clean paid flagship models while still skipping non-chat/retired
+        core.clear_gemini_tier_cache()
+        gem_paid = core.AiProviderInfo(id="gemini", label="Gemini", installed=True, auth_kind="hybrid")
+        with mock.patch("atmos_studio.core.ai_copilot._resolve_provider_api_key", return_value="AIzaPaidKey"), \
+             mock.patch("atmos_studio.core.ai_copilot.urllib.request.urlopen", side_effect=_make_urlopen(sentinel_free=False)):
+            ok_p, detail_p = core.check_provider_auth(gem_paid)
+        self.assertTrue(ok_p)
+        self.assertIn("Paid tier", detail_p)
+        self.assertFalse(gem_paid.free_tier)
+        for expected_paid in ("gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-3.1-pro-preview", "gemini-3.8-flash"):
+            self.assertIn(expected_paid, gem_paid.available_models)
+        self.assertNotIn("gemini-2.5-flash", gem_paid.available_models)
+        self.assertNotIn("gemini-3.5-transcribe", gem_paid.available_models)
+
+        # 3. Direct call to a paid model returning Free Tier limit: 0 gives an actionable message
+        with mock.patch("atmos_studio.core.ai_copilot._resolve_provider_api_key", return_value="AIzaFreeKey"), \
+             mock.patch("atmos_studio.core.ai_copilot.urllib.request.urlopen", side_effect=_make_urlopen(sentinel_free=True)):
+            _, _, err_msg = core.run_ai_copilot_turn(gem_free, "Color C grey", model="gemini-4-argon")
+        self.assertIn("Free Tier", err_msg)
+        self.assertIn("gemini-4-argon", err_msg)
+        self.assertIn("gemini-3.8-flash", err_msg)
+        core.clear_gemini_tier_cache()
+        self.assertTrue(ai_cop._is_gemini_free_tier_model("gemini-4-hydrogen"))
+
 
 if __name__ == "__main__":
     unittest.main()

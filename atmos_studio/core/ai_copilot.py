@@ -6,6 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import glob
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,20 @@ from atmos_studio.elements import normalize_atom_style_name, parse_atom_spec_ass
 
 
 _SKILL_CACHE: str | None = None
+
+_GEMINI_FREE_DEFAULTS: list[str] = [
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+]
+_GEMINI_KEY_FREE_TIER_CACHE: dict[str, bool] = {}
+
+
+def clear_gemini_tier_cache() -> None:
+    """Clear cached Gemini API key tier detection results."""
+    _GEMINI_KEY_FREE_TIER_CACHE.clear()
 
 
 @dataclass
@@ -86,6 +101,8 @@ def save_ai_key(provider_id: str, api_key: str) -> None:
         os.chmod(kf, 0o600)
     except OSError:
         pass
+    if pid == "gemini":
+        clear_gemini_tier_cache()
 
 
 def _resolve_provider_api_key(provider_id: str) -> str:
@@ -205,8 +222,160 @@ def _discover_claude_models() -> list[str]:
     return _dedup_models(found, ensure_auto=True)
 
 
-def _probe_gemini_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
-    defaults = ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-argon"]
+_GEMINI_SKIP_TOKENS = (
+    "embedding",
+    "aqa",
+    "imagen",
+    "veo",
+    "tts",
+    "audio",
+    "robotics",
+    "-8b",
+    "gemma",
+    "learnlm",
+    "lyria",
+    "-image",
+    "nano-banana",
+    "transcribe",
+    "computer-use",
+    "customtools",
+    "omni",
+    "gemini-1.",
+    "gemini-2.0",
+    "gemini-2.5",
+)
+_GEMINI_PAID_ONLY_TOKENS = (
+    "-pro",
+    "pro-",
+    "ultra",
+    "-argon",
+    "-carbon",
+    "-neon",
+    "deep-research",
+)
+_GEMINI_FREE_PRIORITY = [
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+]
+_GEMINI_PAID_PRIORITY = [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.1-pro-preview",
+    "gemini-pro-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+]
+
+
+def _is_clean_gemini_chat_model(name: str) -> bool:
+    """Return True for active general-purpose Gemini chat/text-multimodal model IDs."""
+    low = str(name or "").strip().lower()
+    return "gemini" in low and not any(tok in low for tok in _GEMINI_SKIP_TOKENS)
+
+
+def _is_gemini_free_tier_model(name: str) -> bool:
+    """Return True when ``name`` belongs to Gemini free-tier eligible model families."""
+    if not _is_clean_gemini_chat_model(name):
+        return False
+    low = str(name or "").strip().lower()
+    if any(tok in low for tok in _GEMINI_PAID_ONLY_TOKENS):
+        return False
+    return ("flash" in low) or low == "gemini-4-hydrogen" or low.startswith("gemini-4-hydrogen-")
+
+
+def _is_free_tier_zero_quota_error(err_text: str) -> bool:
+    """Return True when Gemini API returns a Free Tier ``limit: 0`` quota error."""
+    low = str(err_text or "").lower()
+    return ("free_tier" in low or "free tier" in low) and "limit: 0" in low
+
+
+def _detect_gemini_api_is_free_tier(
+    api_key: str,
+    paid_candidates: list[str] | None = None,
+    timeout_s: float = 2.5,
+) -> bool:
+    """Check whether a Google AI Studio key is Free Tier (cached per key hash)."""
+    if not api_key:
+        return True
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    cached = _GEMINI_KEY_FREE_TIER_CACHE.get(key_hash)
+    if cached is not None:
+        return cached
+
+    cands = [str(m).strip() for m in (paid_candidates or []) if str(m).strip()]
+    sentinel = ""
+    for preferred in ("gemini-4-argon", "gemini-3.1-pro-preview", "gemini-pro-latest"):
+        if preferred in cands:
+            sentinel = preferred
+            break
+    if not sentinel:
+        sentinel = cands[0] if cands else "gemini-4-argon"
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{sentinel}:generateContent"
+    body = json.dumps(
+        {
+            "contents": [{"parts": [{"text": "."}]}],
+            "generationConfig": {"maxOutputTokens": 1},
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if getattr(resp, "status", 200) == 200:
+                _GEMINI_KEY_FREE_TIER_CACHE[key_hash] = False
+                return False
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 429 and _is_free_tier_zero_quota_error(err_body):
+            _GEMINI_KEY_FREE_TIER_CACHE[key_hash] = True
+            return True
+        return True
+    except Exception:
+        return True
+    return True
+
+
+def _sort_gemini_models(models: list[str], *, free_only: bool) -> list[str]:
+    """Deduplicate stable/preview pairs and order models with recommended choices first."""
+    deduped = _dedup_models(models, ensure_auto=False)
+    model_set = set(deduped)
+    filtered = [
+        m for m in deduped
+        if not (m.endswith("-preview") and m.removesuffix("-preview") in model_set)
+    ]
+    prio = _GEMINI_FREE_PRIORITY if free_only else _GEMINI_PAID_PRIORITY
+    prio_rank = {name: idx for idx, name in enumerate(prio)}
+    head = [m for m in prio if m in filtered]
+    tail = sorted(
+        (m for m in filtered if m not in prio_rank),
+        key=lambda m: (m.endswith("-preview"), not m.endswith("-latest"), m),
+        reverse=False,
+    )
+    return head + tail
+
+
+def _probe_gemini_api_models(
+    api_key: str,
+    timeout_s: float = 2.5,
+    free_only: bool | None = None,
+) -> list[str]:
+    defaults = list(_GEMINI_FREE_DEFAULTS)
     if not api_key:
         return defaults
     try:
@@ -219,22 +388,7 @@ def _probe_gemini_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
             if getattr(resp, "status", 200) != 200:
                 return defaults
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-        discovered: list[str] = []
-        skip_tokens = (
-            "embedding",
-            "aqa",
-            "imagen",
-            "veo",
-            "tts",
-            "audio",
-            "robotics",
-            "lite",
-            "-8b",
-            "gemma",
-            "learnlm",
-            "gemini-1.",
-            "gemini-2.0",
-        )
+        clean: list[str] = []
         for entry in payload.get("models", []):
             if not isinstance(entry, dict):
                 continue
@@ -242,11 +396,20 @@ def _probe_gemini_api_models(api_key: str, timeout_s: float = 2.5) -> list[str]:
             if "generateContent" not in methods:
                 continue
             name = str(entry.get("name") or "").removeprefix("models/").strip()
-            low = name.lower()
-            if "gemini" not in low or any(skip in low for skip in skip_tokens):
-                continue
-            discovered.append(name)
-        return _dedup_models(discovered + defaults, ensure_auto=False) if discovered else defaults
+            if _is_clean_gemini_chat_model(name):
+                clean.append(name)
+        if not clean:
+            return defaults
+
+        if free_only is not None:
+            is_free = bool(free_only)
+        else:
+            paid_cands = [m for m in clean if not _is_gemini_free_tier_model(m)]
+            is_free = _detect_gemini_api_is_free_tier(api_key, paid_cands, timeout_s=min(2.5, timeout_s))
+
+        selected = [m for m in clean if _is_gemini_free_tier_model(m)] if is_free else clean
+        ordered = _sort_gemini_models(selected, free_only=is_free)
+        return ordered or defaults
     except Exception:
         return defaults
 
@@ -303,13 +466,28 @@ def check_provider_auth(provider: AiProviderInfo, timeout_s: float = 4.0) -> tup
         if pid == "gemini":
             gem_key = _resolve_provider_api_key("gemini")
             if gem_key:
-                provider.available_models = _probe_gemini_api_models(gem_key, timeout_s=min(2.5, timeout_s))
-                return True, "AI Studio Key active"
+                mods = _probe_gemini_api_models(gem_key, timeout_s=min(2.5, timeout_s))
+                key_hash = hashlib.sha256(gem_key.encode("utf-8")).hexdigest()
+                is_free = _GEMINI_KEY_FREE_TIER_CACHE.get(key_hash, True)
+                provider.free_tier = is_free
+                provider.available_models = mods
+                provider.default_model = mods[0] if mods else "gemini-3.8-flash"
+                return True, (
+                    "AI Studio Key active (Free tier)"
+                    if is_free
+                    else "AI Studio Key active (Paid tier)"
+                )
             if exe:
                 for fname in ("oauth_creds.json", "google_accounts.json"):
                     fp = Path.home() / ".gemini" / fname
                     if fp.is_file() and fp.stat().st_size > 20:
-                        return True, "Signed in (Google CLI)"
+                        provider.free_tier = True
+                        provider.available_models = list(_GEMINI_FREE_DEFAULTS)
+                        provider.default_model = "gemini-3.8-flash"
+                        return True, "Signed in (Google CLI · Free)"
+            provider.free_tier = True
+            provider.available_models = list(_GEMINI_FREE_DEFAULTS)
+            provider.default_model = "gemini-3.8-flash"
             return False, "Recommended Free ($0) — click 'Free Key' or Sign In"
     except Exception:
         return False, "Status unavailable"
@@ -368,7 +546,7 @@ def discover_ai_providers(probe_auth: bool = False, **_kwargs: Any) -> list[AiPr
             free_tier=True,
             auth_kind="hybrid",
             key_url="https://aistudio.google.com/apikey",
-            available_models=["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-argon"],
+            available_models=list(_GEMINI_FREE_DEFAULTS),
             quota_hint="Recommended Free ($0): AI Studio Key ~250–500/day (10–15 RPM) · Gemini CLI 1,000/day",
         ),
         AiProviderInfo(
@@ -973,6 +1151,13 @@ def run_ai_copilot_turn(
                             if alt:
                                 model_name = alt
                                 continue
+                        if exc.code == 429 and _is_free_tier_zero_quota_error(err_txt):
+                            return (
+                                "",
+                                [],
+                                f"Model '{model_name}' is not available on the Gemini Free Tier (limit: 0). "
+                                "Choose a free model such as gemini-3.8-flash, gemini-4-hydrogen, or gemini-3.5-flash-lite.",
+                            )
                         if exc.code in (400, 401, 403) and "api key" in err_txt.lower():
                             return "", [], "Invalid Google AI Studio key. Click 'Key' to update your free Gemini key."
                         return "", [], f"Gemini HTTP {exc.code}: {err_txt}"
